@@ -463,6 +463,23 @@ This version of the backend targets TinyStories-15M (`stories15M-q4_0.gguf`, the
 
 All other ops and types run on the CPU.
 
+### Compute arena on integrated GPUs (Windows)
+
+On Windows, an integrated GPU has a dedicated memory carveout (set in the BIOS or AMD Adrenalin). When the carveout is full, new allocations go to shared system memory. Shared memory has the same sequential bandwidth but much slower random access, so compute and scratch buffers in shared memory slow down generation. This happens when the weights, KV cache and compute buffers together are larger than the carveout, for example a 52 GiB model with a 256K context on a 64 GB carveout.
+
+To keep the compute and scratch buffers in the carveout, the HIP backend can reserve a memory arena before the weights are loaded:
+
+- The arena is sized by a dry run of the model (and of the draft model, if any) before loading. This also happens with `--fit off`.
+- Compute buffers and the scratch pool are placed in the arena. If a buffer does not fit, it is allocated as before and a warning is printed.
+- Weights and KV cache are not placed in the arena.
+
+Environment variables:
+
+- `GGML_CUDA_ARENA=0` disables the arena, `GGML_CUDA_ARENA=1` enables it on any GPU. If unset, it is enabled for integrated GPUs on Windows only.
+- `GGML_CUDA_ARENA_MB=<n>` sets the arena size in MiB instead of the size from the dry run.
+
+The arena is used by tools that load the model through `common_init_from_params`, for example `llama-server` and `llama-cli`. `llama-bench` does not use it. When it is active, the log shows `common_fit_reserve_arenas: ROCm0: compute buffers N MiB (dry run), requested an arena of M MiB: reserved`. If a compute buffer does not fit, the log shows `compute buffer of N MiB does not fit in the arena`. To see if memory spilled to shared memory, check "Shared GPU memory" for the process in Task Manager or the `GPU Process Memory` performance counters.
+
 ## Vulkan
 
 The Vulkan backend needs the Vulkan C and C++ headers and the loader development library. It builds Shaderc from source using CMake 3.22.1 or newer and Python 3. For a local Shaderc build, check out v2026.4 or newer, run `python3 utils/git-sync-deps` in that checkout and pass `-DGGML_VULKAN_SHADERC_SOURCE_DIR=/path/to/shaderc` when configuring llama.cpp.
