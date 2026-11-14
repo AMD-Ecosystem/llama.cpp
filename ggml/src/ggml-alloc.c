@@ -439,7 +439,8 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
         if (n >= talloc->n_chunks && chunk_size == 0) {
             break;
         }
-        buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+        buf->chunks[n] = usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE ?
+            ggml_backend_buft_alloc_compute_buffer(buft, chunk_size) : ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
             return NULL;
