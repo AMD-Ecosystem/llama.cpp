@@ -110,9 +110,15 @@ bool ck_fa_matches(const ggml_tensor * dst) {
         dst->ne[0] != 72 || dst->ne[1] != 16 || dst->ne[2] != 4096 || dst->ne[3] != 1) {
         return false;
     }
+
+    const auto has_supported_kv_layout = [](const ggml_tensor * tensor) {
+        return tensor->nb[0] == sizeof(half) &&
+            ((tensor->nb[1] == 72 * sizeof(half) && tensor->nb[2] == 4096 * 72 * sizeof(half)) ||
+             (tensor->nb[1] == 16 * 72 * sizeof(half) && tensor->nb[2] == 72 * sizeof(half)));
+    };
+
     if (q->nb[0] != sizeof(float) || q->nb[1] != 16 * 72 * sizeof(float) || q->nb[2] != 72 * sizeof(float) ||
-        k->nb[0] != sizeof(half) || k->nb[1] != 72 * sizeof(half) || k->nb[2] != 4096 * 72 * sizeof(half) ||
-        v->nb[0] != sizeof(half) || v->nb[1] != 72 * sizeof(half) || v->nb[2] != 4096 * 72 * sizeof(half) ||
+        !has_supported_kv_layout(k) || !has_supported_kv_layout(v) ||
         dst->nb[0] != sizeof(float) || dst->nb[1] != 72 * sizeof(float) || dst->nb[2] != 16 * 72 * sizeof(float)) {
         return false;
     }
@@ -173,12 +179,12 @@ bool ggml_cuda_flash_attn_ext_ck(ggml_backend_cuda_context & ctx, ggml_tensor * 
     args.stride_q = 16 * 72;
     args.nhead_stride_q = 72;
     args.batch_stride_q = 16 * 4096 * 72;
-    args.stride_k = 72;
-    args.nhead_stride_k = 4096 * 72;
-    args.batch_stride_k = 16 * 4096 * 72;
-    args.stride_v = 72;
-    args.nhead_stride_v = 4096 * 72;
-    args.batch_stride_v = 16 * 4096 * 72;
+    args.stride_k = dst->src[1]->nb[1] / sizeof(half);
+    args.nhead_stride_k = dst->src[1]->nb[2] / sizeof(half);
+    args.batch_stride_k = dst->src[1]->nb[3] / sizeof(half);
+    args.stride_v = dst->src[2]->nb[1] / sizeof(half);
+    args.nhead_stride_v = dst->src[2]->nb[2] / sizeof(half);
+    args.batch_stride_v = dst->src[2]->nb[3] / sizeof(half);
     args.stride_o = 16 * 72;
     args.nhead_stride_o = 72;
     args.batch_stride_o = 16 * 4096 * 72;

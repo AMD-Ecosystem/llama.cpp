@@ -2,4 +2,6 @@
 	path = third_party/rocm-libraries
 	url = https://github.com/ROCm/rocm-libraries.git
 	shallow = true
-	# Pinned by the gitlink to 5d4c7a9ca5ced26bcfab931b310baf90cfbeadb4.
+	update = checkout
+	# Run: git submodule update --init --force third_party/rocm-libraries
+	# The parent gitlink checks out 5d4c7a9ca5ced26bcfab931b310baf90cfbeadb4.
