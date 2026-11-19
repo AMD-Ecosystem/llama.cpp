@@ -80,6 +80,25 @@ if (GGML_HIP_OFFLOAD_COMPRESS)
     target_compile_options(ggml-hip PRIVATE "--offload-compress")
 endif()
 
+if (GGML_HIP_CK_FA)
+    if (NOT EXISTS "${GGML_HIP_CK_PATH}/include/ck_tile/core.hpp" OR
+        NOT EXISTS "${GGML_HIP_CK_PATH}/example/ck_tile/01_fmha/fmha_fwd.hpp")
+        message(FATAL_ERROR
+            "GGML_HIP_CK_FA requires the rocm-libraries submodule or GGML_HIP_CK_PATH to point to a Composable Kernel source tree")
+    endif()
+
+    target_include_directories(ggml-hip PRIVATE
+        "${GGML_HIP_CK_PATH}/include"
+        "${GGML_HIP_CK_PATH}/library/include"
+        "${GGML_HIP_CK_PATH}/example/ck_tile"
+        "${GGML_HIP_CK_PATH}/example/ck_tile/01_fmha"
+    )
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/fattn-ck.cu" PROPERTIES
+        COMPILE_DEFINITIONS "GGML_HIP_CK_FA;CK_CMAKE_GPU_TARGET_IDS=0x1171;CK_ENABLE_FP16;CK_USE_WMMA;CK_TILE_USE_WMMA=1;CK_USE_XDL;CK_TILE_FMHA_FWD_FAST_EXP2=1"
+        COMPILE_OPTIONS "-std=c++20;-Wno-everything"
+    )
+endif()
+
 # TODO: do not use CUDA definitions for HIP
 if (NOT GGML_BACKEND_DL)
     target_compile_definitions(ggml PUBLIC GGML_USE_CUDA)

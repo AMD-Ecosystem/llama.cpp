@@ -222,6 +222,9 @@ option(GGML_HIP_MMQ_MFMA                    "ggml: enable MFMA MMA for CDNA in M
 option(GGML_HIP_EXPORT_METRICS              "ggml: enable kernel perf metrics output"         OFF)
 option(GGML_HIP_OFFLOAD_COMPRESS            "ggml: compress the embedded HIP device code"     ON)
 option(GGML_HIP_UNSAFE_MATH                 "ggml: compile HIP with -funsafe-math-optimizations" OFF)
+option(GGML_HIP_CK_FA                       "ggml: compile the experimental CK Qwen vision Flash Attention path" OFF)
+set   (GGML_HIP_CK_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rocm-libraries/projects/composablekernel" CACHE PATH
+                                            "ggml: path to the Composable Kernel source tree")
 option(GGML_MUSA_GRAPHS                     "ggml: use MUSA graph, experimental, unstable"    OFF)
 option(GGML_MUSA_MUDNN_COPY                 "ggml: enable muDNN for accelerated copy"         OFF)
 option(GGML_VULKAN                          "ggml: use Vulkan"                                OFF)
