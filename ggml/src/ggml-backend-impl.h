@@ -135,6 +135,9 @@ extern "C" {
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
         void * user_data;
+        // the graph is only split - which backend takes what, as a probe of a fused op's support asks -, and will
+        // not be allocated or computed
+        bool split_only;
     };
 
     struct ggml_backend_i {
