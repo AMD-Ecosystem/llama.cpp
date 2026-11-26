@@ -1,6 +1,8 @@
 #include "common.cuh"
 
-void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
+// fuse_concat: dst->src[0] is a dim 0 CONCAT that was not computed, the kernel reads its two inputs
+void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr,
+                           bool fuse_concat = false);
 
 // dst = SiLU(the convolution of each channel's state, read in place through the row index of state_rows (a GET_ROWS
 // of one cache row), and x with conv_w), and state_out = the window's last d_conv - 1 values, for one token
