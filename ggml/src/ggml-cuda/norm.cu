@@ -1146,14 +1146,23 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
 
+// block_q8_1_mmq with the D4 layout
+struct rms_norm_q8_1_mmq_d4 {
+    float  d4[4];
+    int8_t qs[128];
+};
+static_assert(sizeof(rms_norm_q8_1_mmq_d4) == 144, "unexpected block_q8_1_mmq size");
+
 // One token of the Qwen HC norm: 4 streams of 2560. The normalized values stay in shared memory
 // for the 4-row inject dot, so that matmul does not read the 84 MB activation again.
+// q8, if not null: also the MMQ q8_1 copy of xn with the D4 layout, as quantize_mmq_q8_1 writes it.
 static __global__ void rms_norm_hc_inject_f32(
         const float * __restrict__ x,
         const float * __restrict__ gamma,
         const float * __restrict__ w,
         float * __restrict__ xn,
         float * __restrict__ inj,
+        rms_norm_q8_1_mmq_d4 * __restrict__ q8,
         int n_tokens, float eps, float scale_s, float scale_b) {
     constexpr int n_embd = 2560;
     constexpr int hc     = 4;
@@ -1195,6 +1204,35 @@ static __global__ void rms_norm_hc_inject_f32(
         __syncthreads();
     }
 
+    if (q8 != nullptr) {
+        // 4 values per thread, the 8 threads of 32 values share their scale
+        static_assert(k % (4*nth) == 0, "every thread must take part in each shuffle");
+        for (int i0 = 4*tid; i0 < k; i0 += 4*nth) {
+            const float4 v = make_float4(vals[i0 + 0], vals[i0 + 1], vals[i0 + 2], vals[i0 + 3]);
+            float amax = fabsf(v.x);
+            amax = fmaxf(amax, fabsf(v.y));
+            amax = fmaxf(amax, fabsf(v.z));
+            amax = fmaxf(amax, fabsf(v.w));
+#pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+            }
+            const float d_inv = 127.0f / amax;
+            char4 q;
+            q.x = roundf(v.x*d_inv);
+            q.y = roundf(v.y*d_inv);
+            q.z = roundf(v.z*d_inv);
+            q.w = roundf(v.w*d_inv);
+
+            rms_norm_q8_1_mmq_d4 & yb = q8[(int64_t) (i0/128)*n_tokens + token];
+            const int iqs = i0 % 128;
+            ((char4 *) yb.qs)[iqs/4] = q;
+            if (iqs % 32 == 0) {
+                yb.d4[iqs/32] = 1.0f / d_inv;
+            }
+        }
+    }
+
     float dot[hc] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int i = tid; i < k; i += nth) {
         const float y = vals[i];
@@ -1221,7 +1259,7 @@ static __global__ void rms_norm_hc_inject_f32(
 }
 
 void ggml_cuda_op_rms_norm_hc_inject(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm, const ggml_tensor * scale) {
+        const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm, const ggml_tensor * scale, void * q8_1) {
     float eps;
     memcpy(&eps, rms->op_params, sizeof(float));
     const float scale_s = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
@@ -1234,6 +1272,6 @@ void ggml_cuda_op_rms_norm_hc_inject(ggml_backend_cuda_context & ctx,
     const ggml_cuda_kernel_launch_params launch = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
     ggml_cuda_kernel_launch(rms_norm_hc_inject_f32, launch,
             (const float *) rms->src[0]->data, (const float *) mul->src[1]->data, (const float *) mm->src[0]->data,
-            (float *) mul->data, (float *) dst_inj->data,
+            (float *) mul->data, (float *) dst_inj->data, (rms_norm_q8_1_mmq_d4 *) q8_1,
             n_tokens, eps, scale_s, scale_b);
 }

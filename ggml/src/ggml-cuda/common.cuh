@@ -1441,6 +1441,13 @@ struct ggml_backend_cuda_context {
     // BF16 copies of F32 MoE router weights by their data, see ggml_cuda_prepare_router_bf16
     std::unordered_map<const void *, void *> router_bf16;
 
+    // the MMQ q8_1 copy (D4 layout) of the src1 at mmq_q8_1_data that a fused HC norm wrote for the MUL_MAT
+    // mmq_q8_1_dst, until that MUL_MAT reads it or the next graph
+    const ggml_tensor * mmq_q8_1_dst  = nullptr;
+    const void *        mmq_q8_1_data = nullptr;
+    void *              mmq_q8_1_buf  = nullptr;
+    size_t              mmq_q8_1_size = 0;
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)

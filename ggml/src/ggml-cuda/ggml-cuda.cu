@@ -1175,6 +1175,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     for (auto & kv : router_bf16) {
         ggml_cuda_device_free(kv.second, device);
     }
+    if (mmq_q8_1_buf != nullptr) {
+        ggml_cuda_device_free(mmq_q8_1_buf, device);
+    }
     if (moe_scratch != nullptr) {
         ggml_cuda_device_free(moe_scratch, device);
     }
@@ -5661,6 +5664,50 @@ static int ggml_cuda_try_router_topk_moe(ggml_backend_cuda_context * cuda_ctx, g
     return ops.size();
 }
 
+// For the fused HC norm of a prompt batch: the buffer for the MMQ q8_1 copy of its output xn if the next MUL_MAT that
+// reads xn is a Q8_0 MMQ (D4 layout), which then skips its quantization (see ggml_cuda_mul_mat_q), else null.
+static void * ggml_cuda_hc_norm_mmq_q8_1(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int last,
+                                         const ggml_tensor * xn) {
+    constexpr int64_t k = 10240;
+    cuda_ctx->mmq_q8_1_dst = nullptr;
+    const int64_t n_tokens = ggml_nelements(xn) / k;
+    if (n_tokens <= MMVQ_MAX_BATCH_SIZE || ggml_nelements(xn) != k*n_tokens || !ggml_is_contiguous(xn)) {
+        return nullptr;
+    }
+    const ggml_tensor * mm = nullptr;
+    for (int j = last + 1; j < cgraph->n_nodes && mm == nullptr; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node->op == GGML_OP_MUL_MAT && node->src[1]->data == xn->data) {
+            mm = node;
+        }
+    }
+    if (mm == nullptr) {
+        return nullptr;
+    }
+    const ggml_tensor * w    = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int           cc   = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != k || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+            src1->ne[0] != k || src1->ne[1] != n_tokens || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            !ggml_cuda_should_use_mmq(w->type, cc, n_tokens, 0)) {
+        return nullptr;
+    }
+
+    // MMQ may read up to one tile width (at most 128) of columns past the last row
+    const size_t nbytes = ((size_t) n_tokens*(k/128) + 128) * 144;
+    if (nbytes > cuda_ctx->mmq_q8_1_size) {
+        if (cuda_ctx->mmq_q8_1_buf != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            ggml_cuda_device_free(cuda_ctx->mmq_q8_1_buf, cuda_ctx->device);
+        }
+        CUDA_CHECK(ggml_cuda_device_malloc(&cuda_ctx->mmq_q8_1_buf, nbytes, cuda_ctx->device, true));
+        cuda_ctx->mmq_q8_1_size = nbytes;
+    }
+    cuda_ctx->mmq_q8_1_dst  = mm;
+    cuda_ctx->mmq_q8_1_data = xn->data;
+    return cuda_ctx->mmq_q8_1_buf;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -5683,7 +5730,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     scale = cgraph->nodes[inj_last];
                     mm_i -= 1;
                 }
-                ggml_cuda_op_rms_norm_hc_inject(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[mm_i], scale);
+                ggml_cuda_op_rms_norm_hc_inject(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[mm_i], scale,
+                    ggml_cuda_hc_norm_mmq_q8_1(cuda_ctx, cgraph, inj_last, xn));
                 return inj_last - i;
             }
         }
@@ -7082,6 +7130,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_prepare_router_bf16(cuda_ctx, cgraph);
+    cuda_ctx->mmq_q8_1_dst = nullptr;
 
     if (ggml_cuda_hc_inject_on(cuda_ctx)) {
         ggml_cuda_hc_inject_reorder(cgraph);
