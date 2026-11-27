@@ -139,6 +139,10 @@ static int ggml_cuda_mmq_get_J_best(
     int ntiles_J_best = INT_MAX;
 
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+        // the J = 32 kernels use all 256 VGPRs and spill on RDNA3.5
+        if (J == 32 && GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+            continue;
+        }
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
