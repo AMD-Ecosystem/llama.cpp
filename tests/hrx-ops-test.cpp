@@ -10158,7 +10158,7 @@ static constexpr ArchitectureRow64Case kArchitectureRow64Cases[] = {
     { LLM_ARCH_MUSE_GLIMMER, true },
     { LLM_ARCH_SMOLLM3, true },
     { LLM_ARCH_PHI3, false },
-    { LLM_ARCH_GEMMA4, false },
+    { LLM_ARCH_GEMMA4, true },
     { LLM_ARCH_LLAMA, true },
     { LLM_ARCH_UNKNOWN, false },
 };
@@ -10246,9 +10246,9 @@ static void run_qwen27_matmul_policy_route_case(ggml_type type, int64_t tokens,
     ggml_free(ctx);
 }
 
-// Policy-off dispatch preservation: shared matcher changes must retain these
-// decode routes for model families that have not opted in to row64 preference.
-static void run_arch_decode_native_f32_route_case(llm_arch arch, ggml_type type, int64_t k, int64_t n) {
+static void run_arch_decode_f32_route_case(llm_arch arch, ggml_type type, int64_t k, int64_t n,
+                                           const char * expected_layout, const char * expected_format,
+                                           const char * expected_kernel = "loom_libs:ggml_mul_mat_vector_f32_f32") {
     ggml_context * ctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
     REQUIRE(ctx != nullptr);
     ggml_tensor * weight = ggml_new_tensor_2d(ctx, type, k, n);
@@ -10257,6 +10257,7 @@ static void run_arch_decode_native_f32_route_case(llm_arch arch, ggml_type type,
     ggml_tensor * output = ggml_scale(ctx, projection, 0.5f);
     ggml_cgraph * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, output);
+    const bool prefer_row64 = llm_arch_prefers_hrx_row64_weights(arch);
     for (const char * target : { "gfx1100", "gfx1151" }) {
         ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
         REQUIRE(imported.valid());
@@ -10267,19 +10268,22 @@ static void run_arch_decode_native_f32_route_case(llm_arch arch, ggml_type type,
         REQUIRE(source != nullptr);
         REQUIRE(!imported.graph.index().consumers(projection_value->id).empty());
         ggml::hrx::DispatchScheduler scheduler;
-        REQUIRE(scheduler.schedule_graph(imported.graph, { target, llm_arch_prefers_hrx_row64_weights(arch) }));
+        REQUIRE(scheduler.schedule_graph(imported.graph, { target, prefer_row64 }));
         size_t matched = 0;
         for (const auto & dispatch : scheduler.plan().dispatches) {
             for (const auto & binding : dispatch.bindings) {
                 if (binding.value != source->id) {
                     continue;
                 }
-                REQUIRE(binding.layout == ggml::hrx::kNativeWeightLayout);
-                REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id, target) ==
-                        "loom_libs:ggml_mul_mat_vector_f32_f32");
+                REQUIRE(binding.layout == expected_layout);
+                REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id, target) == expected_kernel);
                 const auto format = dispatch.kernel.compile_parameters.find("ggml.matmul.vector.weight_format");
-                REQUIRE(format != dispatch.kernel.compile_parameters.end());
-                REQUIRE(format->second == (type == GGML_TYPE_Q4_K ? "4" : "6"));
+                if (expected_format != nullptr) {
+                    REQUIRE(format != dispatch.kernel.compile_parameters.end());
+                    REQUIRE(format->second == expected_format);
+                } else {
+                    REQUIRE(format == dispatch.kernel.compile_parameters.end());
+                }
                 REQUIRE(dispatch.kernel.compile_parameters.find("ggml.matmul.vector.activation_format") ==
                         dispatch.kernel.compile_parameters.end());
                 ++matched;
@@ -10290,9 +10294,8 @@ static void run_arch_decode_native_f32_route_case(llm_arch arch, ggml_type type,
     ggml_free(ctx);
 }
 
-// Policy off preserves existing row64 choices too: this terminal projection
-// already selected the specialized Q6 row64 kernel before the preference was added.
-static void run_gemma4_decode_parent_terminal_q6_route_case() {
+// This terminal projection retains its specialized Q6 row64 reader with the family preference enabled.
+static void run_gemma4_decode_terminal_q6_route_case() {
     ggml_context * ctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
     REQUIRE(ctx != nullptr);
     ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 15360, 3840);
@@ -10582,13 +10585,36 @@ static void register_basic_ops_cases(Suite & suite) {
     }
 
     for (const ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
-        suite.host_case("gemma4_decode.parent_f32_route." + type_name(type),
-                        [type] { run_arch_decode_native_f32_route_case(LLM_ARCH_GEMMA4, type, 15360, 3840); });
+        suite.host_case("gemma4_decode.row64_f32_route." + type_name(type),
+                        [type] {
+            run_arch_decode_f32_route_case(LLM_ARCH_GEMMA4, type, 15360, 3840,
+                type == GGML_TYPE_Q4_K ? ggml::hrx::kQ4KPackedK256Row64Layout : ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout,
+                type == GGML_TYPE_Q4_K ? "44" : "46");
+        });
+        suite.host_case("gemma4_decode.unaligned_native_f32_route." + type_name(type), [type] {
+            run_arch_decode_f32_route_case(LLM_ARCH_GEMMA4, type, 15360, 3841,
+                ggml::hrx::kNativeWeightLayout, type == GGML_TYPE_Q4_K ? "4" : "6");
+        });
         suite.host_case("phi_decode.native_f32_route." + type_name(type),
-                        [type] { run_arch_decode_native_f32_route_case(LLM_ARCH_PHI3, type, 8192, 3072); });
+                        [type] {
+            run_arch_decode_f32_route_case(LLM_ARCH_PHI3, type, 8192, 3072,
+                ggml::hrx::kNativeWeightLayout, type == GGML_TYPE_Q4_K ? "4" : "6");
+        });
     }
-    suite.host_case("gemma4_decode.parent_terminal_q6_route.gfx1151", [] {
-        run_gemma4_decode_parent_terminal_q6_route_case();
+    suite.host_case("gemma4_decode.native_small_batch_q8_route.q8_0", [] {
+        run_arch_decode_f32_route_case(LLM_ARCH_GEMMA4, GGML_TYPE_Q8_0, 15360, 3840,
+            ggml::hrx::kNativeWeightLayout, nullptr, "loom_libs:ggml_mul_mat_small_batch_q8_f32");
+    });
+    for (const auto & item : { std::make_pair(GGML_TYPE_Q5_K, "5"),
+                               std::make_pair(GGML_TYPE_Q5_1, "51"), std::make_pair(GGML_TYPE_BF16, "30"),
+                               std::make_pair(GGML_TYPE_F32, "32") }) {
+        suite.host_case("gemma4_decode.native_f32_route." + type_name(item.first), [item] {
+            run_arch_decode_f32_route_case(LLM_ARCH_GEMMA4, item.first, 15360, 3840,
+                ggml::hrx::kNativeWeightLayout, item.second);
+        });
+    }
+    suite.host_case("gemma4_decode.terminal_q6_route.gfx1151", [] {
+        run_gemma4_decode_terminal_q6_route_case();
     });
     for (const ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         suite.host_case("qwen27.ssm_policy_route." + type_name(type) + ".plain",
