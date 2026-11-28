@@ -1183,6 +1183,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
         alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
         alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+        if (n_seq_tokens >= 64) {
+            // prompt batches: the two products of the same input next to each other (one launch on CUDA)
+            ggml_build_forward_expand(gf, beta);
+            ggml_build_forward_expand(gf, alpha);
+        }
     }
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);

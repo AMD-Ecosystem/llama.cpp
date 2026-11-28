@@ -2878,6 +2878,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
         return;
     }
+    if (dst->src[0] == src0 && dst->src[1] == src1 && ggml_cuda_dense_wmma_supported(ctx, src0, src1, dst)) {
+        const ggml_tensor * dsts[1] = { dst };
+        ggml_cuda_dense_wmma(ctx, dsts, 1);
+        return;
+    }
     if (ggml_cuda_should_use_mul_mat_f32_wmma(src0, src1, dst, cc)) {
         ggml_cuda_mul_mat_f32_wmma(ctx, src0, src1, dst);
         return;
@@ -2887,11 +2892,6 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         mul_mat_f32_few_rows<8><<<ne11, 256, 0, ctx.stream()>>>((const float *) src0->data, (const float *) src1->data,
             (float *) dst->data, ne00, ne01, nb01 / sizeof(float), nb11 / sizeof(float), nb1 / sizeof(float));
         CUDA_CHECK(cudaGetLastError());
-        return;
-    }
-    if (dst->src[0] == src0 && dst->src[1] == src1 && ggml_cuda_dense_wmma_supported(ctx, src0, src1, dst)) {
-        const ggml_tensor * dsts[1] = { dst };
-        ggml_cuda_dense_wmma(ctx, dsts, 1);
         return;
     }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -5960,21 +5960,26 @@ static bool ggml_cuda_dense_wmma_takes(const ggml_backend_cuda_context & ctx, co
 // ones are computed ahead, so their results must not overlap any tensor of the nodes in between, nor may those nodes
 // write the activations. True if node i was computed (with at least one other).
 static bool ggml_cuda_try_dense_wmma_group(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
+    // the products computed ahead by an earlier group (still to be skipped) leave fewer for this one
+    int free = 0;
     for (const ggml_tensor * done : ctx->dense_done) {
-        if (done != nullptr) {
-            return false;
-        }
+        free += done == nullptr;
     }
     const ggml_tensor * node = cgraph->nodes[i];
-    if (!ctx->stream_context().concurrent_events.empty() || !ggml_cuda_dense_wmma_takes(*ctx, node)) {
+    if (free == 0 || !ctx->stream_context().concurrent_events.empty() || !ggml_cuda_dense_wmma_takes(*ctx, node)) {
         return false;
     }
     const ggml_tensor * x = node->src[1];
+    const bool f32 = ggml_cuda_dense_wmma_is_f32(node->src[0]);
     const ggml_tensor * group[GGML_CUDA_DENSE_GROUP_MAX] = { node };
     int n = 1;
-    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 32 && n < GGML_CUDA_DENSE_GROUP_MAX; ++j) {
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 32 && n < GGML_CUDA_DENSE_GROUP_MAX && n <= free; ++j) {
         const ggml_tensor * nj = cgraph->nodes[j];
-        if (nj->src[1] == x && ggml_cuda_dense_wmma_takes(*ctx, nj)) {
+        bool pending = false;
+        for (const ggml_tensor * done : ctx->dense_done) {
+            pending = pending || done == nj;
+        }
+        if (!pending && nj->src[1] == x && ggml_cuda_dense_wmma_takes(*ctx, nj) && ggml_cuda_dense_wmma_is_f32(nj->src[0]) == f32) {
             bool clear = true;
             for (int k = i + 1; k < j && clear; ++k) {
                 const ggml_tensor * nk = cgraph->nodes[k];
@@ -5998,8 +6003,11 @@ static bool ggml_cuda_try_dense_wmma_group(ggml_backend_cuda_context * ctx, cons
     for (int g = 0; g < n; ++g) {
         ctx->q8_1_cache.invalidate(group[g]);
     }
-    for (int g = 1; g < n; ++g) {
-        ctx->dense_done[g - 1] = group[g];
+    for (int g = 1, s = 0; g < n; ++g) {
+        while (ctx->dense_done[s] != nullptr) {
+            ++s;
+        }
+        ctx->dense_done[s] = group[g];
     }
     ggml_cuda_dense_wmma(*ctx, group, n);
     return true;
@@ -7544,6 +7552,9 @@ static void ggml_cuda_prepare_router_bf16(ggml_backend_cuda_context * cuda_ctx, 
 static void ggml_cuda_prepare_dense_bf16(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * mm = cgraph->nodes[i];
+        if (mm->op == GGML_OP_MUL_MAT) {
+            ggml_cuda_dense_wmma_prepare_f32(*cuda_ctx, mm->src[0]);
+        }
         if (mm->op != GGML_OP_MUL_MAT || !ggml_cuda_dense_wmma_wants_copy(*cuda_ctx, mm->src[0])) {
             continue;
         }

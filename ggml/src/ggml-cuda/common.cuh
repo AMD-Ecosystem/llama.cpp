@@ -1455,6 +1455,8 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const void *, void *> router_bf16;
     // tiled BF16 copies of weights by their data, see ggml_cuda_prepare_dense_bf16
     std::unordered_map<const void *, void *> dense_bf16;
+    // whether F32 weights (by their data) hold BF16 values only, see ggml_cuda_dense_wmma_prepare_f32
+    std::unordered_map<const void *, bool> dense_f32_bf16;
 
     // the activations that ggml_cuda_dense_wmma rounded to BF16 into dense_x_buf last, on dense_x_stream
     const ggml_tensor * dense_x_src    = nullptr;

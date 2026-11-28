@@ -233,6 +233,183 @@ static __global__ void __launch_bounds__(2 * BR) dense_wmma_kernel(const dense_w
 #endif // defined(AMD_WMMA_256B_AVAILABLE)
 }
 
+// x = h + l with h and l rounded to BF16 (to about 2^-16 relative), pairs packed with the first value in the low halves
+static __device__ __forceinline__ void dw_split(const float a, const float b, uint32_t & h, uint32_t & l) {
+    h = dw_pack_bf16(a, b);
+    l = dw_pack_bf16(a - __uint_as_float(h << 16), b - __uint_as_float(h & 0xFFFF0000u));
+}
+
+struct dense_wmma_f32_args {
+    const float * w[GGML_CUDA_DENSE_GROUP_MAX];     // F32 weights, rows of K values
+    int64_t       sw[GGML_CUDA_DENSE_GROUP_MAX];    // their row strides in values
+    float *       dst[GGML_CUDA_DENSE_GROUP_MAX];
+    int64_t       sd[GGML_CUDA_DENSE_GROUP_MAX];
+    int           rows[GGML_CUDA_DENSE_GROUP_MAX];
+    int           tile0[GGML_CUDA_DENSE_GROUP_MAX + 1];
+    const float * x;                                // F32 activations, K per token at stride sx
+    int64_t       sx;
+    int           K, N;
+    int           tiles_t;
+};
+
+// The F32 variant for F32 weights (routers and gates of a few dozen rows, a small part of the time): both operands are
+// read in place as F32 and split into BF16 high and residual parts on the way to the LDS, each product as
+// lo*hi + hi*lo + hi*hi, so that the results are within about FP32 rounding of an F32 GEMM (BF16 activations cost the
+// routing and the decays of the linear attention measurable quality). With W_BF16 the weights are BF16 values (as
+// those of the Qwen routers and gates), whose residual parts are zero: lo*hi + hi*hi. Blocks of 128 tokens x 128 rows as
+// in dense_wmma_kernel, the last row tile of a product may be partial.
+template <bool W_BF16>
+static __global__ void __launch_bounds__(2 * DW_BR) dense_wmma_f32_kernel(const dense_wmma_f32_args a) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    constexpr int BR = DW_BR;
+    constexpr int NT = 2 * BR;
+    constexpr int CR = DW_BK / 8;
+    constexpr int CX = DW_BT * CR / NT;
+    constexpr int CW = BR * CR / NT;
+    __shared__ __attribute__((aligned(16))) uint16_t xs[2][DW_BT * DW_BK]; // high, residual
+    __shared__ __attribute__((aligned(16))) uint16_t ws[W_BF16 ? 1 : 2][BR * DW_BK];
+
+    const int bid = blockIdx.x;
+    const int kb  = bid / DW_SPLIT;
+    const int tt  = kb % a.tiles_t;
+    const int rt  = (kb / a.tiles_t) * DW_SPLIT + bid % DW_SPLIT;
+    if (rt >= a.tile0[GGML_CUDA_DENSE_GROUP_MAX]) {
+        return;
+    }
+
+    int g = 0;
+#pragma unroll
+    for (int k = 1; k < GGML_CUDA_DENSE_GROUP_MAX; ++k) {
+        g += rt >= a.tile0[k];
+    }
+    const float * w   = a.w[g];
+    float *       dst = a.dst[g];
+    const int64_t sd  = a.sd[g];
+    const int     nr  = a.rows[g];
+    const int     K   = a.K, N = a.N;
+
+    const int tid = threadIdx.x;
+    const int t0  = tt * DW_BT;
+    const int r0  = (rt - a.tile0[g]) * BR;
+
+    // as in dense_wmma_kernel, chunks of 8 values; a token past N and a row past nr read token / row 0 instead
+    const float * xp[CX];
+    const float * wp[CW];
+    int xo[CX], wo[CW];
+#pragma unroll
+    for (int j = 0; j < CX; ++j) {
+        const int ci = tid + j * NT, t = ci / CR, c = ci % CR;
+        xp[j] = a.x + (int64_t) (t0 + t < N ? t0 + t : 0) * a.sx + 8 * c;
+        xo[j] = dw_off(t, c);
+    }
+#pragma unroll
+    for (int j = 0; j < CW; ++j) {
+        const int ci = tid + j * NT, r = ci / CR, c = ci % CR, R = r0 + r;
+        wp[j] = w + (int64_t) (R < nr ? R : 0) * a.sw[g] + 8 * c;
+        wo[j] = dw_off(r, c);
+    }
+
+    float4 xv[CX][2], wv[CW][2];
+#define DWF_LOAD(s)                                                                                                   \
+    _Pragma("unroll") for (int j = 0; j < CX; ++j) {                                                                   \
+        xv[j][0] = *(const float4 *) (xp[j] + (s) * DW_BK); xv[j][1] = *(const float4 *) (xp[j] + (s) * DW_BK + 4);    \
+    }                                                                                                                 \
+    _Pragma("unroll") for (int j = 0; j < CW; ++j) {                                                                   \
+        wv[j][0] = *(const float4 *) (wp[j] + (s) * DW_BK); wv[j][1] = *(const float4 *) (wp[j] + (s) * DW_BK + 4);    \
+    }
+#define DWF_SPLIT_STORE(v, t, o)                                                                       \
+    {                                                                                                 \
+        uint32_t h0, h1, h2, h3, l0, l1, l2, l3;                                                      \
+        dw_split((v)[0].x, (v)[0].y, h0, l0); dw_split((v)[0].z, (v)[0].w, h1, l1);                   \
+        dw_split((v)[1].x, (v)[1].y, h2, l2); dw_split((v)[1].z, (v)[1].w, h3, l3);                   \
+        *(dw_uint4 *) ((t)[0] + (o)) = dw_uint4{h0, h1, h2, h3};                                      \
+        *(dw_uint4 *) ((t)[1] + (o)) = dw_uint4{l0, l1, l2, l3};                                      \
+    }
+#define DWF_STORE()                                                                                          \
+    _Pragma("unroll") for (int j = 0; j < CX; ++j) { DWF_SPLIT_STORE(xv[j], xs, xo[j]) }                   \
+    _Pragma("unroll") for (int j = 0; j < CW; ++j) {                                                         \
+        if constexpr (W_BF16) {                                                                              \
+            *(dw_uint4 *) (ws[0] + wo[j]) = dw_uint4{dw_pack_bf16(wv[j][0].x, wv[j][0].y), dw_pack_bf16(wv[j][0].z, wv[j][0].w), \
+                                                     dw_pack_bf16(wv[j][1].x, wv[j][1].y), dw_pack_bf16(wv[j][1].z, wv[j][1].w)}; \
+        } else {                                                                                             \
+            DWF_SPLIT_STORE(wv[j], ws, wo[j])                                                                \
+        }                                                                                                    \
+    }
+
+    const int lane = threadIdx.x % 32, wave = threadIdx.x / 32, hw = lane / 16, r16 = lane % 16;
+    const int wt = 64 * (wave % 2);
+    const int wr = 32 * (wave / 2);
+
+    dw_float8 acc[4][2] = {};
+
+    const int steps = K / DW_BK;
+    DWF_LOAD(0);
+    DWF_STORE();
+    if (steps > 1) {
+        DWF_LOAD(1);
+    }
+    dw_lds_sync();
+
+    for (int s = 0; s < steps; ++s) {
+#pragma unroll
+        for (int kk = 0; kk < DW_BK / 16; ++kk) {
+            dw_short16 bh[2], bl[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                bh[j] = dw_frag(ws[0], wr + 16 * j + r16, 2 * kk);
+                if constexpr (!W_BF16) {
+                    bl[j] = dw_frag(ws[W_BF16 ? 0 : 1], wr + 16 * j + r16, 2 * kk);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const dw_short16 ah = dw_frag(xs[0], wt + 16 * i + r16, 2 * kk);
+                const dw_short16 al = dw_frag(xs[1], wt + 16 * i + r16, 2 * kk);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh[j], acc[i][j]);
+                    if constexpr (!W_BF16) {
+                        acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl[j], acc[i][j]);
+                    }
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh[j], acc[i][j]);
+                }
+            }
+        }
+        if (s + 1 < steps) {
+            dw_lds_sync();
+            DWF_STORE();
+            if (s + 2 < steps) {
+                DWF_LOAD(s + 2);
+            }
+            dw_lds_sync();
+        }
+    }
+#undef DWF_LOAD
+#undef DWF_SPLIT_STORE
+#undef DWF_STORE
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int t = t0 + wt + 16 * i + 2 * v + hw;
+            if (t < N) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int r = r0 + wr + 16 * j + r16;
+                    if (r < nr) {
+                        dst[(int64_t) t * sd + r] = acc[i][j][v];
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+}
+
 static bool dense_wmma_enabled(const int cc) {
     static const bool disabled = getenv("GGML_CUDA_NO_DENSE_WMMA") != nullptr;
     return !disabled && GGML_CUDA_CC_IS_RDNA3(cc);
@@ -241,6 +418,14 @@ static bool dense_wmma_enabled(const int cc) {
 // the shape of a weight that the kernel takes: whole row tiles and K steps
 static bool dense_wmma_weight_shape(const ggml_tensor * w) {
     return w->ne[1] % DW_BR == 0 && w->ne[0] % DW_BK == 0 && w->ne[2] == 1 && w->ne[3] == 1;
+}
+
+// an F32 weight that the F32 variant reads in place: routers and gates of a few dozen rows or more, whole K steps
+static bool dense_wmma_f32_weight(const ggml_tensor * w) {
+    static const bool off = getenv("GGML_CUDA_NO_DENSE_F32") != nullptr;
+    return !off && w->type == GGML_TYPE_F32 && w->ne[1] > 8 && w->ne[0] % DW_BK == 0 && w->ne[2] == 1 && w->ne[3] == 1 &&
+        w->nb[0] == sizeof(float) && w->nb[1] % 16 == 0 && (uintptr_t) w->data % 16 == 0 && w->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 }
 
 // a weight that gets a tiled BF16 copy: BF16, or a K-quant one that a prompt batch would multiply with hipBLAS (no MMQ
@@ -279,15 +464,89 @@ bool ggml_cuda_dense_wmma_supported(const ggml_backend_cuda_context & ctx, const
     if (!dense_wmma_enabled(ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
     }
-    return dense_wmma_weight(ctx, src0) != nullptr && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src1->ne[2] == 1 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 &&
-        (uintptr_t) src1->data % 16 == 0 && dst->nb[0] == sizeof(float) && dst->nb[1] % sizeof(float) == 0;
+    return (dense_wmma_weight(ctx, src0) != nullptr || dense_wmma_f32_weight(src0)) && src1->type == GGML_TYPE_F32 &&
+        dst->type == GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float) &&
+        src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 && dst->nb[0] == sizeof(float) &&
+        dst->nb[1] % sizeof(float) == 0;
+}
+
+bool ggml_cuda_dense_wmma_is_f32(const ggml_tensor * w) {
+    return dense_wmma_f32_weight(w);
+}
+
+// ORs the low halves of n F32 values into *bits
+static __global__ void dense_wmma_low_bits(const uint32_t * __restrict__ x, const int64_t n, uint32_t * __restrict__ bits) {
+    uint32_t b = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        b |= x[i] & 0xFFFFu;
+    }
+    if (b != 0) {
+        atomicOr(bits, b);
+    }
+}
+
+void ggml_cuda_dense_wmma_prepare_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
+    if (!dense_wmma_enabled(ggml_cuda_info().devices[ctx.device].cc) || !dense_wmma_f32_weight(w) ||
+            ctx.dense_f32_bf16.count(w->data) != 0 || !ggml_is_contiguous(w)) {
+        return;
+    }
+    ggml_cuda_pool_alloc<uint32_t> bits(ctx.pool(), 1);
+    CUDA_CHECK(cudaMemsetAsync(bits.get(), 0, sizeof(uint32_t), ctx.stream()));
+    dense_wmma_low_bits<<<64, 256, 0, ctx.stream()>>>((const uint32_t *) w->data, ggml_nelements(w), bits.get());
+    CUDA_CHECK(cudaGetLastError());
+    uint32_t h = 1;
+    CUDA_CHECK(cudaMemcpyAsync(&h, bits.get(), sizeof(uint32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    ctx.dense_f32_bf16[w->data] = h == 0;
+}
+
+static void dense_wmma_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * const * dsts, const int n) {
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    dense_wmma_f32_args a = {};
+    bool w_bf16 = true;
+    int tiles = 0;
+    for (int g = 0; g < GGML_CUDA_DENSE_GROUP_MAX; ++g) {
+        a.tile0[g] = tiles;
+        if (g >= n) {
+            a.tile0[g] = INT_MAX;
+            continue;
+        }
+        const ggml_tensor * dst = dsts[g];
+        const ggml_tensor * w   = dst->src[0];
+        GGML_ASSERT(dst->src[1] == src1 && dense_wmma_f32_weight(w));
+        const auto it = ctx.dense_f32_bf16.find(w->data);
+        w_bf16 = w_bf16 && it != ctx.dense_f32_bf16.end() && it->second;
+        a.w[g]    = (const float *) w->data;
+        a.sw[g]   = w->nb[1] / sizeof(float);
+        a.dst[g]  = (float *) dst->data;
+        a.sd[g]   = dst->nb[1] / sizeof(float);
+        a.rows[g] = w->ne[1];
+        tiles += (w->ne[1] + DW_BR - 1) / DW_BR;
+    }
+    a.x  = (const float *) src1->data;
+    a.sx = src1->nb[1] / sizeof(float);
+    a.K  = src1->ne[0];
+    a.N  = src1->ne[1];
+    a.tiles_t = (a.N + DW_BT - 1) / DW_BT;
+    a.tile0[GGML_CUDA_DENSE_GROUP_MAX] = tiles;
+
+    const dim3 grid(a.tiles_t * ((tiles + DW_SPLIT - 1) / DW_SPLIT) * DW_SPLIT);
+    if (w_bf16) {
+        dense_wmma_f32_kernel<true><<<grid, 2 * DW_BR, 0, ctx.stream()>>>(a);
+    } else {
+        dense_wmma_f32_kernel<false><<<grid, 2 * DW_BR, 0, ctx.stream()>>>(a);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 static const uint16_t * dense_wmma_x(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int K, int N);
 
 void ggml_cuda_dense_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * const * dsts, const int n) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_DENSE_GROUP_MAX);
+    if (dense_wmma_f32_weight(dsts[0]->src[0])) {
+        dense_wmma_f32(ctx, dsts, n);
+        return;
+    }
     const ggml_tensor * src1 = dsts[0]->src[1];
     const int K = src1->ne[0];
     const int N = src1->ne[1];
@@ -361,6 +620,13 @@ void ggml_cuda_dense_wmma(ggml_backend_cuda_context &, const ggml_tensor * const
 
 bool ggml_cuda_dense_wmma_wants_copy(const ggml_backend_cuda_context &, const ggml_tensor *) {
     return false;
+}
+
+bool ggml_cuda_dense_wmma_is_f32(const ggml_tensor *) {
+    return false;
+}
+
+void ggml_cuda_dense_wmma_prepare_f32(ggml_backend_cuda_context &, const ggml_tensor *) {
 }
 
 void ggml_cuda_dense_wmma_retile(const void *, int64_t, void *, int64_t, int, cudaStream_t) {
