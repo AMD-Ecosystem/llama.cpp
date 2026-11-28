@@ -38,131 +38,97 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
     }
 }
 
-// Prompt batches: a thread sums 4 consecutive columns with 16 byte loads, all the experts' loads in flight at once.
-// The expressions and their order are those of moe_weighted_reduction_f32, so the sums are bit for bit the same.
-template <int N_EXPERT>
-static __global__ void __launch_bounds__(128) moe_weighted_reduction_f32_x4(const float * __restrict__ experts,
-                                                                           const float * __restrict__ expert_scale,
-                                                                           const float * __restrict__ weights,
-                                                                           float * __restrict__ dst,
-                                                                           const int64_t n_embd) {
+// 4 consecutive values of an expert's row: F32, or BF16 (the MoE down products of a prompt batch)
+template <typename T>
+static __device__ __forceinline__ float4 moe_reduce_load4(const T * row, const int64_t col);
+
+template <>
+__device__ __forceinline__ float4 moe_reduce_load4<float>(const float * row, const int64_t col) {
+    return *(const float4 *) (row + col);
+}
+
+template <>
+__device__ __forceinline__ float4 moe_reduce_load4<uint16_t>(const uint16_t * row, const int64_t col) {
+    const uint2 u = *(const uint2 *) (row + col);
+    return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u),
+                       __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
+}
+
+// Prompt batches: 4 columns per thread, the rows of all N experts loaded before the sum. The sum is that of
+// moe_weighted_reduction_f32, bit for bit: (e * s) * w rounded twice for the first expert, then fma(e * s, w, sum),
+// written out because the compiler is free to contract the scalar loop differently here.
+template <typename T, int N>
+static __global__ void __launch_bounds__(128) moe_weighted_reduction_x4(const T * __restrict__ experts,
+                                                                       const float * __restrict__ expert_scale,
+                                                                       const float * __restrict__ weights,
+                                                                       float * __restrict__ dst,
+                                                                       const int64_t n_embd) {
     const int64_t token = blockIdx.y;
-    const int64_t col   = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int64_t col   = 4 * ((int64_t) blockIdx.x * blockDim.x + threadIdx.x);
     if (col >= n_embd) {
         return;
     }
+    const uint64_t row0 = (uint64_t) token * N;
 
-    const uint64_t first_row = (uint64_t) token * N_EXPERT;
-    const float4 * src       = (const float4 *) (experts + first_row * n_embd + col);
-    const int64_t  stride4   = n_embd / 4;
-
-    float4 v[N_EXPERT];
+    float4 e[N];
 #pragma unroll
-    for (int expert = 0; expert < N_EXPERT; ++expert) {
-        v[expert] = src[expert * stride4];
+    for (int i = 0; i < N; ++i) {
+        e[i] = moe_reduce_load4<T>(experts + (row0 + i) * n_embd, col);
+    }
+    float s[N], w[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        s[i] = expert_scale != nullptr ? expert_scale[row0 + i] : 1.0f;
+        w[i] = weights[row0 + i];
     }
 
-    // sum_0 = (e_0 * s_0) * w_0 with both products rounded, sum_i = fma(e_i * s_i, w_i, sum_{i-1}): what the compiler makes
-    // of the scalar kernel's loop. Spelled out because the compiler may otherwise pick another product to fuse here.
-    const float first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    const float w0          = weights[first_row];
     float4 sum;
-    sum.x = __fmul_rn(__fmul_rn(v[0].x, first_scale), w0);
-    sum.y = __fmul_rn(__fmul_rn(v[0].y, first_scale), w0);
-    sum.z = __fmul_rn(__fmul_rn(v[0].z, first_scale), w0);
-    sum.w = __fmul_rn(__fmul_rn(v[0].w, first_scale), w0);
-
+    sum.x = __fmul_rn(__fmul_rn(e[0].x, s[0]), w[0]);
+    sum.y = __fmul_rn(__fmul_rn(e[0].y, s[0]), w[0]);
+    sum.z = __fmul_rn(__fmul_rn(e[0].z, s[0]), w[0]);
+    sum.w = __fmul_rn(__fmul_rn(e[0].w, s[0]), w[0]);
 #pragma unroll
-    for (int expert = 1; expert < N_EXPERT; ++expert) {
-        const uint64_t row   = first_row + expert;
-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        const float   w     = weights[row];
-        sum.x = fmaf(__fmul_rn(v[expert].x, scale), w, sum.x);
-        sum.y = fmaf(__fmul_rn(v[expert].y, scale), w, sum.y);
-        sum.z = fmaf(__fmul_rn(v[expert].z, scale), w, sum.z);
-        sum.w = fmaf(__fmul_rn(v[expert].w, scale), w, sum.w);
+    for (int i = 1; i < N; ++i) {
+        sum.x = fmaf(__fmul_rn(e[i].x, s[i]), w[i], sum.x);
+        sum.y = fmaf(__fmul_rn(e[i].y, s[i]), w[i], sum.y);
+        sum.z = fmaf(__fmul_rn(e[i].z, s[i]), w[i], sum.z);
+        sum.w = fmaf(__fmul_rn(e[i].w, s[i]), w[i], sum.w);
     }
     *(float4 *) (dst + token * n_embd + col) = sum;
 }
 
-// as moe_weighted_reduction_f32_x4 with the experts' rows stored as BF16
-template <int N_EXPERT>
-static __global__ void __launch_bounds__(128) moe_weighted_reduction_bf16_x4(const uint16_t * __restrict__ experts,
-                                                                            const float * __restrict__ expert_scale,
-                                                                            const float * __restrict__ weights,
-                                                                            float * __restrict__ dst,
-                                                                            const int64_t n_embd) {
-    const int64_t token = blockIdx.y;
-    const int64_t col   = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    if (col >= n_embd) {
-        return;
-    }
-
-    const uint64_t first_row = (uint64_t) token * N_EXPERT;
-    const uint2 *  src       = (const uint2 *) (experts + first_row * n_embd + col);
-    const int64_t  stride4   = n_embd / 4;
-
-    float4 v[N_EXPERT];
-#pragma unroll
-    for (int expert = 0; expert < N_EXPERT; ++expert) {
-        const uint2 u = src[expert * stride4];
-        v[expert] = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u),
-                                __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
-    }
-
-    const float first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    const float w0          = weights[first_row];
-    float4 sum;
-    sum.x = __fmul_rn(__fmul_rn(v[0].x, first_scale), w0);
-    sum.y = __fmul_rn(__fmul_rn(v[0].y, first_scale), w0);
-    sum.z = __fmul_rn(__fmul_rn(v[0].z, first_scale), w0);
-    sum.w = __fmul_rn(__fmul_rn(v[0].w, first_scale), w0);
-
-#pragma unroll
-    for (int expert = 1; expert < N_EXPERT; ++expert) {
-        const uint64_t row   = first_row + expert;
-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        const float   w     = weights[row];
-        sum.x = fmaf(__fmul_rn(v[expert].x, scale), w, sum.x);
-        sum.y = fmaf(__fmul_rn(v[expert].y, scale), w, sum.y);
-        sum.z = fmaf(__fmul_rn(v[expert].z, scale), w, sum.z);
-        sum.w = fmaf(__fmul_rn(v[expert].w, scale), w, sum.w);
-    }
-    *(float4 *) (dst + token * n_embd + col) = sum;
-}
-
-// the longest reduction the x4 kernel is instantiated for (the graph matcher accepts at most 15 experts)
+// the most experts per token that the x4 kernel is instantiated for
 #define MOE_WEIGHTED_REDUCTION_MAX_EXPERTS_X4 15
 
-template <int N_EXPERT>
-static bool launch_moe_weighted_reduction_x4(const void * experts, const bool bf16, const float * expert_scale,
-                                             const float * weights, float * dst, int64_t n_embd, int64_t n_tokens,
-                                             int n_expert_used, cudaStream_t stream) {
-    if constexpr (N_EXPERT > 1) {
-        if (n_expert_used != N_EXPERT) {
-            return launch_moe_weighted_reduction_x4<N_EXPERT - 1>(
-                experts, bf16, expert_scale, weights, dst, n_embd, n_tokens, n_expert_used, stream);
+template <typename T, int N = MOE_WEIGHTED_REDUCTION_MAX_EXPERTS_X4>
+static void launch_moe_weighted_reduction_x4(const T * experts, const float * expert_scale, const float * weights,
+                                             float * dst, const int64_t n_embd, const int64_t n_tokens,
+                                             const int n_expert_used, cudaStream_t stream) {
+    if constexpr (N > 1) {
+        if (n_expert_used < N) {
+            launch_moe_weighted_reduction_x4<T, N - 1>(experts, expert_scale, weights, dst, n_embd, n_tokens,
+                                                       n_expert_used, stream);
+            return;
         }
         constexpr int threads = 128;
         const dim3 blocks((n_embd / 4 + threads - 1) / threads, n_tokens, 1);
-        if (bf16) {
-            moe_weighted_reduction_bf16_x4<N_EXPERT>
-                <<<blocks, threads, 0, stream>>>((const uint16_t *) experts, expert_scale, weights, dst, n_embd);
-        } else {
-            moe_weighted_reduction_f32_x4<N_EXPERT>
-                <<<blocks, threads, 0, stream>>>((const float *) experts, expert_scale, weights, dst, n_embd);
-        }
-        return true;
+        moe_weighted_reduction_x4<T, N><<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd);
+    } else {
+        GGML_ABORT("the x4 MoE reduction needs at least 2 experts");
     }
-    return false;
 }
 
-bool ggml_cuda_moe_weighted_reduction_bf16_supported(const ggml_tensor * experts) {
+// the x4 kernel takes it: a prompt batch of 2..15 experts per token, whole aligned 4-column groups
+static bool moe_weighted_reduction_x4_shape(const ggml_tensor * experts, const ggml_tensor * dst) {
     const int64_t n_embd        = experts->ne[0];
     const int64_t n_expert_used = experts->ne[1];
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
     return n_tokens >= 16 && n_embd % 4 == 0 && n_expert_used >= 2 && n_expert_used <= MOE_WEIGHTED_REDUCTION_MAX_EXPERTS_X4 &&
-        ggml_is_contiguous(experts) && (uintptr_t) experts->data % 16 == 0;
+        ggml_is_contiguous(experts) && (uintptr_t) experts->data % 16 == 0 && (dst == nullptr || (uintptr_t) dst->data % 16 == 0);
+}
+
+bool ggml_cuda_moe_weighted_reduction_bf16_supported(const ggml_tensor * experts) {
+    return moe_weighted_reduction_x4_shape(experts, nullptr);
 }
 
 static void launch_moe_weighted_reduction(const float * experts,
@@ -206,8 +172,8 @@ bool ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
 
     if (experts_bf16) {
         // the experts' rows as BF16, see ggml_cuda_moe_weighted_reduction_bf16_supported
-        GGML_ASSERT(ggml_cuda_moe_weighted_reduction_bf16_supported(experts) && (uintptr_t) dst->data % 16 == 0);
-        launch_moe_weighted_reduction_x4<MOE_WEIGHTED_REDUCTION_MAX_EXPERTS_X4>(experts->data, true,
+        GGML_ASSERT(moe_weighted_reduction_x4_shape(experts, dst));
+        launch_moe_weighted_reduction_x4<uint16_t>((const uint16_t *) experts->data,
             expert_scale ? (const float *) expert_scale->data : nullptr, (const float *) weights->data, (float *) dst->data,
             n_embd, n_tokens, (int) n_expert_used, stream);
         CUDA_CHECK(cudaGetLastError());
@@ -216,12 +182,11 @@ bool ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
 
     // RDNA3.5 prompt batches without the q8_1 copy: 4 columns per thread (GGML_HIP_MOE_REDUCE_X4=0 turns it off)
     static const int env_x4 = ggml_cuda_env_switch("GGML_HIP_MOE_REDUCE_X4");
-    if (!q8_1 && n_tokens >= 16 && n_embd % 4 == 0 && n_expert_used <= MOE_WEIGHTED_REDUCTION_MAX_EXPERTS_X4 &&
-            ggml_cuda_switch_or_rdna3_5(env_x4, ggml_cuda_info().devices[ctx.device].cc) &&
-            (uintptr_t) experts->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 &&
-            launch_moe_weighted_reduction_x4<MOE_WEIGHTED_REDUCTION_MAX_EXPERTS_X4>(
-                experts->data, false, expert_scale ? (const float *) expert_scale->data : nullptr,
-                (const float *) weights->data, (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream)) {
+    if (!q8_1 && moe_weighted_reduction_x4_shape(experts, dst) &&
+            ggml_cuda_switch_or_rdna3_5(env_x4, ggml_cuda_info().devices[ctx.device].cc)) {
+        launch_moe_weighted_reduction_x4<float>((const float *) experts->data,
+            expert_scale ? (const float *) expert_scale->data : nullptr, (const float *) weights->data, (float *) dst->data,
+            n_embd, n_tokens, (int) n_expert_used, stream);
         CUDA_CHECK(cudaGetLastError());
         return false;
     }
