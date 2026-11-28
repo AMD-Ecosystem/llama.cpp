@@ -42,7 +42,8 @@ bool ggml_cuda_mmvq_norm_gate_supported(ggml_type type);
 void ggml_cuda_mul_mat_vec_q_norm_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * rms,
                                        const ggml_tensor * norm_w, ggml_tensor * dst, const ggml_tensor * q8_1_tensor);
 
-bool ggml_cuda_mmvq_moe_down_shared_supported(ggml_type type, ggml_type type_s);
+// rp: routed experts repacked by moe-wmma.cu
+bool ggml_cuda_mmvq_moe_down_shared_supported(ggml_type type, ggml_type type_s, bool rp = false);
 
 // dst = the routing-weighted sum of the routed experts' down products (down, a MUL_MAT_ID) + the shared expert's down
 // product times the sigmoid of its gate, for one token in one kernel: y_q8_1 and y_s_q8_1 are MMVQ's q8_1 copies of the

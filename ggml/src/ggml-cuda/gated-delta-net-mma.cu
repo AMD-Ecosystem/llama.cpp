@@ -391,7 +391,9 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     }
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
-    if (!GGML_CUDA_CC_IS_RDNA3_5(info.cc) || a.n_tokens < 2048) {
+    // gated_delta_net_chunk_cuda (gated_delta_net.cu) is faster on RDNA3.5 for prompts
+    static const bool use_mma = getenv("GGML_CUDA_GDN_MMA") != nullptr;
+    if (!use_mma || !GGML_CUDA_CC_IS_RDNA3_5(info.cc) || a.n_tokens < 2048) {
         return gdn_path::ar;
     }
     return init<16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;

@@ -13897,6 +13897,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             true, 16, 8, b, false, true, false));
     }
 
+    // MoE gate/up + GLU and down shapes of the BF16 WMMA kernels on repacked experts (HIP, GGML_CUDA_MOE_WMMA=2)
+    for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ2_S}) {
+        for (int64_t n_tokens : {1, 3, 17, 200, 300}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n_tokens, 640, 2560,
+                true, 32, 8, true, false, true, false, {1, 1}));
+        }
+    }
+    for (ggml_type type : {GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
+        for (int64_t n_tokens : {1, 3, 17, 200, 300}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 32, 8, false, 2560, n_tokens, 640));
+        }
+    }
+
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
     // columns on both sides of the 8 and 16 column tiles
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,

@@ -1425,6 +1425,19 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * hc_inject_node = nullptr;
     float *             hc_inject_buf  = nullptr;
 
+    // the pre-mix of a prompt batch whose values the fused hyper-connection kernel also wrote as BF16 (rounded to nearest
+    // even, as the BF16 conversions of the products) into hc_bf16_buf, K per token, for the products that read it
+    const ggml_tensor * hc_bf16_src  = nullptr;
+    uint16_t *          hc_bf16_buf  = nullptr;
+    size_t              hc_bf16_size = 0;
+
+    // the GLU result of a prompt batch that the fused MoE gate/up kernel wrote as BF16 for the down MUL_MAT_ID (see
+    // ggml_cuda_moe_wmma_glu)
+    const ggml_tensor * moe_bf16_src = nullptr;
+    // the experts' rows of a prompt batch that the down MUL_MAT_ID writes as BF16 for the weighted reduction that reads them
+    const ggml_tensor * moe_down_bf16 = nullptr;
+
+
     // the routed experts' down product whose stage the fused routed + shared expert gate/up prepared in moe_scratch:
     // the shared expert's gate, the routing weights from 1 and the ids from QK8_1 (see ggml_cuda_moe_down_fusion)
     const ggml_tensor * moe_down_node = nullptr;
@@ -1440,6 +1453,16 @@ struct ggml_backend_cuda_context {
 
     // BF16 copies of F32 MoE router weights by their data, see ggml_cuda_prepare_router_bf16
     std::unordered_map<const void *, void *> router_bf16;
+    // tiled BF16 copies of weights by their data, see ggml_cuda_prepare_dense_bf16
+    std::unordered_map<const void *, void *> dense_bf16;
+
+    // the activations that ggml_cuda_dense_wmma rounded to BF16 into dense_x_buf last, on dense_x_stream
+    const ggml_tensor * dense_x_src    = nullptr;
+    cudaStream_t        dense_x_stream = nullptr;
+    void *              dense_x_buf    = nullptr;
+    size_t              dense_x_size   = 0;
+    // later MUL_MATs that ggml_cuda_try_dense_wmma_group computed with an earlier one of the same activations
+    const ggml_tensor * dense_done[4]  = {};
 
     // the MMQ q8_1 copy (D4 layout) of the src1 at mmq_q8_1_data that a fused HC norm wrote for the MUL_MAT
     // mmq_q8_1_dst, until that MUL_MAT reads it or the next graph

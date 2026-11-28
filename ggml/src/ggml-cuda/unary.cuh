@@ -95,6 +95,11 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
                             block_q8_1 * q8_1 = nullptr);
 
+// unary+mul (F32) for a prompt-batch MMQ that reads the result as src1 with k columns: writes the MMQ q8_1 copy (D4 layout)
+// into q8 and the F32 result only with write_dst
+void ggml_cuda_op_unary_mul_mmq_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                                     void * q8, int64_t k, int64_t n_tokens, bool write_dst);
+
 // unary(scale(x)); returns whether it also wrote q8_1, MMVQ's q8_1 copy of unary_node with its rows padded to
 // MATRIX_ROW_PADDING (when q8_1 is not nullptr)
 bool ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * unary_node,

@@ -1,4 +1,6 @@
 #include "mmvq.cuh"
+#include "moe-wmma.cuh"
+#include "moe-wmma-vecdot.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -1939,6 +1941,32 @@ bool ggml_cuda_mmvq_moe_glu_shared_supported(ggml_type type, ggml_type type_s) {
     return type_s == GGML_TYPE_Q6_K && (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ2_S);
 }
 
+// the GLU of the up and gate products of a row as mul_mat_vec_q applies it with the fusion
+static __device__ __forceinline__ float mmvq_moe_glu_apply(const float tmp, const float tmp_gate, const ggml_glu_op glu_op,
+        const float glu_limit) {
+    // the zero biases mul_mat_vec_q adds with the fusion
+    float result     = tmp + 0.0f;
+    float gate_value = tmp_gate + 0.0f;
+    switch (glu_op) {
+        case GGML_GLU_OP_SWIGLU:
+            result *= ggml_cuda_op_silu_single(gate_value);
+            break;
+        case GGML_GLU_OP_GEGLU:
+            result *= ggml_cuda_op_gelu_single(gate_value);
+            break;
+        case GGML_GLU_OP_SWIGLU_OAI:
+            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+            break;
+        case GGML_GLU_OP_SWIGLU_CLAMP:
+            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+            break;
+        default:
+            result = result * gate_value;
+            break;
+    }
+    return result;
+}
+
 // up . y and gate . y for one row with the GLU, as mul_mat_vec_q computes them with one warp per row and block
 template <ggml_type type>
 static __device__ __forceinline__ float mmvq_moe_glu_row(
@@ -1964,28 +1992,34 @@ static __device__ __forceinline__ float mmvq_moe_glu_row(
     }
     tmp      = warp_reduce_sum<warp_size>(tmp);
     tmp_gate = warp_reduce_sum<warp_size>(tmp_gate);
+    return mmvq_moe_glu_apply(tmp, tmp_gate, glu_op, glu_limit);
+}
 
-    // the zero biases mul_mat_vec_q adds with the fusion
-    float result     = tmp + 0.0f;
-    float gate_value = tmp_gate + 0.0f;
-    switch (glu_op) {
-        case GGML_GLU_OP_SWIGLU:
-            result *= ggml_cuda_op_silu_single(gate_value);
-            break;
-        case GGML_GLU_OP_GEGLU:
-            result *= ggml_cuda_op_gelu_single(gate_value);
-            break;
-        case GGML_GLU_OP_SWIGLU_OAI:
-            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
-            break;
-        case GGML_GLU_OP_SWIGLU_CLAMP:
-            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
-            break;
-        default:
-            result = result * gate_value;
-            break;
+// the same on experts repacked by moe-wmma.cu, up_e and gate_e the expert, nrows its rows
+template <ggml_type type>
+static __device__ __forceinline__ float mmvq_moe_glu_row_rp(
+        const uint8_t * __restrict__ up_e, const uint8_t * __restrict__ gate_e, const block_q8_1 * __restrict__ y,
+        const int row, const int nrows, const int ncols_x, const ggml_glu_op glu_op, const float glu_limit) {
+    constexpr int qk              = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi              = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr             = get_vdr_mmvq(type);
+    constexpr int warp_size       = QK8_1;
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+    const int tid              = threadIdx.x;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    float tmp      = 0.0f;
+    float tmp_gate = 0.0f;
+    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (tid % (qi/vdr));
+        tmp      += vec_dot_rp_q8_1<type>(up_e,   nrows, blocks_per_row_x, row, kbx, &y[kby], kqs);
+        tmp_gate += vec_dot_rp_q8_1<type>(gate_e, nrows, blocks_per_row_x, row, kbx, &y[kby], kqs);
     }
-    return result;
+    tmp      = warp_reduce_sum<warp_size>(tmp);
+    tmp_gate = warp_reduce_sum<warp_size>(tmp_gate);
+    return mmvq_moe_glu_apply(tmp, tmp_gate, glu_op, glu_limit);
 }
 
 // The routed experts' gate and up products with the GLU for one token and, in the first nblocks blocks (so that they
@@ -1993,7 +2027,8 @@ static __device__ __forceinline__ float mmvq_moe_glu_row(
 // e*nblocks + b computes row 32*b + w of expert e - 1 (e = 0: the shared expert, see mmvq_moe_glu_row).
 // The 32 rows of a block make one block of MMVQ's q8_1 copy of the result, whose rows are padded to nblocks_padded
 // blocks: the blocks past the rows are zero, as quantize_q8_1 makes them, and written by the blocks with rows.
-template <ggml_type type, ggml_type type_s>
+// With rp the routed experts are repacked by moe-wmma.cu, estride bytes apart.
+template <ggml_type type, ggml_type type_s, bool rp>
 __launch_bounds__(QK8_1*QK8_1, 1)
 static __global__ void mul_mat_vec_q_moe_glu_shared(
         const void * __restrict__ up, const void * __restrict__ gate, const void * __restrict__ up_s,
@@ -2002,7 +2037,8 @@ static __global__ void mul_mat_vec_q_moe_glu_shared(
         block_q8_1 * __restrict__ q8_1_s, const int ncols_x, const int nrows, const int stride_row_x,
         const int stride_channel_x, const int stride_channel_dst, const int stride_row_x_s, const int nblocks,
         const int nblocks_padded, const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ sg_w, const float * __restrict__ sg_x,
-        const int sg_ncols2, const float * __restrict__ weights, float * __restrict__ scratch, const int n_used) {
+        const int sg_ncols2, const float * __restrict__ weights, float * __restrict__ scratch, const int n_used,
+        const size_t estride) {
     if (scratch != nullptr && blockIdx.x == gridDim.x - 1) {
         // the extra last block: the shared expert's gate (F32 weights), with 8 warps as mul_mat_vec_f sums a row with
         // 256 threads, and copies of the routing for the fused down stage (see ggml_cuda_mul_mat_vec_q_moe_down_shared),
@@ -2053,6 +2089,10 @@ static __global__ void mul_mat_vec_q_moe_glu_shared(
     if (row < nrows) {
         if (shared) {
             v = mmvq_moe_glu_row<type_s>(up_s, gate_s, y, row*stride_row_x_s, ncols_x, glu_op, glu_limit);
+        } else if constexpr (rp) {
+            const size_t eo = (size_t) ids[e] * estride;
+            v = mmvq_moe_glu_row_rp<type>((const uint8_t *) up + eo, (const uint8_t *) gate + eo, y, row, nrows, ncols_x,
+                glu_op, glu_limit);
         } else {
             v = mmvq_moe_glu_row<type>(up, gate, y, ids[e]*stride_channel_x + row*stride_row_x, ncols_x, glu_op, glu_limit);
         }
@@ -2144,24 +2184,36 @@ void ggml_cuda_mul_mat_vec_q_moe_glu_shared(ggml_backend_cuda_context & ctx, con
 
     const dim3 grid_dims(nblocks*(n_used + 1) + (scratch ? 1 : 0), 1, 1);
     const dim3 block_dims(QK8_1, QK8_1, 1);
-#define MMVQ_MOE_GLU_SHARED_CASE(T, TS) \
-    if (up_w->type == T && up_w_s->type == TS) { \
-        mul_mat_vec_q_moe_glu_shared<T, TS><<<grid_dims, block_dims, 0, ctx.stream()>>>( \
+    const bool rp = ggml_cuda_moe_wmma_is_repacked(up_w);
+    GGML_ASSERT(rp == ggml_cuda_moe_wmma_is_repacked(gate_w));
+#define MMVQ_MOE_GLU_SHARED_LAUNCH(T, TS, RP) \
+        mul_mat_vec_q_moe_glu_shared<T, TS, RP><<<grid_dims, block_dims, 0, ctx.stream()>>>( \
             up_w->data, gate_w->data, up_w_s->data, gate_w_s->data, (const block_q8_1 *) src1_q8_1, \
             (const int32_t *) ids->data, (float *) routed->data, (float *) shared->data, q8_1, q8_1_s, ncols_x, nrows, \
             up_w->nb[1] / ggml_type_size(T), up_w->nb[2] / ggml_type_size(T), routed->nb[1] / sizeof(float), \
             up_w_s->nb[1] / ggml_type_size(TS), nblocks, nblocks_padded, glu_op, glu_limit, sg_w, sg_x, sg_ncols2, \
-            scratch ? (const float *) weights->data : nullptr, scratch, n_used); \
+            scratch ? (const float *) weights->data : nullptr, scratch, n_used, up_w->nb[2])
+#define MMVQ_MOE_GLU_SHARED_CASE(T, TS) \
+    if (up_w->type == T && up_w_s->type == TS) { \
+        if (rp) { \
+            MMVQ_MOE_GLU_SHARED_LAUNCH(T, TS, true); \
+        } else { \
+            MMVQ_MOE_GLU_SHARED_LAUNCH(T, TS, false); \
+        } \
         return; \
     }
     MMVQ_MOE_GLU_SHARED_CASE(GGML_TYPE_IQ3_XXS, GGML_TYPE_Q6_K)
     MMVQ_MOE_GLU_SHARED_CASE(GGML_TYPE_IQ4_XS,  GGML_TYPE_Q6_K)
     MMVQ_MOE_GLU_SHARED_CASE(GGML_TYPE_IQ2_S,   GGML_TYPE_Q6_K)
 #undef MMVQ_MOE_GLU_SHARED_CASE
+#undef MMVQ_MOE_GLU_SHARED_LAUNCH
     GGML_ABORT("unsupported types for the fused routed + shared expert gate/up");
 }
 
-bool ggml_cuda_mmvq_moe_down_shared_supported(ggml_type type, ggml_type type_s) {
+bool ggml_cuda_mmvq_moe_down_shared_supported(ggml_type type, ggml_type type_s, bool rp) {
+    if (rp) {
+        return type_s == GGML_TYPE_Q8_0 && (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q2_0);
+    }
     return type_s == GGML_TYPE_Q8_0 && (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0 ||
         type == GGML_TYPE_Q4_0);
 }
@@ -2188,6 +2240,7 @@ static __device__ __forceinline__ float mmvq_dot_row(
     }
     return warp_reduce_sum<warp_size>(tmp);
 }
+
 
 bool ggml_cuda_mmvq_norm_gate_supported(ggml_type type) {
     return type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0;
@@ -2320,16 +2373,67 @@ static __device__ __forceinline__ float moe_shared_gated_add(const float a, cons
 // The down stage of the routed experts and the shared expert for one token: block r computes row r, warp e < n_used
 // that of routed expert ids[e] and warp n_used that of the shared expert, then dst[r] = the routing-weighted sum of the
 // routed rows + shared row*sigmoid(gate). The routing and the gate come from scratch, see mul_mat_vec_q_moe_glu_shared.
-template <ggml_type type, ggml_type type_s>
+// warps per routed expert with repacked experts, each for a part of the row
+static constexpr int MMVQ_MOE_DOWN_RP_PARTS = 2;
+
+// With rp the routed experts are repacked by moe-wmma.cu, estride bytes apart, with nrows rows.
+template <ggml_type type, ggml_type type_s, bool rp>
 __launch_bounds__(QK8_1*QK8_1, 1)
 static __global__ void mul_mat_vec_q_moe_down_shared(
         const void * __restrict__ down, const void * __restrict__ down_s, const block_q8_1 * __restrict__ y,
         const block_q8_1 * __restrict__ y_s, const float * __restrict__ scratch, const float * __restrict__ expert_scale,
         float * __restrict__ dst, const int ncols_x, const int stride_row_x, const int stride_channel_x,
-        const int stride_row_x_s, const int stride_channel_y, const int n_used) {
-    const int row = blockIdx.x;
-    const int w   = threadIdx.y;
+        const int stride_row_x_s, const int stride_channel_y, const int n_used, const size_t estride, const int nrows) {
+    const int w = threadIdx.y;
 
+    if constexpr (rp) {
+        // the routed experts with one lane per row: lane l of warp w < 2*n_used computes half w % 2 of row
+        // 32*blockIdx.x + l of expert ids[w / 2], the 32 rows of a warp read whole cache lines of the repacked planes;
+        // the 32 rows of the shared expert (GGUF layout) one warp per row, spread over all warps
+        constexpr int np = MMVQ_MOE_DOWN_RP_PARTS;
+        const int nw  = np*n_used + 1;
+        const int row = blockIdx.x*QK8_1 + threadIdx.x;
+        __shared__ float rows_lpr[np*QK8_1 + 1][QK8_1];
+        if (w < np*n_used) {
+            float v = 0.0f;
+            if (row < nrows) {
+                const int e = ((const int *) scratch)[QK8_1 + w/np];
+                v = vec_dot_rp_row<type>((const uint8_t *) down + (size_t) e * estride, y + (w/np)*stride_channel_y, row, nrows,
+                    ncols_x, w % np, np);
+            }
+            rows_lpr[w][threadIdx.x] = v;
+        }
+        for (int r = w; r < QK8_1; r += nw) {
+            const int row_s = blockIdx.x*QK8_1 + r;
+            if (row_s < nrows) {
+                const float v_s = mmvq_dot_row<type_s>(down_s, y_s, row_s*stride_row_x_s, ncols_x);
+                if (threadIdx.x == 0) {
+                    rows_lpr[np*n_used][r] = v_s;
+                }
+            }
+        }
+        __syncthreads();
+        if (w == 0 && row < nrows) {
+            // as moe_weighted_sum
+            auto expert_row = [&](const int e) {
+                float s = 0.0f;
+#pragma unroll
+                for (int p = 0; p < np; ++p) {
+                    s += rows_lpr[np*e + p][threadIdx.x];
+                }
+                return s;
+            };
+            const float * weights = scratch + 1;
+            float sum = (expert_row(0) * (expert_scale != nullptr ? expert_scale[0] : 1.0f)) * weights[0];
+            for (int e = 1; e < n_used; ++e) {
+                sum += (expert_row(e) * (expert_scale != nullptr ? expert_scale[e] : 1.0f)) * weights[e];
+            }
+            dst[row] = moe_shared_gated_add(sum, rows_lpr[np*n_used][threadIdx.x], scratch[0]);
+        }
+        return;
+    }
+
+    const int row = blockIdx.x;
     float v;
     if (w < n_used) {
         const int e = ((const int *) scratch)[QK8_1 + w];
@@ -2359,20 +2463,40 @@ void ggml_cuda_mul_mat_vec_q_moe_down_shared(ggml_backend_cuda_context & ctx, co
     const int stride_channel_y = GGML_PAD(ncols_x, MATRIX_ROW_PADDING) / QK8_1;
 
     ctx.q8_1_cache.invalidate(dst);
-    const dim3 grid_dims(w->ne[1], 1, 1);
-    const dim3 block_dims(QK8_1, n_used + 1, 1);
-#define MMVQ_MOE_DOWN_SHARED_CASE(T, TS) \
-    if (w->type == T && w_s->type == TS) { \
-        mul_mat_vec_q_moe_down_shared<T, TS><<<grid_dims, block_dims, 0, ctx.stream()>>>( \
+    const bool rp = ggml_cuda_moe_wmma_is_repacked(w);
+    const dim3 grid_dims(rp ? (w->ne[1] + QK8_1 - 1) / QK8_1 : w->ne[1], 1, 1);
+    const dim3 block_dims(QK8_1, (rp ? MMVQ_MOE_DOWN_RP_PARTS : 1)*n_used + 1, 1);
+    GGML_ASSERT(block_dims.y <= QK8_1);
+#define MMVQ_MOE_DOWN_SHARED_LAUNCH(T, TS, RP) \
+        mul_mat_vec_q_moe_down_shared<T, TS, RP><<<grid_dims, block_dims, 0, ctx.stream()>>>( \
             w->data, w_s->data, (const block_q8_1 *) y_q8_1, (const block_q8_1 *) y_s_q8_1, scratch, nullptr, \
             (float *) dst->data, ncols_x, w->nb[1] / ggml_type_size(T), w->nb[2] / ggml_type_size(T), \
-            w_s->nb[1] / ggml_type_size(TS), stride_channel_y, n_used); \
+            w_s->nb[1] / ggml_type_size(TS), stride_channel_y, n_used, w->nb[2], w->ne[1])
+#define MMVQ_MOE_DOWN_SHARED_CASE(T, TS) \
+    if (w->type == T && w_s->type == TS) { \
+        MMVQ_MOE_DOWN_SHARED_LAUNCH(T, TS, false); \
         return; \
     }
-    MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q5_0,   GGML_TYPE_Q8_0)
-    MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0)
+#define MMVQ_MOE_DOWN_SHARED_CASE_RP(T, TS) \
+    if (w->type == T && w_s->type == TS) { \
+        if (rp) { \
+            MMVQ_MOE_DOWN_SHARED_LAUNCH(T, TS, true); \
+        } else { \
+            MMVQ_MOE_DOWN_SHARED_LAUNCH(T, TS, false); \
+        } \
+        return; \
+    }
+    MMVQ_MOE_DOWN_SHARED_CASE_RP(GGML_TYPE_Q5_0,   GGML_TYPE_Q8_0)
+    MMVQ_MOE_DOWN_SHARED_CASE_RP(GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0)
+    if (rp && w->type == GGML_TYPE_Q2_0 && w_s->type == GGML_TYPE_Q8_0) {
+        MMVQ_MOE_DOWN_SHARED_LAUNCH(GGML_TYPE_Q2_0, GGML_TYPE_Q8_0, true);
+        return;
+    }
+    GGML_ASSERT(!rp);
     MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0)
     MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q4_0,   GGML_TYPE_Q8_0)
 #undef MMVQ_MOE_DOWN_SHARED_CASE
+#undef MMVQ_MOE_DOWN_SHARED_CASE_RP
+#undef MMVQ_MOE_DOWN_SHARED_LAUNCH
     GGML_ABORT("unsupported types for the fused routed + shared expert down stage");
 }

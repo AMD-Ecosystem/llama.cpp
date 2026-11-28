@@ -182,6 +182,344 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
+// Prompt batches on RDNA3 (S_v 128, scalar gate, no snapshots), chunks of GDN_CH_C tokens with BF16 WMMA, each product as
+// hi*hi + lo*hi + hi*lo of the BF16 high/residual parts of the FP32 operands. Per chunk with prefix log decays gamma:
+//   A = strict_tril(beta_i k_i.k_j e^(gamma_i - gamma_j)), T = (I + A)^-1, P = tril(q_i.k_j e^(gamma_i - gamma_j)),
+//   delta = beta (v - e^gamma K S), U = T delta, out = e^gamma Q S + P U, S = e^gamma_last S + K^T (e^(gamma_last - gamma) U).
+// A block per half of the value columns of a head (both blocks compute the k and q side), wave w holds 16 value columns
+// of the state in WMMA accumulators and turns them (and its delta and U) into B operands in registers; q, k, K^T, P and T
+// go through LDS, small enough for all blocks to be resident: each block runs through all chunks.
+constexpr int GDN_CH_C     = 16;
+constexpr int GDN_CH_NW    = 8;
+constexpr int GDN_CH_SPLIT = 128 / (16 * GDN_CH_NW);
+
+typedef short    gdn_short16 __attribute__((ext_vector_type(16)));
+typedef float    gdn_float8  __attribute__((ext_vector_type(8)));
+typedef uint32_t gdn_uint8   __attribute__((ext_vector_type(8)));
+
+// after the products with q and k, their memory holds the partial products k.k (first half of the waves) and q.k (second half)
+// over a part of the d-tiles each, A, P and T
+struct gdn_ch_late {
+    float    part[GDN_CH_NW][GDN_CH_C * GDN_CH_C];
+    float    lower[GDN_CH_C * GDN_CH_C];
+    uint16_t ph[GDN_CH_C * GDN_CH_C], pl[GDN_CH_C * GDN_CH_C], th[GDN_CH_C * GDN_CH_C], tl[GDN_CH_C * GDN_CH_C];
+};
+
+struct gdn_ch_smem {
+    union {
+        struct {
+            uint16_t qh[GDN_CH_C * 128], ql[GDN_CH_C * 128]; // [t][d], 16-value groups of row t xor-swizzled by t % 8
+            uint16_t kh[GDN_CH_C * 128], kl[GDN_CH_C * 128];
+        };
+        gdn_ch_late late;
+    };
+    uint16_t kth[128 * GDN_CH_C], ktl[128 * GDN_CH_C];      // [d][t]
+    float    gamma[GDN_CH_C], egamma[GDN_CH_C], beta[GDN_CH_C];
+};
+static_assert(sizeof(gdn_ch_late) <= 4 * GDN_CH_C * 128 * sizeof(uint16_t), "GDN chunk LDS overlap");
+
+static __device__ __forceinline__ int gdn_ch_swz(const int t, const int d) {
+    return t * 128 + (((d >> 4) ^ (t & 7)) << 4) + (d & 15);
+}
+
+// x = h + l to about 2^-15 relative: h rounded to BF16 (the residual is exact in FP32), l the truncated residual
+static __device__ __forceinline__ void gdn_ch_split(const float x, uint32_t & h, uint32_t & l) {
+    const uint32_t hb = (__float_as_uint(x) + 0x8000u) & 0xFFFF0000u;
+    h = hb >> 16;
+    l = __float_as_uint(x - __uint_as_float(hb)) >> 16;
+}
+
+// as gdn_ch_split for a pair, packed with a in the low halves
+static __device__ __forceinline__ void gdn_ch_split2(const float a, const float b, uint32_t & h, uint32_t & l) {
+    const uint32_t ha = (__float_as_uint(a) + 0x8000u) & 0xFFFF0000u;
+    const uint32_t hb = (__float_as_uint(b) + 0x8000u) & 0xFFFF0000u;
+    h = __builtin_amdgcn_perm(hb, ha, 0x07060302u);
+    l = __builtin_amdgcn_perm(__float_as_uint(b - __uint_as_float(hb)), __float_as_uint(a - __uint_as_float(ha)), 0x07060302u);
+}
+
+// B operand (k = rows of the tile, n = lane % 16) from an accumulator tile, which holds rows 2*i + lane / 16
+static __device__ __forceinline__ void gdn_ch_frag(const gdn_float8 & x, gdn_short16 & fh, gdn_short16 & fl, const int hw) {
+    uint32_t h[8], l[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float own = x[i];
+        const float oth = __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(own), __float_as_uint(own), 0x76543210u, 0xFEDCBA98u, false, false));
+        gdn_ch_split2(hw == 0 ? own : oth, hw == 0 ? oth : own, h[i], l[i]);
+    }
+    fh = __builtin_bit_cast(gdn_short16, gdn_uint8{h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]});
+    fl = __builtin_bit_cast(gdn_short16, gdn_uint8{l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]});
+}
+
+// barrier for the LDS only: __syncthreads also waits for the global loads in flight, here the prefetched inputs
+static __device__ __forceinline__ void gdn_ch_sync() {
+#if defined(GGML_USE_HIP)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif // defined(GGML_USE_HIP)
+}
+
+static __device__ __forceinline__ gdn_short16 gdn_ch_ld(const uint16_t * p) {
+    const uint4 a = ((const uint4 *) p)[0], b = ((const uint4 *) p)[1];
+    return __builtin_bit_cast(gdn_short16, gdn_uint8{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w});
+}
+
+static __device__ __forceinline__ void gdn_ch_mma(gdn_float8 & c, const gdn_short16 & ah, const gdn_short16 & al,
+        const gdn_short16 & bh, const gdn_short16 & bl) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh, c);
+    c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl, c);
+    c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh, c);
+#else
+    GGML_UNUSED_VARS(c, ah, al, bh, bl);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+}
+
+static __global__ void __launch_bounds__(32 * GDN_CH_NW, 1) gated_delta_net_chunk_cuda(
+        const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+        const float * __restrict__ g, const float * __restrict__ beta, const float * __restrict__ curr_state,
+        float * __restrict__ dst, float * __restrict__ state, const int64_t H, const int64_t n_tokens,
+        const int64_t sq1, const int64_t sq2, const int64_t sq3, const int64_t sv1, const int64_t sv2, const int64_t sv3,
+        const int64_t sb1, const int64_t sb2, const int64_t sb3, const uint3 neqk1_magic, const uint3 rq3_magic, const float scale) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    constexpr int S = 128, C = GDN_CH_C;
+    __shared__ gdn_ch_smem sm;
+
+    const int lane = threadIdx.x, w = threadIdx.y, tid = w * 32 + lane, hw = lane / 16, r16 = lane % 16;
+    const uint32_t h_idx = blockIdx.x / GDN_CH_SPLIT, sequence = blockIdx.y;
+    const int      col   = (blockIdx.x % GDN_CH_SPLIT) * 16 * GDN_CH_NW + 16 * w + r16;
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+    const float * qh_ptr = q + iq3 * sq3 + iq1 * sq1;
+    const float * kh_ptr = k + iq3 * sq3 + iq1 * sq1;
+    const float * v_col  = v + sequence * sv3 + h_idx * sv1 + col;
+    const int64_t gb0    = sequence * sb3 + h_idx * sb1;
+    float * out = dst + (sequence * n_tokens * H + h_idx) * S + col;
+
+    // state tile j: S[d][v] with v = col, d = 16 j + 2 i + lane / 16; the state tensors are [v][d]
+    gdn_float8 st[S / 16];
+    {
+        const float * s_in = curr_state + (sequence * H + h_idx) * S * S + col * S;
+#pragma unroll
+        for (int j = 0; j < S / 16; ++j) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                st[j][i] = s_in[16 * j + 2 * i + hw];
+            }
+        }
+    }
+
+    constexpr int NQK = C * (S / 4) / (32 * GDN_CH_NW); // float4 of q and of k per thread
+    float4 qn[NQK], kn[NQK];
+    float  vn[8], gbn;
+    // a macro, not a lambda: the arrays a lambda captures stay in scratch memory
+#define GDN_CH_LOAD_CHUNK(t0)                                                                              \
+    _Pragma("unroll") for (int m = 0; m < NQK; ++m) {                                                       \
+        const int j = tid + 32 * GDN_CH_NW * m, t = j % C, c4 = j / C;                                      \
+        qn[m] = kn[m] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);                                               \
+        if ((t0) + t < n_tokens) {                                                                          \
+            qn[m] = *(const float4 *) (qh_ptr + ((t0) + t) * sq2 + 4 * c4);                                 \
+            kn[m] = *(const float4 *) (kh_ptr + ((t0) + t) * sq2 + 4 * c4);                                 \
+        }                                                                                                   \
+    }                                                                                                       \
+    _Pragma("unroll") for (int i = 0; i < 8; ++i) {                                                         \
+        const int64_t t = (t0) + 2 * i + hw;                                                                \
+        vn[i] = t < n_tokens ? v_col[t * sv2] : 0.0f;                                                       \
+    }                                                                                                       \
+    gbn = 0.0f;                                                                                             \
+    if (tid < 2 * C && (t0) + tid % C < n_tokens) {                                                         \
+        gbn = (tid < C ? g : beta)[gb0 + ((t0) + tid % C) * sb2];                                           \
+    }
+    GDN_CH_LOAD_CHUNK(0);
+
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += C) {
+        const int valid = (int) min((int64_t) C, n_tokens - t0);
+        // the chunk's q (scaled), k and K^T as BF16 high/residual parts, the prefix log decays and beta
+#pragma unroll
+        for (int m = 0; m < NQK; ++m) {
+            const int j = tid + 32 * GDN_CH_NW * m, t = j % C, d = 4 * (j / C); // lanes along t: conflict-free K^T stores
+            const float qv[4] = { qn[m].x * scale, qn[m].y * scale, qn[m].z * scale, qn[m].w * scale };
+            const float kv[4] = { kn[m].x, kn[m].y, kn[m].z, kn[m].w };
+            uint32_t qhv[2], qlv[2], khv[2], klv[2];
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                gdn_ch_split2(qv[2 * e], qv[2 * e + 1], qhv[e], qlv[e]);
+                gdn_ch_split2(kv[2 * e], kv[2 * e + 1], khv[e], klv[e]);
+                sm.kth[(d + 2 * e + 0) * C + t] = khv[e] & 0xFFFFu;
+                sm.kth[(d + 2 * e + 1) * C + t] = khv[e] >> 16;
+                sm.ktl[(d + 2 * e + 0) * C + t] = klv[e] & 0xFFFFu;
+                sm.ktl[(d + 2 * e + 1) * C + t] = klv[e] >> 16;
+            }
+            const int o = gdn_ch_swz(t, d);
+            *(uint2 *) (sm.qh + o) = make_uint2(qhv[0], qhv[1]);
+            *(uint2 *) (sm.ql + o) = make_uint2(qlv[0], qlv[1]);
+            *(uint2 *) (sm.kh + o) = make_uint2(khv[0], khv[1]);
+            *(uint2 *) (sm.kl + o) = make_uint2(klv[0], klv[1]);
+        }
+        float v_cur[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v_cur[i] = vn[i];
+        }
+        if (w == 0) {
+            // lanes 0-15 the log decays (summed), lanes 16-31 beta
+            float x = gbn;
+#pragma unroll
+            for (int off = 1; off < C; off *= 2) {
+                const float y = __shfl_up_sync(0xffffffff, x, off, C);
+                if (r16 >= off) {
+                    x += y;
+                }
+            }
+            if (hw == 0) {
+                sm.gamma[r16]  = x;
+                sm.egamma[r16] = expf(x);
+            } else {
+                sm.beta[r16] = gbn;
+            }
+        }
+        gdn_ch_sync();
+        if (t0 + C < n_tokens) {
+            GDN_CH_LOAD_CHUNK(t0 + C);
+        }
+
+        // K S and Q S for this wave's columns
+        gdn_float8 ks = {}, qs = {};
+#pragma unroll
+        for (int j = 0; j < S / 16; ++j) {
+            gdn_short16 sh, sl;
+            gdn_ch_frag(st[j], sh, sl, hw);
+            const int o = gdn_ch_swz(r16, 16 * j);
+            gdn_ch_mma(ks, gdn_ch_ld(sm.kh + o), gdn_ch_ld(sm.kl + o), sh, sl);
+            gdn_ch_mma(qs, gdn_ch_ld(sm.qh + o), gdn_ch_ld(sm.ql + o), sh, sl);
+        }
+        // partial k.k (first half of the waves) and q.k (second half) over a part of the d-tiles each
+        constexpr int JP = (S / 16) / (GDN_CH_NW / 2);
+        gdn_float8 x = {};
+#pragma unroll
+        for (int jj = 0; jj < JP; ++jj) {
+            const int o = gdn_ch_swz(r16, 16 * (JP * (w % (GDN_CH_NW / 2)) + jj));
+            const gdn_short16 bh = gdn_ch_ld(sm.kh + o), bl = gdn_ch_ld(sm.kl + o);
+            if (w < GDN_CH_NW / 2) {
+                gdn_ch_mma(x, bh, bl, bh, bl);
+            } else {
+                gdn_ch_mma(x, gdn_ch_ld(sm.qh + o), gdn_ch_ld(sm.ql + o), bh, bl);
+            }
+        }
+        gdn_float8 delta;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int t = 2 * i + hw;
+            delta[i] = sm.beta[t] * (v_cur[i] - sm.egamma[t] * ks[i]);
+        }
+        gdn_ch_sync(); // q and k are no longer read
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sm.late.part[w][(2 * i + hw) * C + r16] = x[i];
+        }
+        gdn_ch_sync();
+
+        // A (for the inverse) and P, the partial sums in a fixed order
+        for (int e = tid; e < C * C; e += 32 * GDN_CH_NW) {
+            const int i = e / C, j = e % C;
+            float a = 0.0f, p = 0.0f;
+#pragma unroll
+            for (int ww = 0; ww < GDN_CH_NW / 2; ++ww) {
+                a += sm.late.part[ww][e];
+                p += sm.late.part[GDN_CH_NW / 2 + ww][e];
+            }
+            sm.late.lower[e] = j < i ? a * sm.beta[i] * expf(sm.gamma[i] - sm.gamma[j]) : 0.0f;
+            uint32_t h, l;
+            gdn_ch_split(j <= i ? p * expf(sm.gamma[i] - sm.gamma[j]) : 0.0f, h, l);
+            sm.late.ph[e] = h;
+            sm.late.pl[e] = l;
+        }
+        gdn_ch_sync();
+
+        // T = (I + A)^-1 by forward substitution, the rows w, w + NW, .. of a wave interleaved
+        {
+            constexpr int NR = C / GDN_CH_NW;
+            float xr[NR];
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int row = w + r * GDN_CH_NW;
+                xr[r] = lane == row ? 1.0f : (lane < row ? -sm.late.lower[row * C + lane] : 0.0f);
+            }
+            for (int pivot = C - 2; pivot > 0; --pivot) {
+                const float lp = lane < pivot ? sm.late.lower[pivot * C + lane] : 0.0f;
+#pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    const float xp = __shfl_sync(0xffffffff, xr[r], pivot, 32);
+                    if (pivot < w + r * GDN_CH_NW) {
+                        xr[r] -= xp * lp;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int row = w + r * GDN_CH_NW;
+                if (lane < C) {
+                    uint32_t h, l;
+                    gdn_ch_split(xr[r], h, l);
+                    sm.late.th[row * C + lane] = h;
+                    sm.late.tl[row * C + lane] = l;
+                }
+            }
+        }
+        gdn_ch_sync();
+
+        // U = T delta, out = e^gamma Q S + P U
+        gdn_short16 bh, bl;
+        gdn_ch_frag(delta, bh, bl, hw);
+        gdn_float8 u = {};
+        gdn_ch_mma(u, gdn_ch_ld(sm.late.th + r16 * C), gdn_ch_ld(sm.late.tl + r16 * C), bh, bl);
+        gdn_ch_frag(u, bh, bl, hw);
+        gdn_float8 pu = {};
+        gdn_ch_mma(pu, gdn_ch_ld(sm.late.ph + r16 * C), gdn_ch_ld(sm.late.pl + r16 * C), bh, bl);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int t = 2 * i + hw;
+            if (t < valid) {
+                out[(t0 + t) * S * H] = sm.egamma[t] * qs[i] + pu[i];
+            }
+        }
+
+        // S = e^gamma_last S + K^T (e^(gamma_last - gamma) U); the tokens past the end have no decay and no update
+        const float glast = sm.gamma[C - 1];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            u[i] *= expf(glast - sm.gamma[2 * i + hw]);
+        }
+        gdn_ch_frag(u, bh, bl, hw);
+        const float dc = sm.egamma[C - 1];
+#pragma unroll
+        for (int j = 0; j < S / 16; ++j) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                st[j][i] *= dc;
+            }
+            gdn_ch_mma(st[j], gdn_ch_ld(sm.kth + (16 * j + r16) * C), gdn_ch_ld(sm.ktl + (16 * j + r16) * C), bh, bl);
+        }
+        gdn_ch_sync();
+    }
+
+#undef GDN_CH_LOAD_CHUNK
+    float * s_out = state + (sequence * H + h_idx) * S * S + col * S;
+#pragma unroll
+    for (int j = 0; j < S / 16; ++j) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s_out[16 * j + 2 * i + hw] = st[j][i];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q, k, v, g, beta, curr_state, dst, state, H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+        neqk1_magic, rq3_magic, scale);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+}
+
 template <bool KDA, bool keep_rs_t>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -396,6 +734,17 @@ static void ggml_cuda_op_gated_delta_net_impl(
         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
             return;
         }
+    }
+    const int  cc      = ggml_cuda_info().devices[ctx.device].cc;
+    const bool aligned = (((uintptr_t) q_d | (uintptr_t) k_d) & 15) == 0 && sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0;
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && !kda && !keep_rs && S_v == 128 && neq0 == 128 && state_rows == nullptr && n_tokens >= 64 &&
+            aligned) {
+        const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+        const uint3 rq3_magic   = init_fastdiv_values(rq3);
+        gated_delta_net_chunk_cuda<<<dim3(H * GDN_CH_SPLIT, n_seqs, 1), dim3(32, GDN_CH_NW, 1), 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d,
+            dst_d, state_d, H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
     if (kda) {
         if (keep_rs) {

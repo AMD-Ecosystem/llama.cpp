@@ -891,6 +891,81 @@ static bool ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     return false;
 }
 
+// block_q8_1_mmq with the D4 layout
+struct unary_q8_1_mmq_d4 {
+    float  d4[4];
+    int8_t qs[128];
+};
+static_assert(sizeof(unary_q8_1_mmq_d4) == 144, "unexpected block_q8_1_mmq size");
+
+// as unary_gated_op_kernel for F32, the result for a MUL_MAT with k columns of src1 per token: the MMQ q8_1 copy with the
+// D4 layout as quantize_mmq_q8_1 writes it, and the F32 result only if dst is not null. 4 values per thread, the 8
+// threads of 32 values share their scale.
+template <float (*op)(float)>
+static __global__ void unary_gated_op_mmq_q8_1_kernel(const float * x, const float * g, float * dst, void * vq8,
+        const int64_t n_elems, const int64_t nc, const int64_t o0, const int64_t o1, const int64_t k, const int64_t n_tokens) {
+    const int64_t i0 = 4 * (int64_t(blockDim.x)*blockIdx.x + threadIdx.x);
+    if (i0 >= n_elems) {
+        return;
+    }
+    float v[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int64_t i  = i0 + e;
+        const int64_t j0 = (i / nc) * o0 + (i % nc);
+        const int64_t j1 = o0 == o1 ? j0 : (i / nc) * o1 + (i % nc);
+        v[e] = op(x[j0]) * g[j1];
+    }
+    if (dst != nullptr) {
+        *(float4 *) (dst + i0) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+    const float d_inv = 127.0f / amax;
+    char4 q;
+    q.x = roundf(v[0]*d_inv);
+    q.y = roundf(v[1]*d_inv);
+    q.z = roundf(v[2]*d_inv);
+    q.w = roundf(v[3]*d_inv);
+
+    const int64_t t = i0 / k, kk = i0 % k;
+    unary_q8_1_mmq_d4 * yb = (unary_q8_1_mmq_d4 *) vq8 + (kk / 128) * n_tokens + t;
+    const int iqs = kk % 128;
+    ((char4 *) yb->qs)[iqs/4] = q;
+    if (iqs % 32 == 0) {
+        yb->d4[iqs/32] = 1.0f / d_inv;
+    }
+}
+
+void ggml_cuda_op_unary_mul_mmq_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+        void * q8, const int64_t k, const int64_t n_tokens, const bool write_dst) {
+    const ggml_tensor * unary_src = unary_node->src[0];
+    const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+    GGML_ASSERT(unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(unary_src, other_src) && ggml_is_contiguous(mul_node));
+    GGML_ASSERT(unary_src->ne[0] % 4 == 0 && k % 128 == 0 && ggml_nelements(mul_node) == k * n_tokens);
+
+    const int64_t n_elems = ggml_nelements(mul_node);
+    const int64_t nc      = unary_src->ne[0];
+    const int64_t o0      = unary_src->nb[1] / sizeof(float);
+    const int64_t o1      = other_src->nb[1] / sizeof(float);
+    float * dst = write_dst ? (float *) mul_node->data : nullptr;
+    const int64_t num_blocks = (n_elems / 4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    auto kernel = unary_gated_op_mmq_q8_1_kernel<op_sigmoid>;
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SIGMOID:  kernel = unary_gated_op_mmq_q8_1_kernel<op_sigmoid>;  break;
+        case GGML_UNARY_OP_SILU:     kernel = unary_gated_op_mmq_q8_1_kernel<op_silu>;     break;
+        case GGML_UNARY_OP_SOFTPLUS: kernel = unary_gated_op_mmq_q8_1_kernel<op_softplus>; break;
+        default: GGML_ABORT("Unsupported unary op for fused unary+mul");
+    }
+    kernel<<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream()>>>((const float *) unary_src->data, (const float *) other_src->data,
+        dst, q8, n_elems, nc, o0, o1, k, n_tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 bool ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
                             block_q8_1 * q8_1) {
     switch (ggml_get_unary_op(unary_node)) {
