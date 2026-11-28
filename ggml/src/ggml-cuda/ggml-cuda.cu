@@ -70,6 +70,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/gdn-conv.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -6013,10 +6014,67 @@ static bool ggml_cuda_try_dense_wmma_group(ggml_backend_cuda_context * ctx, cons
     return true;
 }
 
+// the convolution of a linear attention layer and the L2 norms of its q and k (see ggml_cuda_gdn_conv_nodes), with only
+// views in between (the model orders them so for prompt batches): one kernel. Returns the nodes to skip.
+static int ggml_cuda_try_gdn_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    if (cgraph->nodes[i]->op != GGML_OP_CONCAT || i + 3 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    ggml_cuda_gdn_conv_nodes n = {};
+    n.concat = cgraph->nodes[i];
+    n.conv   = cgraph->nodes[i + 1];
+    n.silu   = cgraph->nodes[i + 2];
+    if (n.conv->op != GGML_OP_SSM_CONV || n.conv->src[0] != n.concat || n.silu->op != GGML_OP_UNARY ||
+            ggml_get_unary_op(n.silu) != GGML_UNARY_OP_SILU || n.silu->src[0] != n.conv) {
+        return 0;
+    }
+    // views, then RMS_NORM -> SCALE of a view of the silu output, twice
+    int last = -1, n_norm = 0;
+    for (int j = i + 3; j + 1 < std::min(cgraph->n_nodes, i + 16) && n_norm < 2; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_RMS_NORM && t->src[0]->view_src == n.silu && cgraph->nodes[j + 1]->op == GGML_OP_SCALE &&
+                cgraph->nodes[j + 1]->src[0] == t && ggml_node_get_use_count(cgraph, j) == 1 && !(t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            n.rms[n_norm]   = t;
+            n.scale[n_norm] = cgraph->nodes[j + 1];
+            ++n_norm;
+            last = ++j;
+        } else if (!ggml_cuda_is_view_or_noop(t)) {
+            return 0;
+        }
+    }
+    if (n_norm != 2) {
+        return 0;
+    }
+    if (n.rms[0]->src[0]->view_offs > n.rms[1]->src[0]->view_offs) {
+        std::swap(n.rms[0], n.rms[1]);
+        std::swap(n.scale[0], n.scale[1]);
+    }
+    // the convolution and its SiLU are read only within the chain (the SiLU by the views of q, k and v)
+    if (ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1 ||
+            ggml_node_get_use_count(cgraph, i + 2) != 3 || (n.concat->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            (n.conv->flags & GGML_TENSOR_FLAG_OUTPUT) || (n.silu->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    const int out_nodes[] = { i + 2, (int) (std::find(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, n.scale[0]) - cgraph->nodes), last };
+    if (!ggml_cuda_gdn_conv_supported(*cuda_ctx, n) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, last - i + 1, out_nodes, 3)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { n.silu, n.scale[0], n.scale[1] }) {
+        cuda_ctx->q8_1_cache.invalidate(t);
+    }
+    ggml_cuda_op_gdn_conv(*cuda_ctx, n);
+    return last - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
+    }
+
+    if (const int skip = ggml_cuda_try_gdn_conv(cuda_ctx, cgraph, i)) {
+        return skip;
     }
 
     // the combine of a block and the mix of the next one

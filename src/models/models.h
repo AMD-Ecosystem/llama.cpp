@@ -2774,6 +2774,8 @@ struct llama_model_qwen4exp : public llama_model_base {
         // one conv history per cache tensor: delta-net and PLE each have their own
         // split_tail: the state is written back from a separate concat of the last columns only,
         // so that the full conv input feeds the convolution alone (backends may fuse the two)
+        // tail: when not null, the state is not written back here: *tail receives the columns to write back with
+        // build_conv_state_store later (so that x stays alive until then)
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
                     ggml_tensor * conv_states_all,
@@ -2781,7 +2783,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   state_cols,
                         int64_t   channels,
                             int   il,
-                           bool   split_tail = false);
+                           bool   split_tail = false,
+                    ggml_tensor ** tail = nullptr);
 
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb);
