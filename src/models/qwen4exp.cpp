@@ -377,6 +377,12 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     ggml_tensor * lo = nullptr;
     ggml_tensor * inject = nullptr;
+    if (!w_down_inject && w_inject && nt >= 32) {
+        // prompt batches: the inject sits right after the norm, where the CUDA HC mix kernel looks for it
+        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+        cb(inject, "hc_inject", il);
+        ggml_build_forward_expand(gf, inject);
+    }
     if (w_down_inject) {
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
@@ -418,7 +424,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     }
     cb(mixed, "hc_mixed", il);
 
-    if (!w_down_inject && w_inject) {
+    if (!w_down_inject && w_inject && !inject) {
         inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
         cb(inject, "hc_inject", il);
     }
