@@ -1,4 +1,9 @@
+func.decl @ggml_q4k_native_row64_f32_vector4(%weight: buffer, %row: index, %input_size: index, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
+
+func.decl @ggml_q6k_native_row64_f32_vector4(%weight: buffer, %row: index, %input_size: index, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
+
 func.decl @ggml_q2k_load_decode_state(%weight: buffer, %row_base: offset, %block: index, %packet: index) -> (vector<2xf16>, vector<4xi32>, vector<2xi32>)
+
 func.decl @ggml_q2k_preloaded_f32_vector4(%group: index, %packet: index, %dm: vector<2xf16>, %scales: vector<4xi32>, %codes: vector<2xi32>) -> (vector<4xf32>)
 
 func.decl @ggml_q5k_high_bit_f32(%arg0: i8, %arg1: i32) -> (f32)
@@ -291,7 +296,8 @@ func.def inline @ggml_matmul_vector_decode_pair_block_row(%iq4nl_table: vector<1
   %valid_k2 = index.cmp ult, %k2, %input_size : index
   %valid_k3 = index.cmp ult, %k3, %input_size : index
   %weight0, %weight1, %weight2, %weight3 = scf.switch %weight_format -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-    case 5 { // Q5_K
+    case 5 {
+      // Q5_K
       %pair_q5k_dm, %pair_q5k_scales, %pair_q5k_qh_bytes, %payload0, %payload2 = func.call @ggml_q5k_pair_load_decode_state(%weight, %row_base, %safe_block, %packet, %group0) : (buffer, offset, index, index, index) -> (vector<2xf16>, vector<3xi32>, vector<4xi8>, vector<1xi32>, vector<1xi32>)
       %weight0 = scf.if %valid_k0 -> (vector<4xf32>) {
         %result = func.call @ggml_q5k_pair_preloaded_f32_vector4(%group0, %pair_q5k_dm, %pair_q5k_scales, %pair_q5k_qh_bytes, %payload0) : (index, vector<2xf16>, vector<3xi32>, vector<4xi8>, vector<1xi32>) -> (vector<4xf32>)
@@ -319,7 +325,8 @@ func.def inline @ggml_matmul_vector_decode_pair_block_row(%iq4nl_table: vector<1
       }
       scf.yield %weight0, %weight1, %weight2, %weight3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
     }
-    case 10 { // Q1_0
+    case 10 {
+      // Q1_0
       %metadata_safe = scalar.andi %valid_block, %valid_k0 : i1
       %cached0 = scf.if %metadata_safe -> (vector<1xf16>) {
         %cached0 = func.call @ggml_q1_0_load_decode_state(%weight, %row_base, %k0) : (buffer, offset, index) -> (vector<1xf16>)
@@ -354,7 +361,8 @@ func.def inline @ggml_matmul_vector_decode_pair_block_row(%iq4nl_table: vector<1
       }
       scf.yield %weight0, %weight1, %weight2, %weight3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
     }
-    case 12 { // Q2_K
+    case 12 {
+      // Q2_K
       // All four groups use the same packed code word with different two-bit shifts.
       %dm, %scales, %codes = func.call @ggml_q2k_load_decode_state(%weight, %row_base, %safe_block, %packet) : (buffer, offset, index, index) -> (vector<2xf16>, vector<4xi32>, vector<2xi32>)
       %weight0 = scf.if %valid_k0 -> (vector<4xf32>) {
@@ -383,7 +391,8 @@ func.def inline @ggml_matmul_vector_decode_pair_block_row(%iq4nl_table: vector<1
       }
       scf.yield %weight0, %weight1, %weight2, %weight3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
     }
-    case 46 { // Q6_K row64
+    case 46 {
+      // Q6_K row64
       %d, %scales, %ql0, %ql1, %qh = func.call @ggml_q6k_row64_pair_load_decode_state(%weight, %row, %input_size, %safe_block, %packet, %vector_half) : (buffer, index, index, index, index, index) -> (f32, vector<4xi8>, vector<1xi32>, vector<1xi32>, vector<1xi32>)
       %s0 = vector.extract %scales[0] : vector<4xi8> -> i8
       %w0 = func.call @ggml_q6k_row64_pair_preloaded_f32_vector4(%c0, %d, %s0, %ql0, %qh) : (index, f32, i8, vector<1xi32>, vector<1xi32>) -> (vector<4xf32>)
@@ -435,7 +444,7 @@ func.def inline @ggml_matmul_vector_decode_pair_block_row(%iq4nl_table: vector<1
   func.return %contribution : f32
 }
 
-func.def inline @ggml_matmul_vector_f32_decode_pair(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %publish_format: index, %epsilon: f32, %channel_group: index, %token_group: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer, %next_output: buffer) {
+func.def inline @ggml_matmul_vector_f32_decode_native_pair(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %publish_format: index, %epsilon: f32, %channel_group: index, %token_group: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer, %next_output: buffer) {
   %tokens = index.assume %token_count [range(%token_count, 1, 1)] : index
   %k = index.assume %input_size0 [range(%input_size0, 256, 32768), multiple_of(%input_size0, 32)] : index
   %n = index.assume %output_size0 [range(%output_size0, 1, 524288)] : index
@@ -485,6 +494,105 @@ func.def inline @ggml_matmul_vector_f32_decode_pair(%weight_format: index, %toke
     %is_lane_zero = index.cmp eq, %lane, %c0 : index
     %publish_pair = scalar.andi %publish_output, %is_lane_zero : i1
     template.apply<@ggml.matmul.vector_activation.publish_pair2>(%publish_pair, %token, %row0, %launch_tokens, %launch_n, %row1_valid, %sum0, %sum1, %output_accumulation, %output_unary_op, %publish_format, %bias, %output, %residual_input, %residual_output, %norm_weight, %normalized_output, %completion_counters, %next_output) : (i1, index, index, index, index, i1, f32, f32, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  func.return
+}
+
+// Long row64 reductions coalesce eight adjacent output rows within each wave.
+func.def pure inline @ggml_matmul_vector_f32_decode_rows(%weight_format: index, %input_size: index, %output_size: index) -> (index) {
+  %q4_format = index.constant 44 : index
+  %q6_format = index.constant 46 : index
+  %is_q4 = index.cmp eq, %weight_format, %q4_format : index
+  %is_q6 = index.cmp eq, %weight_format, %q6_format : index
+  %row64 = scalar.ori %is_q4, %is_q6 : i1
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %minimum_k = index.constant 10240 : index
+  %long_reduction = index.cmp uge, %input_size, %minimum_k : index
+  %minimum_n = index.constant 2560 : index
+  %wide_output = index.cmp uge, %output_size, %minimum_n : index
+  %large_projection = scalar.andi %long_reduction, %wide_output : i1
+  %coalesced = scalar.andi %row64, %large_projection : i1
+  %rows = scf.select %coalesced, %c8, %c2 : index
+  func.return %rows : index
+}
+
+func.def inline @ggml_matmul_vector_f32_decode_row64(%weight_format: index, %token_count: index, %input_size: index, %output_size: index, %output_accumulation: index, %output_unary_op: index, %publish_format: index, %epsilon: f32, %channel_group: index, %token_group: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer, %next_output: buffer) {
+  %k = index.assume %input_size [range(%input_size, 256, 32768), multiple_of(%input_size, 256)] : index
+  %n = index.assume %output_size [range(%output_size, 64, 524288), multiple_of(%output_size, 64)] : index
+
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %q4 = index.constant 44 : index
+  %is_q4 = index.cmp eq, %weight_format, %q4 : index
+  %offset0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %zeros = vector.splatf 0.0 : vector<4xf32>
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
+  %local_row = index.div %lane, %c8 : index
+  %packet = index.rem %lane, %c8 : index
+  %row = index.madd %channel_group, %c8, %local_row : index
+  %blocks = index.div %k, %c256 : index
+  %input_na, %weight_na = buffer.assume.noalias %input, %weight : buffer, buffer
+  %inputs = buffer.view %input_na[%offset0] : buffer -> view<[%k]xf32>
+  %values = scf.for %block = [%c0 to %blocks step %c1](%acc = %zeros : vector<4xf32>) -> (vector<4xf32>) {
+    %group_values = scf.for %group = [%c0 to %c8 step %c1](%group_acc = %acc : vector<4xf32>) -> (vector<4xf32>) unroll {
+      %base = index.mul %block, %c256 : index
+      %group_k = index.madd %group, %c32, %base : index
+      %column = index.madd %packet, %c4, %group_k : index
+      %activation = vector.load %inputs[%column] : view<[%k]xf32> -> vector<4xf32>
+      %dequant = scf.if %is_q4 -> (vector<4xf32>) {
+        %w = func.call @ggml_q4k_native_row64_f32_vector4(%weight_na, %row, %k, %block, %group, %packet) : (buffer, index, index, index, index, index) -> (vector<4xf32>)
+        scf.yield %w : vector<4xf32>
+      } else {
+        %w = func.call @ggml_q6k_native_row64_f32_vector4(%weight_na, %row, %k, %block, %group, %packet) : (buffer, index, index, index, index, index) -> (vector<4xf32>)
+        scf.yield %w : vector<4xf32>
+      }
+      %next = vector.fmaf %dequant, %activation, %group_acc : vector<4xf32>
+      scf.yield %next : vector<4xf32>
+    }
+    scf.yield %group_values : vector<4xf32>
+  }
+  %sum0 = vector.reduce<addf> %values, %zero : vector<4xf32>, f32
+  %width = scalar.constant 8 : i32
+  %xor1 = scalar.constant 1 : i32
+  %peer1, %ok1 = kernel.subgroup.shuffle<xor> %sum0, %xor1, %width : f32, i32, i32
+  %sum1 = scalar.addf %sum0, %peer1 : f32
+  %xor2 = scalar.constant 2 : i32
+  %peer2, %ok2 = kernel.subgroup.shuffle<xor> %sum1, %xor2, %width : f32, i32, i32
+  %sum2 = scalar.addf %sum1, %peer2 : f32
+  %xor4 = scalar.constant 4 : i32
+  %peer4, %ok4 = kernel.subgroup.shuffle<xor> %sum2, %xor4, %width : f32, i32, i32
+  %sum4 = scalar.addf %sum2, %peer4 : f32
+  // Publication hooks consume adjacent pairs, including the fused RoPE readers.
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %pair_width = scalar.constant 16 : i32
+  %xor8 = scalar.constant 8 : i32
+  %second_value, %pair_ok = kernel.subgroup.shuffle<xor> %sum4, %xor8, %pair_width : f32, i32, i32
+  %pair_lane = index.rem %lane, %c16 : index
+  %publishes = index.cmp eq, %pair_lane, %c0 : index
+  %pair_index = index.div %local_row, %c2 : index
+  %channel_base = index.mul %channel_group, %c8 : index
+  %channel = index.madd %pair_index, %c2, %channel_base : index
+  %has_second_row = index.cmp ult, %c0, %c1 : index
+  template.apply<@ggml.matmul.vector_activation.publish_pair2>(%publishes, %c0, %channel, %token_count, %n, %has_second_row, %sum4, %second_value, %output_accumulation, %output_unary_op, %publish_format, %bias, %output, %residual_input, %residual_output, %norm_weight, %normalized_output, %completion_counters, %next_output) : (i1, index, index, index, index, i1, f32, f32, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+func.def inline @ggml_matmul_vector_f32_decode_pair(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %publish_format: index, %epsilon: f32, %channel_group: index, %token_group: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer, %next_output: buffer) {
+  %rows = func.call pure @ggml_matmul_vector_f32_decode_rows(%weight_format, %input_size0, %output_size0) : (index, index, index) -> (index)
+  %c8 = index.constant 8 : index
+  %row64 = index.cmp eq, %rows, %c8 : index
+  scf.if %row64 {
+    func.call @ggml_matmul_vector_f32_decode_row64(%weight_format, %token_count, %input_size0, %output_size0, %output_accumulation, %output_unary_op, %publish_format, %epsilon, %channel_group, %token_group, %input, %weight, %bias, %output, %residual_input, %residual_output, %norm_weight, %normalized_output, %completion_counters, %next_output) : (index, index, index, index, index, index, index, f32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    func.call @ggml_matmul_vector_f32_decode_native_pair(%weight_format, %token_count, %input_size0, %output_size0, %output_accumulation, %output_unary_op, %publish_format, %epsilon, %channel_group, %token_group, %input, %weight, %bias, %output, %residual_input, %residual_output, %norm_weight, %normalized_output, %completion_counters, %next_output) : (index, index, index, index, index, index, index, f32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   func.return
 }

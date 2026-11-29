@@ -1,7 +1,11 @@
+func.decl pure @ggml_matmul_vector_f32_decode_rows(%weight_format: index, %input_size: index, %output_size: index) -> (index)
+
 func.decl @ggml_q4k_row64_tile_lane_load_decode_state(%weight: buffer, %tile: index, %row_lane: index) -> (vector<2xf16>, vector<3xi32>)
 
 func.decl @ggml_matmul_vector_q6_row64_q8_1_x4_activation_dot(%capacity: index, %weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %epsilon: f32, %channel_group: index, %token_group: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer, %next_output: buffer)
+
 func.decl @ggml_q6_q8_native_wave32(%token_capacity: index, %output_capacity: index, %token_count: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer)
+
 func.decl @ggml_q6_q8_native_wave64_block4(%token_capacity: index, %output_capacity: index, %token_count: index, %input_size: index, %output_size: index, %q8_input: buffer, %weight: buffer, %output: buffer)
 
 func.decl @ggml_q4k_scale_min_from_header(%scale0: i32, %scale1: i32, %scale2: i32, %q4_group: index) -> (i32, i32)
@@ -9,6 +13,7 @@ func.decl @ggml_q4k_scale_min_from_header(%scale0: i32, %scale1: i32, %scale2: i
 func.decl @ggml_dot_u8_s8_vector8_f32(%weight: vector<2xi32>, %activation: vector<2xi32>) -> (f32)
 
 config.def @ggml.matmul.vector.activation_format = 0 : index
+
 config.def @ggml.matmul.vector.publish_format = 0 : index
 
 func.decl @ggml_q4k_native_row64_f32_vector4(%weight: buffer, %row: index, %input_size: index, %q4_block: index, %q4_group: index, %packet: index) -> (vector<4xf32>)
@@ -41,7 +46,6 @@ func.decl @ggml_dequant_weight_row_bytes(%weight_format: index, %hidden_size: in
 func.decl @ggml_iq4nl_table_i8() -> (vector<16xi8>)
 
 func.decl @ggml_iq3s_grid_f32_halves() -> (vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>)
-
 
 func.def pure inline @ggml_matmul_vector_q8_geometry(%token_capacity: index, %input_size: index, %output_size: index, %weight_format: index) -> (index, index) {
   %c0 = index.constant 0 : index
@@ -179,8 +183,10 @@ template.def<@ggml.matmul.vector_activation.launch> pure @ggml_matmul_vector_act
   %direct_row_groups = index.div %rounded_n, %rows_per_group : index
   %publish_format = config.get @ggml.matmul.vector.publish_format : index
   %pair_decode = func.call pure @ggml_matmul_vector_uses_f32_decode_pair(%token_capacity, %input_size, %publish_format) : (index, index, index) -> (i1)
-  %padded_pair_output = index.add %output_size, %c1 : index
-  %pair_groups = index.div %padded_pair_output, %c2 : index
+  %decode_rows = func.call pure @ggml_matmul_vector_f32_decode_rows(%weight_format, %input_size, %output_size) : (index, index, index) -> (index)
+  %decode_rounding = index.sub %decode_rows, %c1 : index
+  %padded_pair_output = index.add %output_size, %decode_rounding : index
+  %pair_groups = index.div %padded_pair_output, %decode_rows : index
   %pair_workgroup_size = index.constant 64 : index
   %reduction_launch_x = scf.select %pair_decode, %pair_groups, %direct_row_groups : index
   %reduction_workgroup_size = scf.select %pair_decode, %pair_workgroup_size, %workgroup_size : index
