@@ -9444,6 +9444,35 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// causal sliding window: the nb queries are the last nb positions, sequence s sees the last n_swa*(s + 1) positions
+// so the first KV blocks of each query tile are fully masked
+struct test_flash_attn_ext_swa : public test_flash_attn_ext {
+    const int64_t n_swa;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",n_swa=" + std::to_string(n_swa);
+    }
+
+    test_flash_attn_ext_swa(int64_t n_swa, int64_t hs, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb, bool sinks)
+        : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, true, sinks), n_swa(n_swa) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<float> f(ggml_nelements(m));
+        for (int64_t r = 0; r < ggml_nrows(m); r++) {
+            const int64_t q_pos = kv - nb + r % nb;
+            const int64_t w     = n_swa*(1 + r / nb);
+            for (int64_t i = 0; i < kv; i++) {
+                f[r*kv + i] = i <= q_pos && q_pos - i < w ? -0.03125f*(i % 7) : -INFINITY;
+            }
+        }
+        std::vector<ggml_fp16_t> h(f.size());
+        ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+        ggml_backend_tensor_set(m, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -13442,6 +13471,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 6, 4096, 1024, 600, 1));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 6, 1000, 1024, 777, 1));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 1024, 600, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    // Sliding window, 2 sequences: KV blocks before the window are skipped, stream-K chunks may end before it.
+    for (bool sinks : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_swa(449, 128, 8, {4, 2}, 1024,  64, sinks));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(600, 128, 8, {4, 2}, 4096, 200, sinks));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(413,  64, 8, {4, 2}, 2048, 100, sinks));
+    }
     // Padded GQA heads must not read past the attention sinks.
     for (int64_t nb : {1, 4}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 512, nb, true, true, 0, 0,
