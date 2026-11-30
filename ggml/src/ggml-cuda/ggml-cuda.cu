@@ -81,6 +81,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/qsa-attn.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -3406,7 +3407,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_argsort(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
-            ggml_cuda_flash_attn_ext(ctx, dst);
+            if (const auto it = ctx.qsa_fa.find(dst); it != ctx.qsa_fa.end()) {
+                ggml_cuda_qsa_attn(ctx, dst, it->second);
+            } else {
+                ggml_cuda_flash_attn_ext(ctx, dst);
+            }
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
             ggml_cuda_cross_entropy_loss(ctx, dst);
@@ -3454,7 +3459,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_lightning_indexer(ctx, dst);
             break;
         case GGML_OP_TOP_K_MASK:
-            ggml_cuda_op_top_k_mask(ctx, dst);
+            if (ctx.qsa_masks.count(dst)) {
+                ggml_cuda_qsa_select(ctx, dst);
+            } else {
+                ggml_cuda_op_top_k_mask(ctx, dst);
+            }
             break;
         default:
             return false;
@@ -7638,6 +7647,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_prepare_router_bf16(cuda_ctx, cgraph);
     ggml_cuda_prepare_dense_bf16(cuda_ctx, cgraph);
     ggml_cuda_moe_wmma_prepare(*cuda_ctx, cgraph);
+    ggml_cuda_qsa_attn_plan(*cuda_ctx, cgraph);
     cuda_ctx->mmq_q8_1_dst = nullptr;
 
     if (ggml_cuda_hc_inject_on(cuda_ctx)) {

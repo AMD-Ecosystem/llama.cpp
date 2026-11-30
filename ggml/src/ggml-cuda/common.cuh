@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1457,6 +1458,11 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const void *, void *> dense_bf16;
     // whether F32 weights (by their data) hold BF16 values only, see ggml_cuda_dense_wmma_prepare_f32
     std::unordered_map<const void *, bool> dense_f32_bf16;
+
+    // QSA attention of this graph, see ggml_cuda_qsa_attn_plan: FLASH_ATTN_EXT -> its TOP_K_MASK, and the masks that
+    // write cell lists instead
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> qsa_fa;
+    std::unordered_set<const ggml_tensor *> qsa_masks;
 
     // the activations that ggml_cuda_dense_wmma rounded to BF16 into dense_x_buf last, on dense_x_stream
     const ggml_tensor * dense_x_src    = nullptr;
