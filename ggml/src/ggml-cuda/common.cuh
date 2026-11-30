@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1384,7 +1385,8 @@ struct ggml_cuda_q8_1_cache {
     void reset(bool enable);
     // node writes its output: drop the copies of tensors it overlaps
     void invalidate(const ggml_tensor * node);
-    // the copy of t, nullptr if there is none
+    // the copy of t, nullptr if there is none; a reshape or view of a cached tensor that MMVQ quantizes to the same
+    // q8_1 blocks shares its copy, see ggml_cuda_q8_1_shares_copy
     const char * find(const ggml_tensor * t) const;
     // the buffer for the next copy (size bytes), nullptr if it cannot be cached; commit() makes it t's copy
     char * reserve(size_t size);
@@ -1411,8 +1413,71 @@ struct ggml_backend_cuda_context {
     ggml_cuda_q8_1_cache q8_1_cache;
 
     // where a flash attention whose result MMVQ reads writes the q8_1 copy, and whether it did
-    block_q8_1 * fa_q8_1         = nullptr;
-    bool         fa_q8_1_written = false;
+    // the q8_1 copy the node being computed may also write for an MMVQ product that reads it (see q8_1_cache)
+    block_q8_1 * out_q8_1         = nullptr;
+    bool         out_q8_1_written = false;
+
+    // the activation whose values the fused MMVQ + SCALE + SILU also wrote into the buffer of the hyper-connection gate
+    // product right after it, for ggml_cuda_mul_mat_vec_q_hc_pre
+    const ggml_tensor * hc_lo_copy = nullptr;
+
+    // the hyper-connection injection product a fused pre-mix computed ahead into hc_inject_buf, for the combine that
+    // reads it (see ggml_cuda_hc_inject_ahead)
+    const ggml_tensor * hc_inject_node = nullptr;
+    float *             hc_inject_buf  = nullptr;
+
+    // the pre-mix of a prompt batch whose values the fused hyper-connection kernel also wrote as BF16 (rounded to nearest
+    // even, as the BF16 conversions of the products) into hc_bf16_buf, K per token, for the products that read it
+    const ggml_tensor * hc_bf16_src  = nullptr;
+    uint16_t *          hc_bf16_buf  = nullptr;
+    size_t              hc_bf16_size = 0;
+
+    // the GLU result of a prompt batch that the fused MoE gate/up kernel wrote as BF16 for the down MUL_MAT_ID (see
+    // ggml_cuda_moe_wmma_glu)
+    const ggml_tensor * moe_bf16_src = nullptr;
+    // the experts' rows of a prompt batch that the down MUL_MAT_ID writes as BF16 for the weighted reduction that reads them
+    const ggml_tensor * moe_down_bf16 = nullptr;
+
+
+    // the routed experts' down product whose stage the fused routed + shared expert gate/up prepared in moe_scratch:
+    // the shared expert's gate, the routing weights from 1 and the ids from QK8_1 (see ggml_cuda_moe_down_fusion)
+    const ggml_tensor * moe_down_node = nullptr;
+    float *             moe_scratch   = nullptr;
+
+    // the SSM_CONV whose result a fused convolution step already wrote (see ggml_cuda_conv_step_fusion), and the
+    // RMS_NORM + SCALE of its rows it also wrote (see ggml_cuda_conv_step_norms)
+    const ggml_tensor * conv_done_node    = nullptr;
+    const ggml_tensor * conv_norm_done[2] = { nullptr, nullptr };
+
+    // the counter of the fused router + top-k MoE selection, zero between its launches
+    int *               router_topk_counter = nullptr;
+
+    // BF16 copies of F32 MoE router weights by their data, see ggml_cuda_prepare_router_bf16
+    std::unordered_map<const void *, void *> router_bf16;
+    // tiled BF16 copies of weights by their data, see ggml_cuda_prepare_dense_bf16
+    std::unordered_map<const void *, void *> dense_bf16;
+    // whether F32 weights (by their data) hold BF16 values only, see ggml_cuda_dense_wmma_prepare_f32
+    std::unordered_map<const void *, bool> dense_f32_bf16;
+
+    // QSA attention of this graph, see ggml_cuda_qsa_attn_plan: FLASH_ATTN_EXT -> its TOP_K_MASK, and the masks that
+    // write cell lists instead
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> qsa_fa;
+    std::unordered_set<const ggml_tensor *> qsa_masks;
+
+    // the activations that ggml_cuda_dense_wmma rounded to BF16 into dense_x_buf last, on dense_x_stream
+    const ggml_tensor * dense_x_src    = nullptr;
+    cudaStream_t        dense_x_stream = nullptr;
+    void *              dense_x_buf    = nullptr;
+    size_t              dense_x_size   = 0;
+    // later MUL_MATs that ggml_cuda_try_dense_wmma_group computed with an earlier one of the same activations
+    const ggml_tensor * dense_done[4]  = {};
+
+    // the MMQ q8_1 copy (D4 layout) of the src1 at mmq_q8_1_data that a fused HC norm wrote for the MUL_MAT
+    // mmq_q8_1_dst, until that MUL_MAT reads it or the next graph
+    const ggml_tensor * mmq_q8_1_dst  = nullptr;
+    const void *        mmq_q8_1_data = nullptr;
+    void *              mmq_q8_1_buf  = nullptr;
+    size_t              mmq_q8_1_size = 0;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

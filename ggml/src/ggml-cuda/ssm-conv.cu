@@ -123,6 +123,98 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
     }
 }
 
+// conv input given as the dim 0 concat of a (the first ne_a0 columns) and b, read in place without the concat:
+// one thread per channel walks split_n_t tokens, so with a channel stride of one float the loads and stores are coalesced
+template <bool apply_silu, int split_d_inner, int d_conv, int split_n_t>
+static __global__ void __launch_bounds__(split_d_inner) ssm_conv_concat_f32(
+        const char * __restrict__ a, const char * __restrict__ b, const float * __restrict__ w, const float * __restrict__ bias,
+        const int64_t ne_a0, const int64_t a_nb0, const int64_t a_nb1, const int64_t a_nb2,
+        const int64_t b_nb0, const int64_t b_nb1, const int64_t b_nb2, const int64_t w_nb1,
+        float * __restrict__ dst, const int64_t dst_nb1, const int64_t dst_nb2, const int64_t nr, const int64_t n_t) {
+    const int64_t ir = (int64_t) blockIdx.y * split_d_inner + threadIdx.x;
+    const int64_t is = blockIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.z * split_n_t;
+
+    if (ir >= nr) {
+        return;
+    }
+
+    const char * a_row = a + is * a_nb2 + ir * a_nb1;
+    const char * b_row = b + is * b_nb2 + ir * b_nb1;
+
+    float wv[d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv; j++) {
+        wv[j] = w[ir * (w_nb1 / sizeof(float)) + j];
+    }
+    const float bv = bias != nullptr ? bias[ir] : 0.0f;
+
+    constexpr int n_cols = split_n_t + d_conv - 1;
+    const int64_t n_cols_total = n_t + d_conv - 1;
+
+    float x[n_cols];
+#pragma unroll
+    for (int j = 0; j < n_cols; j++) {
+        const int64_t col = t0 + j;
+        float v = 0.0f;
+        if (col < ne_a0) {
+            v = *(const float *) (a_row + col * a_nb0);
+        } else if (col < n_cols_total) {
+            v = *(const float *) (b_row + (col - ne_a0) * b_nb0);
+        }
+        x[j] = v;
+    }
+
+    float * y = (float *) ((char *) dst + is * dst_nb2) + ir;
+    const int64_t stride_y = dst_nb1 / sizeof(float);
+
+#pragma unroll
+    for (int i = 0; i < split_n_t; i++) {
+        if (t0 + i >= n_t) {
+            break;
+        }
+        float sumf = 0.0f;
+#pragma unroll
+        for (int j = 0; j < d_conv; j++) {
+            sumf += x[i + j] * wv[j];
+        }
+        sumf += bv;
+        y[(t0 + i) * stride_y] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+    }
+}
+
+template <bool apply_silu>
+static void ssm_conv_concat_f32_cuda(const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * w, const float * bias,
+                                     ggml_tensor * dst, cudaStream_t stream) {
+    constexpr int threads   = 128;
+    constexpr int split_n_t = 32;
+
+    const int64_t nc  = w->ne[0];
+    const int64_t nr  = dst->ne[0];
+    const int64_t n_t = dst->ne[1];
+    const int64_t n_s = dst->ne[2];
+
+    const dim3 blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
+
+    auto launch_kernel = [&](auto NC) {
+        constexpr int kNC = decltype(NC)::value;
+        ssm_conv_concat_f32<apply_silu, threads, kNC, split_n_t><<<blocks, threads, 0, stream>>>(
+            (const char *) a->data, (const char *) b->data, (const float *) w->data, bias,
+            a->ne[0], a->nb[0], a->nb[1], a->nb[2], b->nb[0], b->nb[1], b->nb[2], w->nb[1],
+            (float *) dst->data, dst->nb[1], dst->nb[2], nr, n_t);
+    };
+
+    switch (nc) {
+        case 3:  launch_kernel(std::integral_constant<int, 3 >{}); break;
+        case 4:  launch_kernel(std::integral_constant<int, 4 >{}); break;
+        case 5:  launch_kernel(std::integral_constant<int, 5 >{}); break;
+        case 7:  launch_kernel(std::integral_constant<int, 7 >{}); break;
+        case 9:  launch_kernel(std::integral_constant<int, 9 >{}); break;
+        case 15: launch_kernel(std::integral_constant<int, 15>{}); break;
+        default: GGML_ABORT("Only support kernel sizes 3, 4, 5, 7, 9, 15 right now.");
+    }
+}
+
 template <bool apply_silu>
 static void ssm_conv_f32_cuda(const float * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
                               const int src0_nb2, const int src1_nb1, float * dst, const int dst_nb0, const int dst_nb1,
@@ -158,7 +250,8 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
-void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
+void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst,
+                           bool fuse_concat) {
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
     const bool fuse_bias = bias_add_node != nullptr;
@@ -179,8 +272,28 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     const int64_t n_s = out->ne[2];                 // number of sequences in the batch
 
     GGML_ASSERT(out->ne[0] == nr);
-    GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
+
+    if (fuse_concat) {
+        // src0 is the CONCAT, which is not computed: read its two inputs instead
+        const ggml_tensor * a = src0->src[0];
+        const ggml_tensor * b = src0->src[1];
+        GGML_ASSERT(src0->op == GGML_OP_CONCAT && ggml_get_op_params_i32(src0, 0) == 0);
+        GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && out->type == GGML_TYPE_F32);
+        GGML_ASSERT(out->nb[0] == sizeof(float));
+        if (fuse_bias) {
+            GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == nr);
+        }
+        const float * bias_d = fuse_bias ? (const float *) bias->data : nullptr;
+        if (fuse_silu) {
+            ssm_conv_concat_f32_cuda<true>(a, b, src1, bias_d, const_cast<ggml_tensor *>(out), ctx.stream());
+        } else {
+            ssm_conv_concat_f32_cuda<false>(a, b, src1, bias_d, const_cast<ggml_tensor *>(out), ctx.stream());
+        }
+        return;
+    }
+
+    GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(float));
 
     const float * src0_d = (const float *) src0->data;
@@ -204,4 +317,120 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         ssm_conv_f32_cuda<false>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],
                           out->nb[2], nc, nr, n_t, n_s, stream);
     }
+}
+
+// RMS_NORM + SCALE of the rows of 128 channels [c0[k], c1[k]) of the convolution step's result into dst[k]
+struct ssm_conv_step_norm {
+    float * dst[2];
+    int     c0[2];
+    int     c1[2];
+    float   eps[2];
+    float   scale[2];
+};
+
+// One token of a short convolution with its state: channel c convolves its d_conv - 1 state values, read in place in
+// the cache row rows[0] indexes, and x[c] with the weights as ssm_conv_f32 does (then SiLU), and writes the window's
+// last d_conv - 1 values back as the new state. Each thread reads and writes the state of its own channel only.
+// With has_norm, the blocks of 128 channels in a range of norm also normalize them as
+// rms_norm_f32<WARP_SIZE, 1, true, false, false, true> does a row.
+template <int d_conv, bool has_norm>
+static __global__ void ssm_conv_step_f32(const float * __restrict__ cache, const int32_t * __restrict__ rows,
+                                         const int64_t row_stride, const float * __restrict__ x,
+                                         const float * __restrict__ w, const float * __restrict__ bias,
+                                         float * __restrict__ state_out, float * __restrict__ dst, const int n_channels,
+                                         const ssm_conv_step_norm norm) {
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= n_channels) {
+        return;
+    }
+    const float * state = cache + rows[0]*row_stride + (int64_t) c*(d_conv - 1);
+
+    float xw[d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv - 1; ++j) {
+        xw[j] = state[j];
+    }
+    xw[d_conv - 1] = x[c];
+
+    float wc[d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv; ++j) {
+        wc[j] = w[c*d_conv + j];
+    }
+    const float b = bias != nullptr ? bias[c] : 0.0f;
+
+    float sumf = 0.0f;
+#pragma unroll
+    for (int j = 0; j < d_conv; j++) {
+        sumf += xw[j] * wc[j];
+    }
+    sumf += b;
+    const float y = ggml_cuda_op_silu_single(sumf);
+    dst[c] = y;
+
+    if constexpr (has_norm) {
+        constexpr int ncols = 128;
+        const int c_block = blockIdx.x*blockDim.x;
+        int k = -1;
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            if (norm.dst[kk] != nullptr && c_block >= norm.c0[kk] && c_block < norm.c1[kk]) {
+                k = kk;
+            }
+        }
+        if (k >= 0) {
+            __shared__ float s_y[ncols];
+            s_y[threadIdx.x] = y;
+            __syncthreads();
+            if (threadIdx.x < WARP_SIZE) {
+                const float4 xs = ((const float4 *) s_y)[threadIdx.x];
+                float tmp = 0.0f;
+                tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+                tmp = warp_reduce_sum(tmp);
+                const float scale = rsqrtf(tmp / ncols + norm.eps[k]);
+                float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+                r.x *= norm.scale[k];
+                r.y *= norm.scale[k];
+                r.z *= norm.scale[k];
+                r.w *= norm.scale[k];
+                ((float4 *) (norm.dst[k] + (c_block - norm.c0[k])))[threadIdx.x] = r;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < d_conv - 1; ++j) {
+        state_out[(int64_t) c*(d_conv - 1) + j] = xw[j + 1];
+    }
+}
+
+void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tensor * state_rows, const ggml_tensor * x,
+                                const ggml_tensor * conv_w, ggml_tensor * state_out, ggml_tensor * dst,
+                                const ggml_tensor * const * norm, const ggml_tensor * const * norm_scale) {
+    const int d_conv     = conv_w->ne[0];
+    const int n_channels = conv_w->ne[1];
+    GGML_ASSERT(d_conv == 4);
+    const int threads = 128;
+
+    ssm_conv_step_norm args = {};
+    bool has_norm = false;
+    for (int k = 0; norm != nullptr && k < 2; ++k) {
+        if (norm[k] == nullptr) {
+            continue;
+        }
+        const ggml_tensor * view = norm[k]->src[0];
+        GGML_ASSERT(n_channels % threads == 0 && view->ne[0] == threads && view->view_offs % (threads*sizeof(float)) == 0);
+        args.dst[k]   = (float *) norm_scale[k]->data;
+        args.c0[k]    = view->view_offs / sizeof(float);
+        args.c1[k]    = args.c0[k] + ggml_nelements(view);
+        args.eps[k]   = ggml_get_op_params_f32(norm[k], 0);
+        args.scale[k] = ggml_get_op_params_f32(norm_scale[k], 0);
+        has_norm = true;
+    }
+
+    auto kernel = has_norm ? ssm_conv_step_f32<4, true> : ssm_conv_step_f32<4, false>;
+    kernel<<<(n_channels + threads - 1) / threads, threads, 0, ctx.stream()>>>(
+        (const float *) state_rows->src[0]->data, (const int32_t *) state_rows->src[1]->data,
+        state_rows->src[0]->nb[1] / sizeof(float), (const float *) x->data, (const float *) conv_w->data, nullptr,
+        (float *) state_out->data, (float *) dst->data, n_channels, args);
 }

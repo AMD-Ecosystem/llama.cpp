@@ -99,6 +99,56 @@ static __device__ __forceinline__ void rms_norm_store_q8_1(block_q8_1 * y, const
     }
 }
 
+// The identity-comb hyper-connection combine of one token, gated (see dsv4_hc_post_f32), followed by the RMS norm of
+// each stream times mul with MMVQ's q8_1 copy: block row combines stream row and normalizes it as
+// rms_norm_f32<block_size, 1, true, true, false, false, true> does, from the combined values instead of loading them.
+// Thread tid reads and writes the values 4*tid ... 4*tid + 3 of its stream only, so dst may be residual.
+template <int block_size>
+static __global__ void hc_post_rms_norm_f32(
+        const float * x, const float * residual, const float * post, float * post_dst, float * dst,
+        const float * mul, block_q8_1 * q8_1, const int ncols, const int64_t sr1, const int64_t sp0,
+        const int64_t sd1, const int64_t mul_stride_row, const float gate_scale_in, const float gate_scale_out,
+        const float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    extern __shared__ float s_sum[];
+
+    float p = post[row*sp0];
+    p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+
+    const int ncols4 = ncols / 4;
+    float4    xs     = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float     tmp    = 0.0f;
+    if (tid < ncols4) {
+        const float4 xv = ((const float4 *) x)[tid];
+        const float4 rv = ((const float4 *) (residual + row*sr1))[tid];
+        xs.x = xv.x * p;
+        xs.x += rv.x;
+        xs.y = xv.y * p;
+        xs.y += rv.y;
+        xs.z = xv.z * p;
+        xs.z += rv.z;
+        xs.w = xv.w * p;
+        xs.w += rv.w;
+        ((float4 *) (post_dst + row*sd1))[tid] = xs;
+        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    if (tid < ncols4) {
+        float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+        const float4 m = ((const float4 *) (mul + row*mul_stride_row))[tid];
+        r.x *= m.x;
+        r.y *= m.y;
+        r.z *= m.z;
+        r.w *= m.w;
+        ((float4 *) (dst + row*ncols))[tid] = r;
+        rms_norm_store_q8_1(q8_1 + row*(ncols/QK8_1), tid, r);
+    }
+}
+
 template <int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false,
           bool do_q8_1 = false>
 static __global__ void rms_norm_f32(const float * x,
@@ -817,6 +867,75 @@ bool ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                                  eps, stream, q8_1);
 }
 
+static bool ggml_cuda_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+bool ggml_cuda_hc_post_rms_norm_supported(const ggml_tensor * post, const ggml_tensor * gate_scale_in,
+                                          const float * post_data, const ggml_tensor * rms, const ggml_tensor * mul) {
+    if (gate_scale_in == nullptr || post->src[3] != nullptr || rms->src[0] != post) {
+        return false;
+    }
+    const ggml_tensor * x        = post->src[0];
+    const ggml_tensor * residual = post->src[1];
+    const ggml_tensor * p        = gate_scale_in->src[0];
+    const ggml_tensor * mul_src  = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    const int64_t ncols = post->ne[0];
+    const int64_t hc    = residual->ne[1];
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || p->type != GGML_TYPE_F32 ||
+            post->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || mul_src->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // one token, contiguous rows, the shapes of the separate ops
+    if (x->ne[1] != 1 || residual->ne[2] != 1 || post->ne[1] != hc || ggml_nrows(post) != hc ||
+            x->nb[0] != sizeof(float) || residual->nb[0] != sizeof(float) || post->nb[0] != sizeof(float) ||
+            !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, post) || ggml_nrows(rms) != hc) {
+        return false;
+    }
+    if (mul_src->ne[0] != ncols || (mul_src->ne[1] != hc && mul_src->ne[1] != 1) || ggml_nrows(mul_src) != mul_src->ne[1] ||
+            mul_src->nb[0] != sizeof(float)) {
+        return false;
+    }
+    // the configuration rms_norm_f32_dispatch picks for the RMS_NORM + MUL fusion with the q8_1 copy
+    const int64_t n4 = ncols / 4;
+    if (ncols % MATRIX_ROW_PADDING != 0 || n4 <= 512 || n4 > 1024 || ((uintptr_t) mul->data & 15) != 0 ||
+            !ggml_cuda_is_aligned(post, 16) || !ggml_cuda_is_aligned(mul_src, 16) || !ggml_cuda_is_aligned(x, 16) ||
+            !ggml_cuda_is_aligned(residual, 16) || residual->nb[1] % 16 != 0 || post->nb[1] % 16 != 0) {
+        return false;
+    }
+    // the norm is written while other blocks still read the inputs of the combine (post_data in place of p), except
+    // where each block reads it, the same stream of residual
+    const bool on_residual = mul->data == residual->data && residual->nb[1] == ncols*sizeof(float);
+    return !ggml_cuda_ranges_overlap(mul, x) && (on_residual || !ggml_cuda_ranges_overlap(mul, residual)) &&
+        (post_data != nullptr || !ggml_cuda_ranges_overlap(mul, p)) && !ggml_cuda_ranges_overlap(mul, post);
+}
+
+void ggml_cuda_op_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post,
+                                   const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
+                                   const float * post_data, const ggml_tensor * rms, ggml_tensor * mul,
+                                   block_q8_1 * q8_1) {
+    const ggml_tensor * x        = post->src[0];
+    const ggml_tensor * residual = post->src[1];
+    const ggml_tensor * p        = gate_scale_in->src[0];
+    const ggml_tensor * mul_src  = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    const int     ncols = post->ne[0];
+    const int64_t hc    = residual->ne[1];
+
+    const int64_t mul_stride_row = mul_src->ne[1] == 1 ? 0 : mul_src->nb[1] / sizeof(float);
+    constexpr int block_size = 1024;
+    hc_post_rms_norm_f32<block_size><<<hc, block_size, (block_size/WARP_SIZE)*sizeof(float), ctx.stream()>>>(
+        (const float *) x->data, (const float *) residual->data, post_data ? post_data : (const float *) p->data,
+        (float *) post->data, (float *) mul->data, (const float *) mul_src->data, q8_1, ncols,
+        residual->nb[1] / sizeof(float), p->nb[0] / sizeof(float), post->nb[1] / sizeof(float), mul_stride_row,
+        ggml_get_op_params_f32(gate_scale_in, 0), ggml_get_op_params_f32(gate_scale_out, 0), eps);
+}
+
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               dst,
                                      ggml_tensor *               mul_tensor,
@@ -1025,4 +1144,134 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s03 = nb03 / ts0;
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+}
+
+// block_q8_1_mmq with the D4 layout
+struct rms_norm_q8_1_mmq_d4 {
+    float  d4[4];
+    int8_t qs[128];
+};
+static_assert(sizeof(rms_norm_q8_1_mmq_d4) == 144, "unexpected block_q8_1_mmq size");
+
+// One token of the Qwen HC norm: 4 streams of 2560. The normalized values stay in shared memory
+// for the 4-row inject dot, so that matmul does not read the 84 MB activation again.
+// q8, if not null: also the MMQ q8_1 copy of xn with the D4 layout, as quantize_mmq_q8_1 writes it.
+static __global__ void rms_norm_hc_inject_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ gamma,
+        const float * __restrict__ w,
+        float * __restrict__ xn,
+        float * __restrict__ inj,
+        rms_norm_q8_1_mmq_d4 * __restrict__ q8,
+        int n_tokens, float eps, float scale_s, float scale_b) {
+    constexpr int n_embd = 2560;
+    constexpr int hc     = 4;
+    constexpr int k      = n_embd * hc;
+    constexpr int nth    = 256;
+
+    __shared__ float vals[k];
+    __shared__ float red[nth];
+
+    const int token = blockIdx.x;
+    const int tid   = threadIdx.x;
+    if (token >= n_tokens) {
+        return;
+    }
+
+    const float * x_t = x + (int64_t) token * k;
+    float *       y_t = xn + (int64_t) token * k;
+
+    for (int s = 0; s < hc; ++s) {
+        float ss = 0.0f;
+        for (int i = tid; i < n_embd; i += nth) {
+            const float v = x_t[s * n_embd + i];
+            ss += v * v;
+        }
+        red[tid] = ss;
+        __syncthreads();
+        for (int off = nth / 2; off > 0; off >>= 1) {
+            if (tid < off) {
+                red[tid] += red[tid + off];
+            }
+            __syncthreads();
+        }
+        const float inv = rsqrtf(red[0] / n_embd + eps);
+        for (int i = tid; i < n_embd; i += nth) {
+            const float y = inv * x_t[s * n_embd + i] * gamma[s * n_embd + i];
+            vals[s * n_embd + i] = y;
+            y_t[s * n_embd + i]  = y;
+        }
+        __syncthreads();
+    }
+
+    if (q8 != nullptr) {
+        // 4 values per thread, the 8 threads of 32 values share their scale
+        static_assert(k % (4*nth) == 0, "every thread must take part in each shuffle");
+        for (int i0 = 4*tid; i0 < k; i0 += 4*nth) {
+            const float4 v = make_float4(vals[i0 + 0], vals[i0 + 1], vals[i0 + 2], vals[i0 + 3]);
+            float amax = fabsf(v.x);
+            amax = fmaxf(amax, fabsf(v.y));
+            amax = fmaxf(amax, fabsf(v.z));
+            amax = fmaxf(amax, fabsf(v.w));
+#pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+            }
+            const float d_inv = 127.0f / amax;
+            char4 q;
+            q.x = roundf(v.x*d_inv);
+            q.y = roundf(v.y*d_inv);
+            q.z = roundf(v.z*d_inv);
+            q.w = roundf(v.w*d_inv);
+
+            rms_norm_q8_1_mmq_d4 & yb = q8[(int64_t) (i0/128)*n_tokens + token];
+            const int iqs = i0 % 128;
+            ((char4 *) yb.qs)[iqs/4] = q;
+            if (iqs % 32 == 0) {
+                yb.d4[iqs/32] = 1.0f / d_inv;
+            }
+        }
+    }
+
+    float dot[hc] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = tid; i < k; i += nth) {
+        const float y = vals[i];
+#pragma unroll
+        for (int r = 0; r < hc; ++r) {
+            dot[r] += y * w[r * k + i];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < hc; ++r) {
+        red[tid] = dot[r];
+        __syncthreads();
+        for (int off = nth / 2; off > 0; off >>= 1) {
+            if (tid < off) {
+                red[tid] += red[tid + off];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            inj[(int64_t) token * hc + r] = scale_s * red[0] + scale_b;
+        }
+        __syncthreads();
+    }
+}
+
+void ggml_cuda_op_rms_norm_hc_inject(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm, const ggml_tensor * scale, void * q8_1) {
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    const float scale_s = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+    const float scale_b = scale ? ggml_get_op_params_f32(scale, 1) : 0.0f;
+    const ggml_tensor * dst_inj = scale ? scale : mm;
+
+    const int n_tokens = (int) rms->ne[2];
+    const dim3 block(256, 1, 1);
+    const dim3 grid(n_tokens, 1, 1);
+    const ggml_cuda_kernel_launch_params launch = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
+    ggml_cuda_kernel_launch(rms_norm_hc_inject_f32, launch,
+            (const float *) rms->src[0]->data, (const float *) mul->src[1]->data, (const float *) mm->src[0]->data,
+            (float *) mul->data, (float *) dst_inj->data, (rms_norm_q8_1_mmq_d4 *) q8_1,
+            n_tokens, eps, scale_s, scale_b);
 }
