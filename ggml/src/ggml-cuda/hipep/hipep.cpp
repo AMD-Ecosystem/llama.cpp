@@ -319,9 +319,10 @@ void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
         if (!segment.compiled || segment.failed) {
             continue;
         }
-        const hipep_backend_split_desc desc = segment.tensors.desc();
-        if (hipep_backend_find(s->sdk, &desc) == nullptr) {
-            hipep_backend_compile(s->sdk, &desc, /*wait=*/true);
+        const hipep_backend_split_desc desc   = segment.tensors.desc();
+        int                            status = HIPEP_BACKEND_STATUS_NOT_COMPILED;
+        if (hipep_backend_find(s->sdk, &desc, &status) == nullptr && status == HIPEP_BACKEND_STATUS_NOT_COMPILED) {
+            hipep_backend_compile(s->sdk, &desc, /*wait=*/true, nullptr);
         }
     }
 }
@@ -329,14 +330,19 @@ void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
 // one compiled run, by its code: false when there is none (yet) or it failed
 static bool hipep_run_compiled(hipep_state * s, hipep_segment & segment, void * stream, std::string & why) {
     if (segment.code == nullptr && !segment.failed) {
-        const hipep_backend_split_desc desc = segment.tensors.desc();
-        segment.code                        = hipep_backend_find(s->sdk, &desc);
-        if (segment.code == nullptr && !segment.asked) {
-            segment.code  = hipep_backend_compile(s->sdk, &desc, hipep_opts().wait);
+        const hipep_backend_split_desc desc   = segment.tensors.desc();
+        int                            status = HIPEP_BACKEND_STATUS_NOT_COMPILED;
+        segment.code                          = hipep_backend_find(s->sdk, &desc, &status);
+        if (segment.code == nullptr && status == HIPEP_BACKEND_STATUS_NOT_COMPILED && !segment.asked) {
+            segment.code  = hipep_backend_compile(s->sdk, &desc, hipep_opts().wait, &status);
             segment.asked = true;
         }
         if (segment.code == nullptr) {
-            why = hipep_backend_last_error(s->sdk);
+            segment.failed = status == HIPEP_BACKEND_STATUS_REFUSED || status == HIPEP_BACKEND_STATUS_INVALID;
+            // COMPILING is no error (last_error is empty): ggml-hip runs it until the code is ready
+            why = status == HIPEP_BACKEND_STATUS_COMPILING ?
+                      std::string("compiling in the background") :
+                      std::string(segment.failed ? "no code: " : "") + hipep_backend_last_error(s->sdk);
         }
     }
     if (segment.code == nullptr) {
@@ -345,7 +351,9 @@ static bool hipep_run_compiled(hipep_state * s, hipep_segment & segment, void * 
     for (size_t i = 0; i < segment.data.size(); ++i) {
         segment.data[i] = segment.tensors.originals[i]->data;
     }
-    // the code runs on the library's stream, and returns when it is done: the work before it is waited for
+    // the code runs on the library's own stream, so the caller's work on the tensors is waited for before it. It
+    // returns when it is done (ABI 6: outputs and caches written, nothing left on the device), so nothing is
+    // waited for after it
     using clock                   = std::chrono::steady_clock;
     const clock::time_point start = clock::now();
     (void) hipStreamSynchronize(static_cast<hipStream_t>(stream));
