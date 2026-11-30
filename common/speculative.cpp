@@ -1758,9 +1758,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
+        auto * mem_dft = llama_get_memory(params.ctx_dft);
+
         batch.clear();
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (!defer_on[seq_id] || defer_n_acc[seq_id] < 0) {
+                continue;
+            }
+            // the rows continue the draft cache, which ends right before them, unless the sequence was removed or
+            // rewound since (the next task of a server slot starts with its prompt): then they are stale
+            if (defer_pos[seq_id].empty() || llama_memory_seq_pos_max(mem_dft, seq_id) + 1 != defer_pos[seq_id][0]) {
+                SPC_DBG("dropping a stale deferred catch-up (seq_id=%d, pos=%d, draft pos_max=%d)\n", (int) seq_id,
+                        defer_pos[seq_id].empty() ? -1 : (int) defer_pos[seq_id][0], (int) llama_memory_seq_pos_max(mem_dft, seq_id));
+                defer_on[seq_id] = 0;
+                defer_n_acc[seq_id] = -1;
                 continue;
             }
             const int32_t n_have = (int32_t) defer_id[seq_id].size();
