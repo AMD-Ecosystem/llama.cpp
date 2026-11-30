@@ -987,8 +987,8 @@ static bool common_dflash_want_dev_features(const llama_model * model_dft) {
     const int32_t * ids   = llama_model_target_layer_ids  (model_dft);
     const uint32_t  n_ids = llama_model_target_layer_ids_n(model_dft);
 
-    char buf[32] = {};
-    const bool is_lilicorr = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", buf, sizeof(buf)) >= 0 && std::atoi(buf) > 0;
+    // must match opt.dev_features of the DFlash variants, false only for LiliCorr
+    const bool is_lilicorr = llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_LILICORR;
 
     // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
     const bool ascending = std::adjacent_find(ids, ids + n_ids, [](int32_t a, int32_t b) { return a >= b; }) == ids + n_ids;
@@ -1157,6 +1157,7 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
         {
             const char * env = getenv("LLAMA_DFLASH_DEV");
             const bool ascending = std::adjacent_find(target_layer_ids, target_layer_ids + target_layer_ids_n,
