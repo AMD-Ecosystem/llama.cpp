@@ -4145,6 +4145,56 @@ ggml_tensor * llm_graph_context::build_rs(
                     get_state_rows);
 }
 
+void llm_graph_context::build_conv_state_store_cm(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+        ggml_tensor * conv_cm,
+            int64_t   n_cols,
+             size_t   offs) const {
+    const auto * mctx_cur = inp->mctx;
+
+    const int64_t channels = conv_cm->ne[0];
+    const int64_t n        = conv_cm->ne[1] - n_cols; // n_seq_tokens
+    const int64_t n_seqs   = conv_cm->ne[2];
+
+    const size_t row_size  = s->nb[1];
+    const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+
+    if (cparams.n_rs_seq == 0) {
+        // the last n_cols rows, in the [n_cols, channels] order of the cache row
+        ggml_tensor * last = ggml_view_3d(ctx0, conv_cm, channels, n_cols, n_seqs, conv_cm->nb[1], conv_cm->nb[2], n*conv_cm->nb[1]);
+        last = ggml_transpose(ctx0, last);
+
+        ggml_tensor * cell = ggml_view_2d(ctx0, s, n_cols*channels, n_seqs, row_size, cell_offs);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
+        return;
+    }
+
+    // as build_conv_state_store, see [TAG_RECURRENT_ROLLBACK_SPLITS]
+    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t Kw = std::min(n, K);
+
+    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+    cb(s_slot_rev, "s_slot_rev", -1);
+
+    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+
+    // the overlapping windows as [channels, n_cols, slot, seq] rows of conv_cm, made the [n_cols, slot, channel, seq] of the cache
+    ggml_tensor * windows = ggml_view_4d(ctx0, conv_cm, channels, n_cols, Kw, n_seqs,
+            conv_cm->nb[1], conv_cm->nb[1], conv_cm->nb[2], (n - (Kw - 1))*conv_cm->nb[1]);
+    windows = ggml_cont(ctx0, ggml_permute(ctx0, windows, 2, 0, 1, 3));
+
+    ggml_tensor * slots = ggml_view_4d(ctx0, s,
+            n_cols, K, channels, n_seqs,
+            (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
+            cell_offs);
+
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
+}
+
 void llm_graph_context::build_conv_state_store(
         llm_graph_input_rs * inp,
         ggml_tensor * s,

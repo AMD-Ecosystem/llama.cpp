@@ -2168,7 +2168,37 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    void llama_model_interleave_gate_up_exps(std::vector<llama_layer> & layers);
+    llama_model_interleave_gate_up_exps(layers);
+
     return true;
+}
+
+// Lay out the gate and up expert weights of each layer expert by expert in one region where the backend of their buffer
+// can (ggml_backend_cuda_interleave_experts): the fused gate/up product of decode then reads one region per expert.
+void llama_model_interleave_gate_up_exps(std::vector<llama_layer> & layers) {
+    typedef bool (*interleave_fn)(ggml_tensor *, ggml_tensor *);
+    int n_done = 0;
+    for (auto & layer : layers) {
+        ggml_tensor * g = layer.ffn_gate_exps;
+        ggml_tensor * u = layer.ffn_up_exps;
+        if (g == nullptr || u == nullptr || g->buffer == nullptr || g->buffer != u->buffer) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(g->buffer));
+        if (dev == nullptr) {
+            continue;
+        }
+        auto fn = (interleave_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_interleave_experts");
+        if (fn == nullptr) {
+            continue;
+        }
+        const bool g_first = (const char *) g->data < (const char *) u->data;
+        n_done += fn(g_first ? g : u, g_first ? u : g);
+    }
+    if (n_done > 0) {
+        LLAMA_LOG_INFO("%s: laid out the gate and up expert weights of %d layers expert by expert\n", __func__, n_done);
+    }
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

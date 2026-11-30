@@ -23,6 +23,9 @@ void ggml_cuda_mul_mat_vec_q_hc_pre(ggml_backend_cuda_context & ctx, const ggml_
 void ggml_cuda_mul_mat_vec_q_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                         const ggml_tensor * scale_node, ggml_tensor * unary_node, float * dst_copy);
 
+// the size of ggml_backend_cuda_context::moe_glu_counter: one counter per group of 32 rows of each expert
+#define GGML_CUDA_MOE_GLU_COUNTERS 4096
+
 // whether ggml_cuda_mul_mat_vec_q_moe_glu_shared supports routed experts of type and a shared expert of type_s
 bool ggml_cuda_mmvq_moe_glu_shared_supported(ggml_type type, ggml_type type_s);
 

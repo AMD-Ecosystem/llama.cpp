@@ -925,9 +925,10 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
 
 /* fused gated delta net inputs */
 
-// The alpha and beta products of a gated delta net layer for one token (F32 weights, one row per block, each summed as
-// mul_mat_vec_f sums a row with 256 threads) with what follows them: gate = softplus(alpha + dt)*a and
-// beta = sigmoid(beta), as the separate ADD, the fused softplus + MUL and SIGMOID compute them.
+// The alpha and beta products of a gated delta net layer for nt tokens (F32 weights, one row per block, each summed as
+// mul_mat_vec_f<float, float, nt, 256> sums a row, x: nt contiguous rows) with what follows them: gate = softplus(alpha +
+// dt)*a and beta = sigmoid(beta) per token, as the separate ADD, the fused softplus + MUL and SIGMOID compute them.
+template <int nt>
 static __global__ void __launch_bounds__(256, 1) gdn_alpha_beta_f32(
         const float * __restrict__ w_alpha, const float * __restrict__ w_beta, const float * __restrict__ x,
         const float * __restrict__ dt, const float * __restrict__ a, float * __restrict__ gate, float * __restrict__ beta,
@@ -937,39 +938,49 @@ static __global__ void __launch_bounds__(256, 1) gdn_alpha_beta_f32(
     const int tid = threadIdx.x;
     const int row = blockIdx.x;
 
-    __shared__ float buf_iw[warp_size];
+    __shared__ float buf_iw[nt][warp_size];
     if (tid < warp_size) {
-        buf_iw[tid] = 0.0f;
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            buf_iw[t][tid] = 0.0f;
+        }
     }
     __syncthreads();
 
     const bool     is_alpha = row < nrows;
     const float2 * x2       = (const float2 *) (is_alpha ? w_alpha + row*stride_row_alpha : w_beta + (row - nrows)*stride_row_beta);
     const float2 * y2       = (const float2 *) x;
-    float sumf = 0.0f;
+    float sumf[nt] = { 0.0f };
     for (int col2 = tid; col2 < ncols2; col2 += block_size) {
         const float2 tmpx = x2[col2];
-        const float2 tmpy = y2[col2];
-        ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
-        ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            const float2 tmpy = y2[t*ncols2 + col2];
+            ggml_cuda_mad(sumf[t], tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf[t], tmpx.y, tmpy.y);
+        }
     }
-    sumf = warp_reduce_sum<warp_size>(sumf);
-    buf_iw[tid/warp_size] = sumf;
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+        sumf[t] = warp_reduce_sum<warp_size>(sumf[t]);
+        buf_iw[t][tid/warp_size] = sumf[t];
+    }
     __syncthreads();
     if (tid >= warp_size) {
         return;
     }
-    sumf = buf_iw[tid];
-    sumf = warp_reduce_sum<warp_size>(sumf);
-    if (tid != 0) {
-        return;
-    }
-
-    if (is_alpha) {
-        const float biased = sumf + dt[row];
-        gate[row] = op_softplus(biased) * a[row];
-    } else {
-        beta[row - nrows] = op_sigmoid(sumf);
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+        float v = buf_iw[t][tid];
+        v = warp_reduce_sum<warp_size>(v);
+        if (tid == 0) {
+            if (is_alpha) {
+                const float biased = v + dt[row];
+                gate[t*nrows + row] = op_softplus(biased) * a[row];
+            } else {
+                beta[t*nrows + row - nrows] = op_sigmoid(v);
+            }
+        }
     }
 }
 
@@ -978,9 +989,20 @@ void ggml_cuda_op_gdn_alpha_beta(ggml_backend_cuda_context & ctx, const ggml_ten
     const ggml_tensor * w_alpha = alpha_mm->src[0];
     const ggml_tensor * w_beta  = beta_mm->src[0];
     const ggml_tensor * x       = alpha_mm->src[1];
-    const int nrows = w_alpha->ne[1];
-    gdn_alpha_beta_f32<<<2*nrows, 256, 0, ctx.stream()>>>(
-        (const float *) w_alpha->data, (const float *) w_beta->data, (const float *) x->data, (const float *) dt->data,
-        (const float *) a->data, (float *) gate->data, (float *) beta->data, w_alpha->ne[0] / 2,
-        w_alpha->nb[1] / sizeof(float), w_beta->nb[1] / sizeof(float), nrows);
+    const int nrows    = w_alpha->ne[1];
+    const int n_tokens = ggml_nrows(x);
+#define GDN_ALPHA_BETA_CASE(NT) \
+    case NT: \
+        gdn_alpha_beta_f32<NT><<<2*nrows, 256, 0, ctx.stream()>>>( \
+            (const float *) w_alpha->data, (const float *) w_beta->data, (const float *) x->data, (const float *) dt->data, \
+            (const float *) a->data, (float *) gate->data, (float *) beta->data, w_alpha->ne[0] / 2, \
+            w_alpha->nb[1] / sizeof(float), w_beta->nb[1] / sizeof(float), nrows); \
+        break;
+    switch (n_tokens) {
+        GDN_ALPHA_BETA_CASE(1) GDN_ALPHA_BETA_CASE(2) GDN_ALPHA_BETA_CASE(3) GDN_ALPHA_BETA_CASE(4)
+        GDN_ALPHA_BETA_CASE(5) GDN_ALPHA_BETA_CASE(6) GDN_ALPHA_BETA_CASE(7) GDN_ALPHA_BETA_CASE(8)
+        default:
+            GGML_ABORT("gdn_alpha_beta: unsupported number of tokens");
+    }
+#undef GDN_ALPHA_BETA_CASE
 }

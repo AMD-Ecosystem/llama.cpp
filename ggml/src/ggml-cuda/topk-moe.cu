@@ -630,11 +630,96 @@ static __global__ void router_topk_moe_bf16_cuda(const uint16_t *      x,
     topk_moe_row<n_experts, has_bias>(logits, weights, ids, bias, n_expert_used, clamp_val, scale_val, config);
 }
 
+// router_topk_moe_cuda for nt tokens (y: nt contiguous rows of ncols2 float2): the products as mul_mat_vec_f<float,
+// float, nt, 256> computes them, block row computing logit row of each token, and the top-k selection of topk_moe_cuda
+// for each token by the last block to finish, warp t for token t.
+template <int n_experts, bool has_bias, int nt>
+__launch_bounds__(256, 1)
+static __global__ void router_topk_moe_mt_cuda(const float *         x,
+                                               const float *         y,
+                                               float *               logits,
+                                               const int             ncols2,
+                                               const int             stride_row,
+                                               float *               weights,
+                                               int32_t *             ids,
+                                               float *               bias,
+                                               const int             n_expert_used,
+                                               const float           clamp_val,
+                                               const float           scale_val,
+                                               const topk_moe_config config,
+                                               int *                 counter) {
+    constexpr int block_size = 256;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
+
+    __shared__ float buf_iw[nt][WARP_SIZE];
+    if (threadIdx.y == 0) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            buf_iw[t][threadIdx.x] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float sumf[nt] = { 0.0f };
+    const float2 * x2 = (const float2 *) (x + (int64_t) row*stride_row);
+    const float2 * y2 = (const float2 *) y;
+    for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+        const float2 tmpx = x2[col2];
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            const float2 tmpy = y2[t*ncols2 + col2];
+            ggml_cuda_mad(sumf[t], tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf[t], tmpx.y, tmpy.y);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+        sumf[t] = warp_reduce_sum<WARP_SIZE>(sumf[t]);
+        buf_iw[t][threadIdx.y] = sumf[t];
+    }
+    __syncthreads();
+    __shared__ int s_last;
+    if (threadIdx.y == 0) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            float v = buf_iw[t][threadIdx.x];
+            v = warp_reduce_sum<WARP_SIZE>(v);
+            if (threadIdx.x == 0) {
+                logits[t*n_experts + row] = v;
+            }
+        }
+        __threadfence();
+        int arrived = 0;
+        if (threadIdx.x == 0) {
+            arrived = atomicAdd(counter, 1);
+        }
+        arrived = __shfl_sync(0xFFFFFFFF, arrived, 0, WARP_SIZE);
+        if (threadIdx.x == 0) {
+            s_last = arrived == (int) gridDim.x - 1;
+            if (s_last) {
+                __threadfence();
+                *counter = 0;
+            }
+        }
+    }
+    __syncthreads();
+    if (!s_last || threadIdx.y >= nt) {
+        return;
+    }
+    __threadfence();
+    const int t = threadIdx.y;
+    topk_moe_row<n_experts, has_bias>(logits + t*n_experts, weights + t*n_expert_used, ids + t*n_experts, bias,
+        n_expert_used, clamp_val, scale_val, config);
+}
+
 bool ggml_cuda_router_topk_moe_supported(const ggml_tensor * mm, const ggml_tensor * logits) {
     const ggml_tensor * x = mm->src[0];
     const ggml_tensor * y = mm->src[1];
     if (logits != mm || x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
-            mm->ne[0] != 512 || ggml_nrows(mm) != 1 || ggml_nrows(y) != 1 || x->ne[1] != mm->ne[0] || ggml_nrows(x) != x->ne[1] ||
+            mm->ne[0] != 512 || ggml_nrows(mm) < 1 || ggml_nrows(mm) > 8 || ggml_nrows(y) != ggml_nrows(mm) ||
+            (ggml_nrows(y) > 1 && (!ggml_is_contiguous(y) || mm->ne[2] != 1 || mm->ne[3] != 1)) ||
+            x->ne[1] != mm->ne[0] || ggml_nrows(x) != x->ne[1] ||
             x->nb[0] != sizeof(float) || y->nb[0] != sizeof(float) || !ggml_is_contiguous(mm) ||
             x->ne[0] % 2 != 0 || (x->nb[1] / sizeof(float)) % 2 != 0 || ((uintptr_t) x->data & 7) != 0 ||
             ((uintptr_t) y->data & 7) != 0 || ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE) {
@@ -689,6 +774,31 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
     const int n_expert_used = weights->ne[1];
     const dim3 block_dims(WARP_SIZE, 256/WARP_SIZE, 1);
     const dim3 grid_dims(mm->ne[0], 1, 1);
+    const int  n_tokens = ggml_nrows(mm);
+    if (n_tokens > 1) {
+        // F32, as the separate mul_mat_vec_f and topk_moe_cuda of several tokens
+#define ROUTER_TOPK_MOE_MT_CASE(NT) \
+        case NT: { \
+            auto kernel = bias ? router_topk_moe_mt_cuda<512, true, NT> : router_topk_moe_mt_cuda<512, false, NT>; \
+            kernel<<<grid_dims, block_dims, 0, ctx.stream()>>>( \
+                (const float *) x->data, (const float *) y->data, (float *) mm->data, x->ne[0] / 2, x->nb[1] / sizeof(float), \
+                (float *) weights->data, (int32_t *) ids->data, bias ? (float *) bias->data : nullptr, n_expert_used, \
+                clamp_val, scale_val, config, counter); \
+            return; \
+        }
+        switch (n_tokens) {
+            ROUTER_TOPK_MOE_MT_CASE(2)
+            ROUTER_TOPK_MOE_MT_CASE(3)
+            ROUTER_TOPK_MOE_MT_CASE(4)
+            ROUTER_TOPK_MOE_MT_CASE(5)
+            ROUTER_TOPK_MOE_MT_CASE(6)
+            ROUTER_TOPK_MOE_MT_CASE(7)
+            ROUTER_TOPK_MOE_MT_CASE(8)
+            default:
+                GGML_ABORT("router_topk_moe: unsupported number of tokens");
+        }
+#undef ROUTER_TOPK_MOE_MT_CASE
+    }
     if (x_bf16) {
         auto kernel_bf16 = bias ? router_topk_moe_bf16_cuda<512, true> : router_topk_moe_bf16_cuda<512, false>;
         kernel_bf16<<<grid_dims, block_dims, 0, ctx.stream()>>>(
