@@ -4684,6 +4684,10 @@ static void run_mul_mat_id_expert_scale_case(ggml_type weight_type, int64_t toke
     ggml_backend_tensor_set(input, input_data.data(), 0, input_data.size() * sizeof(float));
     ggml_backend_tensor_set(ids_storage, ids_data.data(), 0, ids_data.size() * sizeof(int32_t));
     ggml_backend_tensor_set(scales, scales_data.data(), 0, scales_data.size() * sizeof(float));
+    if (include_invalid_ids) {
+        const std::vector<float> initial_output(output_size * route_count * token_count, 13.0f);
+        ggml_backend_tensor_set(output, initial_output.data(), 0, initial_output.size() * sizeof(float));
+    }
 
     REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(backend);

@@ -473,6 +473,7 @@ static MulMatIdExpertScaleMatch match_mul_mat_id_expert_scale(const DispatchMatc
     const bool has_selected_shape = selected->type == GGML_TYPE_F32 &&
                                     common_mul_mat_id_is_shape(*selected, 1, 8, root.token_count, 1);
     const bool has_output_shape = output->type == GGML_TYPE_F32 && output->contiguous &&
+                                  output->element_count <= 134217728 &&
                                   common_mul_mat_id_same_shape(*output, *root.output);
     const bool has_selected_consumer =
         context.graph.index().consumers(selected->id).size() == 1 &&
@@ -537,6 +538,16 @@ static bool match_mul_mat_id_expert_scale_dispatch(const DispatchMatchContext & 
     if (!common_mul_mat_id_ensure_moe_routing_bundle(context, match.root, dispatch_match, routing_bundle)) {
         return false;
     }
+
+    // The routing table omits invalid expert IDs, so the matmul cannot publish
+    // those rows. Initialize the output before publishing the valid rows.
+    Dispatch clear_output;
+    clear_output.kernel = make_kernel_specialization(GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill"));
+    clear_output.kernel.integer_parameters.emplace("element_count", match.output->element_count);
+    clear_output.kernel.compile_parameters.emplace("ggml.fill.value", "0.0");
+    clear_output.kernel.compile_parameters.emplace("ggml.fill.format", "32");
+    clear_output.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+    dispatch_match.dispatches.push_back(std::move(clear_output));
 
     Dispatch dispatch;
     const bool skinny_route = common_mul_mat_id_is_skinny_route(match.root);
