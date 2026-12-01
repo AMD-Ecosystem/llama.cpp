@@ -3,19 +3,22 @@
 
 template.decl @qwen3_moe.attention.qkv_quantized.body(%value_uses_q6_index: index, %publish_output: i1, %token_count: index, %token0: index, %q8_input: buffer, %query_weight: buffer, %key_weight: buffer, %value_weight: buffer, %query_output: buffer, %key_output: buffer, %value_output: buffer)
 
+config.def @qwen3_moe.attention.weight_layout = 0 : index
+
 config.decl @qwen3_moe.model.hidden_size : %value: index where [range(%value, 128, 32768), multiple_of(%value, 128)]
 
 config.decl @qwen3_moe.attention.query_size : %value: index where [range(%value, 1, 262144)]
 
 config.decl @qwen3_moe.attention.key_value_size : %value: index where [range(%value, 1, 262144)]
 
-func.decl @qwen3_moe_q4k_q8_1_x4_paired_row_lane(%input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32)
+func.decl @qwen3_moe_q4k_q8_1_x4_paired_row_lane_layout(%weight_layout: index, %row_lane: index, %input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32)
 
-func.decl @ggml_q6k_q8_1_x4_row_lane(%input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32)
+func.decl @ggml_q6k_q8_1_x4_row_lane_layout(%weight_layout: index, %row_lane: index, %input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32)
 
 // Device body shared by the ordinary projection and completion-fused
 // postprocess exports. Each caller owns its boundary after the raw row stores.
 template.def<@qwen3_moe.attention.qkv_quantized.body> device @qwen3_moe_attention_qkv_quantized_body(%value_uses_q6_index: index, %publish_output: i1, %token_count: index, %token0: index, %q8_input: buffer, %query_weight: buffer, %key_weight: buffer, %value_weight: buffer, %query_output: buffer, %key_output: buffer, %value_output: buffer) {
+  %weight_layout = config.get @qwen3_moe.attention.weight_layout : index
   %hidden_size0 = config.get @qwen3_moe.model.hidden_size : index
   %query_size0 = config.get @qwen3_moe.attention.query_size : index
   %key_value_size0 = config.get @qwen3_moe.attention.key_value_size : index
@@ -33,6 +36,10 @@ template.def<@qwen3_moe.attention.qkv_quantized.body> device @qwen3_moe_attentio
   %c144_bytes = index.constant 144 : offset
   %c210_bytes = index.constant 210 : offset
   %c256 = index.constant 256 : index
+  %c64 = index.constant 64 : index
+  %q4_tile_bytes = index.constant 9216 : offset
+  %q6_tile_bytes = index.constant 13440 : offset
+  %row64 = index.cmp eq, %weight_layout, %c1 : index
   %c0_i32 = scalar.constant 0 : i32
   %c0_f32 = scalar.constant 0.0 : f32
   %c0_offset = index.constant 0 : offset
@@ -56,26 +63,40 @@ template.def<@qwen3_moe.attention.qkv_quantized.body> device @qwen3_moe_attentio
   %q8_group_count = index.div %hidden_size, %c128 : index
   %q8_row_bytes = index.scale %q8_group_count, %c144_bytes : index, offset -> offset
   %q8_row_byte_base = index.scale %token, %q8_row_bytes : index, offset -> offset
+  %q_row_group = index.div %global_channel, %c64 : index
+  %kv_row_group = index.div %key_value_channel, %c64 : index
+  %q_group_block = index.mul %q_row_group, %quant_block_count : index
+  %kv_group_block = index.mul %kv_row_group, %quant_block_count : index
+  %q_row_lane = index.rem %global_channel, %c64 : index
+  %kv_row_lane = index.rem %key_value_channel, %c64 : index
   %q8_noalias, %query_weight_noalias, %key_weight_noalias, %value_weight_noalias, %query_output_noalias, %key_output_noalias, %value_output_noalias = buffer.assume.noalias %q8_input, %query_weight, %key_weight, %value_weight, %query_output, %key_output, %value_output : buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %lane_sum = scf.if %publish_output -> (f32) {
     %channel_sum = scf.if %valid_channel -> (f32) {
       %projection_sum = scf.if %is_query -> (f32) {
-        %row_byte_base = index.scale %global_channel, %q4_row_bytes : index, offset -> offset
-        %sum = func.call @qwen3_moe_q4k_q8_1_x4_paired_row_lane(%hidden_size, %query_weight_noalias, %row_byte_base, %q8_noalias, %q8_row_byte_base, %lane) : (index, buffer, offset, buffer, offset, index) -> (f32)
+        %native_row_byte_base = index.scale %global_channel, %q4_row_bytes : index, offset -> offset
+        %packed_row_byte_base = index.scale %q_group_block, %q4_tile_bytes : index, offset -> offset
+        %row_byte_base = scf.select %row64, %packed_row_byte_base, %native_row_byte_base : offset
+        %sum = func.call @qwen3_moe_q4k_q8_1_x4_paired_row_lane_layout(%weight_layout, %q_row_lane, %hidden_size, %query_weight_noalias, %row_byte_base, %q8_noalias, %q8_row_byte_base, %lane) : (index, index, index, buffer, offset, buffer, offset, index) -> (f32)
         scf.yield %sum : f32
       } else {
         %key_or_value_sum = scf.if %is_key -> (f32) {
-          %row_byte_base = index.scale %key_value_channel, %q4_row_bytes : index, offset -> offset
-          %sum = func.call @qwen3_moe_q4k_q8_1_x4_paired_row_lane(%hidden_size, %key_weight_noalias, %row_byte_base, %q8_noalias, %q8_row_byte_base, %lane) : (index, buffer, offset, buffer, offset, index) -> (f32)
+          %native_row_byte_base = index.scale %key_value_channel, %q4_row_bytes : index, offset -> offset
+          %packed_row_byte_base = index.scale %kv_group_block, %q4_tile_bytes : index, offset -> offset
+          %row_byte_base = scf.select %row64, %packed_row_byte_base, %native_row_byte_base : offset
+          %sum = func.call @qwen3_moe_q4k_q8_1_x4_paired_row_lane_layout(%weight_layout, %kv_row_lane, %hidden_size, %key_weight_noalias, %row_byte_base, %q8_noalias, %q8_row_byte_base, %lane) : (index, index, index, buffer, offset, buffer, offset, index) -> (f32)
           scf.yield %sum : f32
         } else {
           %value_sum = scf.if %value_uses_q6 -> (f32) {
-            %row_byte_base = index.scale %key_value_channel, %q6_row_bytes : index, offset -> offset
-            %sum = func.call @ggml_q6k_q8_1_x4_row_lane(%hidden_size, %value_weight_noalias, %row_byte_base, %q8_noalias, %q8_row_byte_base, %lane) : (index, buffer, offset, buffer, offset, index) -> (f32)
+            %native_row_byte_base = index.scale %key_value_channel, %q6_row_bytes : index, offset -> offset
+            %packed_row_byte_base = index.scale %kv_group_block, %q6_tile_bytes : index, offset -> offset
+            %row_byte_base = scf.select %row64, %packed_row_byte_base, %native_row_byte_base : offset
+            %sum = func.call @ggml_q6k_q8_1_x4_row_lane_layout(%weight_layout, %kv_row_lane, %hidden_size, %value_weight_noalias, %row_byte_base, %q8_noalias, %q8_row_byte_base, %lane) : (index, index, index, buffer, offset, buffer, offset, index) -> (f32)
             scf.yield %sum : f32
           } else {
-            %row_byte_base = index.scale %key_value_channel, %q4_row_bytes : index, offset -> offset
-            %sum = func.call @qwen3_moe_q4k_q8_1_x4_paired_row_lane(%hidden_size, %value_weight_noalias, %row_byte_base, %q8_noalias, %q8_row_byte_base, %lane) : (index, buffer, offset, buffer, offset, index) -> (f32)
+            %native_row_byte_base = index.scale %key_value_channel, %q4_row_bytes : index, offset -> offset
+            %packed_row_byte_base = index.scale %kv_group_block, %q4_tile_bytes : index, offset -> offset
+            %row_byte_base = scf.select %row64, %packed_row_byte_base, %native_row_byte_base : offset
+            %sum = func.call @qwen3_moe_q4k_q8_1_x4_paired_row_lane_layout(%weight_layout, %kv_row_lane, %hidden_size, %value_weight_noalias, %row_byte_base, %q8_noalias, %q8_row_byte_base, %lane) : (index, index, index, buffer, offset, buffer, offset, index) -> (f32)
             scf.yield %sum : f32
           }
           scf.yield %value_sum : f32
