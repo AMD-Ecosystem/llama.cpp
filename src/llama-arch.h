@@ -1003,26 +1003,3 @@ bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
-
-// This preference keeps compatible HRX consumers on one weight layout. Other architectures keep their existing dispatch choices.
-inline bool llm_arch_prefers_hrx_row64_weights(llm_arch arch) {
-    switch (arch) {
-        case LLM_ARCH_LLAMA:
-        case LLM_ARCH_QWEN3:
-        case LLM_ARCH_QWEN3MOE:
-        case LLM_ARCH_QWEN35:
-        case LLM_ARCH_QWEN35MOE:
-        case LLM_ARCH_LFM2:
-        case LLM_ARCH_MISTRAL3:
-        case LLM_ARCH_GEMMA3:
-        case LLM_ARCH_GEMMA4:
-        case LLM_ARCH_MELLUM:
-        case LLM_ARCH_MINICPM3:
-        case LLM_ARCH_MUSE_GLIMMER:
-        case LLM_ARCH_SMOLLM3:
-        case LLM_ARCH_PHI3:
-            return true;
-        default:
-            return false;
-    }
-}
