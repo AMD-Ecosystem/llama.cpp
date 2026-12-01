@@ -383,6 +383,12 @@ static bool match_packed_mul_mat_glu_dispatch(const DispatchMatchContext & conte
         return false;
     }
 
+    const CommonMulMatWeightFormat whole_format = row64_swiglu_format(
+        context, *match.weight, match.weight_format, match.input_size, match.weight->ne[1]);
+    if (whole_format != match.weight_format) {
+        return false;
+    }
+
     const bool use_aligned_dynamic = match.token_count % 32 == 0;
     Dispatch   dispatch;
     dispatch.kernel = make_kernel_specialization(use_aligned_dynamic ? kMulMatTiledPairAlignedF32BinaryPublishF32Kernel :
