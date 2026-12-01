@@ -10238,7 +10238,8 @@ static constexpr ArchitectureRow64Case kArchitectureRow64Cases[] = {
     { LLM_ARCH_MINICPM3, true },
     { LLM_ARCH_MUSE_GLIMMER, true },
     { LLM_ARCH_SMOLLM3, true },
-    { LLM_ARCH_PHI3, false },
+    { LLM_ARCH_PHI2, false },
+    { LLM_ARCH_PHI3, true },
     { LLM_ARCH_GEMMA4, true },
     { LLM_ARCH_LLAMA, true },
     { LLM_ARCH_UNKNOWN, false },
@@ -10676,12 +10677,21 @@ static void register_basic_ops_cases(Suite & suite) {
             run_arch_decode_f32_route_case(LLM_ARCH_GEMMA4, type, 15360, 3841,
                 ggml::hrx::kNativeWeightLayout, type == GGML_TYPE_Q4_K ? "4" : "6");
         });
-        suite.host_case("phi_decode.native_f32_route." + type_name(type),
+        suite.host_case("phi_decode.row64_f32_route." + type_name(type),
                         [type] {
             run_arch_decode_f32_route_case(LLM_ARCH_PHI3, type, 8192, 3072,
+                type == GGML_TYPE_Q4_K ? ggml::hrx::kQ4KPackedK256Row64Layout : ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout,
+                type == GGML_TYPE_Q4_K ? "44" : "46");
+        });
+        suite.host_case("phi_decode.unaligned_native_f32_route." + type_name(type), [type] {
+            run_arch_decode_f32_route_case(LLM_ARCH_PHI3, type, 8192, 3073,
                 ggml::hrx::kNativeWeightLayout, type == GGML_TYPE_Q4_K ? "4" : "6");
         });
     }
+    suite.host_case("phi_decode.native_f32_route.q5_k", [] {
+        run_arch_decode_f32_route_case(LLM_ARCH_PHI3, GGML_TYPE_Q5_K, 3072, 5120,
+            ggml::hrx::kNativeWeightLayout, "5");
+    });
     suite.host_case("gemma4_decode.native_small_batch_q8_route.q8_0", [] {
         run_arch_decode_f32_route_case(LLM_ARCH_GEMMA4, GGML_TYPE_Q8_0, 15360, 3840,
             ggml::hrx::kNativeWeightLayout, nullptr, "loom_libs:ggml_mul_mat_small_batch_q8_f32");
