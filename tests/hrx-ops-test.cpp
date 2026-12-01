@@ -1344,7 +1344,8 @@ static AttentionPostprocessGraph build_attention_postprocess_graph(ggml_context 
                                                                    int64_t        query_head_count,
                                                                    int64_t        key_value_head_count,
                                                                    int64_t        cache_row_count,
-                                                                   bool           explicit_factors = true) {
+                                                                   bool           explicit_factors = true,
+                                                                   ggml_type      value_type = GGML_TYPE_Q6_K) {
     AttentionPostprocessGraph graph;
     const int64_t             query_size     = query_head_count * kQwenFlashHeadSize;
     const int64_t             key_value_size = key_value_head_count * kQwenFlashHeadSize;
@@ -1352,7 +1353,7 @@ static AttentionPostprocessGraph build_attention_postprocess_graph(ggml_context 
     graph.input        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kQwenHiddenSize, token_count);
     graph.query_weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, kQwenHiddenSize, query_size);
     graph.key_weight   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, kQwenHiddenSize, key_value_size);
-    graph.value_weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, kQwenHiddenSize, key_value_size);
+    graph.value_weight = ggml_new_tensor_2d(ctx, value_type, kQwenHiddenSize, key_value_size);
     REQUIRE(graph.input != nullptr);
     REQUIRE(graph.query_weight != nullptr);
     REQUIRE(graph.key_weight != nullptr);
@@ -1491,13 +1492,21 @@ static QwenFlashAttentionLayoutGraph build_qwen_flash_attention_layout_graph(
     return graph;
 }
 
-static AttentionPostprocessGraph build_decode_attention_qkv_graph(ggml_context * ctx) {
+static AttentionPostprocessGraph build_decode_attention_qkv_graph(ggml_context * ctx,
+                                                                 ggml_type value_type = GGML_TYPE_Q6_K,
+                                                                 bool key_alias = false) {
     constexpr int64_t         token_count          = 1;
     constexpr int64_t         query_head_count     = 32;
     constexpr int64_t         key_value_head_count = 4;
     constexpr int64_t         cache_row_count      = 1024;
     AttentionPostprocessGraph graph =
-        build_attention_postprocess_graph(ctx, token_count, query_head_count, key_value_head_count, cache_row_count);
+        build_attention_postprocess_graph(ctx, token_count, query_head_count, key_value_head_count, cache_row_count,
+                                          true, value_type);
+    if (key_alias) {
+        graph.key_weight = ggml_view_2d(ctx, graph.key_weight, kQwenHiddenSize,
+                                       key_value_head_count * kQwenFlashHeadSize, graph.key_weight->nb[1], 0);
+        REQUIRE(graph.key_weight != nullptr);
+    }
 
     graph.hidden_state     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kQwenHiddenSize, token_count);
     graph.attention_weight = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kQwenHiddenSize);
@@ -9416,7 +9425,7 @@ static void initialize_attention_postprocess_data(ggml_backend_t cpu_backend,
     const std::vector<float>   input     = make_pattern_f32(kQwenHiddenSize * token_count, 10, 0.01f);
     const std::vector<uint8_t> query_w   = make_quantized_rows(GGML_TYPE_Q4_K, kQwenHiddenSize, query_size, 11);
     const std::vector<uint8_t> key_w     = make_quantized_rows(GGML_TYPE_Q4_K, kQwenHiddenSize, key_value_size, 12);
-    const std::vector<uint8_t> value_w   = make_quantized_rows(GGML_TYPE_Q6_K, kQwenHiddenSize, key_value_size, 13);
+    const std::vector<uint8_t> value_w   = make_quantized_rows(cpu.value_weight->type, kQwenHiddenSize, key_value_size, 13);
     const std::vector<float>   query_nw  = make_weight(kQwenFlashHeadSize);
     const std::vector<float>   key_nw    = make_pattern_f32(kQwenFlashHeadSize, 14, 0.02f);
     const std::vector<ggml_fp16_t> key_cache(static_cast<size_t>(key_value_size * cache_row_count),
@@ -9448,10 +9457,12 @@ static void initialize_attention_postprocess_data(ggml_backend_t cpu_backend,
 }
 
 static std::pair<std::vector<float>, std::vector<float>> run_attention_postprocess_cpu_reference_case(
-    bool check_decode = false, bool implicit_rope = false) {
+    bool check_decode = false, bool implicit_rope = false, bool prefer_row64 = false,
+    ggml_type value_type = GGML_TYPE_Q6_K, bool uploaded_key = false) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
     REQUIRE(hrx_backend != nullptr);
+    set_test_row64_policy(hrx_backend, prefer_row64);
 
     ggml_init_params params = {};
     params.mem_size         = 32 * 1024 * 1024;
@@ -9469,17 +9480,22 @@ static std::pair<std::vector<float>, std::vector<float>> run_attention_postproce
     const int64_t key_value_size       = key_value_head_count * kQwenFlashHeadSize;
     const bool    explicit_factors        = !implicit_rope;
     AttentionPostprocessGraph cpu = check_decode ?
-        build_decode_attention_qkv_graph(cpu_ctx) :
+        build_decode_attention_qkv_graph(cpu_ctx, value_type) :
         build_attention_postprocess_graph(cpu_ctx, token_count, query_head_count,
                                           key_value_head_count, cache_row_count, explicit_factors);
     AttentionPostprocessGraph hrx = check_decode ?
-        build_decode_attention_qkv_graph(hrx_ctx) :
+        build_decode_attention_qkv_graph(hrx_ctx, value_type) :
         build_attention_postprocess_graph(hrx_ctx, token_count, query_head_count,
                                           key_value_head_count, cache_row_count, explicit_factors);
 
-    auto hrx_query_buffer = allocate_test_weight(hrx_backend, hrx.query_weight);
-    auto hrx_key_buffer   = allocate_test_weight(hrx_backend, hrx.key_weight);
-    auto hrx_value_buffer = allocate_test_weight(hrx_backend, hrx.value_weight);
+    auto query_bytes = make_quantized_rows(GGML_TYPE_Q4_K, kQwenHiddenSize, query_size, 11);
+    auto key_bytes = make_quantized_rows(GGML_TYPE_Q4_K, kQwenHiddenSize, key_value_size, 12);
+    auto value_bytes = make_quantized_rows(value_type, kQwenHiddenSize, key_value_size, 13);
+    const auto source = prefer_row64 ? TestWeightSource::Imported : TestWeightSource::Uploaded;
+    auto hrx_query_buffer = prepare_test_weight(hrx_backend, hrx.query_weight, query_bytes, source);
+    auto hrx_key_buffer = prepare_test_weight(hrx_backend, hrx.key_weight, key_bytes,
+                                               uploaded_key ? TestWeightSource::Uploaded : source);
+    auto hrx_value_buffer = prepare_test_weight(hrx_backend, hrx.value_weight, value_bytes, source);
 
     ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
     ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
@@ -9497,6 +9513,18 @@ static std::pair<std::vector<float>, std::vector<float>> run_attention_postproce
     require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph),
                                { check_decode ? "qwen3_moe:qwen3_moe_attention_qkv_postprocess_fused_decode" :
                                                 "qwen3_moe:qwen3_moe_attention_postprocess_f32_f16" });
+    if (check_decode) {
+        const auto target = test_dispatch_target(hrx_backend);
+        const bool row64 = prefer_row64 && !uploaded_key;
+        constexpr const char * kernel = "qwen3_moe:qwen3_moe_attention_qkv_postprocess_fused_decode";
+        require_weight_layout(hrx_graph, { hrx.query_weight, hrx.key_weight },
+                              row64 ? ggml::hrx::kQ4KPackedK256Row64Layout : ggml::hrx::kNativeWeightLayout,
+                              target, kernel, 1);
+        const char * value_layout = value_type == GGML_TYPE_Q6_K ? ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout :
+                                                                 ggml::hrx::kQ4KPackedK256Row64Layout;
+        require_weight_layout(hrx_graph, { hrx.value_weight },
+                              row64 ? value_layout : ggml::hrx::kNativeWeightLayout, target, kernel, 1);
+    }
 
     ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
     ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
@@ -9629,7 +9657,10 @@ static std::pair<std::vector<float>, std::vector<float>> run_attention_postproce
             REQUIRE(stats.prepared_program_builds == first_stats.prepared_program_builds);
             REQUIRE(stats.graph_program_builds == first_stats.graph_program_builds);
             REQUIRE(stats.graph_program_hits > first_stats.graph_program_hits);
+            REQUIRE(stats.weight_materializations == first_stats.weight_materializations);
+            REQUIRE(stats.weight_live_bytes == first_stats.weight_live_bytes);
         }
+        REQUIRE(stats.weight_duplicate_warnings == 0);
     }
 
     ggml_backend_buffer_free(cpu_buffer);
@@ -10121,14 +10152,14 @@ static void run_decode_routed_moe_scheduling_case(DecodeRoutedWeightTypes weight
     ggml_free(ctx);
 }
 
-static void run_decode_attention_qkv_scheduling_case() {
+static void run_decode_attention_qkv_scheduling_case(bool key_alias = false) {
     ggml_init_params params = {};
     params.mem_size         = 128 * 1024 * 1024;
     params.no_alloc         = true;
     ggml_context * ctx      = ggml_init(params);
     REQUIRE(ctx != nullptr);
 
-    AttentionPostprocessGraph graph  = build_decode_attention_qkv_graph(ctx);
+    AttentionPostprocessGraph graph = build_decode_attention_qkv_graph(ctx, GGML_TYPE_Q6_K, key_alias);
     ggml_tensor * flash = append_qwen_full_cache_flash_attention_consumer(ctx, graph, 1, 32, 4, 1024);
     ggml_cgraph *             cgraph = ggml_new_graph(ctx);
     REQUIRE(cgraph != nullptr);
@@ -10145,6 +10176,13 @@ static void run_decode_attention_qkv_scheduling_case() {
     ggml::hrx::DispatchScheduler scheduler;
     REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }));
     REQUIRE(scheduler.plan().initialization_dispatches.empty());
+    if (key_alias) {
+        for (const char * architecture : { "gfx1100", "gfx1151" }) {
+            require_weight_layout(cgraph, { graph.query_weight, graph.key_weight, graph.value_weight },
+                                  ggml::hrx::kNativeWeightLayout, { architecture, true },
+                                  "qwen3_moe:qwen3_moe_attention_qkv_postprocess_fused_decode", 1);
+        }
+    }
     ggml_free(ctx);
 }
 
@@ -11731,6 +11769,17 @@ static void register_rmsnorm_and_scheduling_cases(Suite & suite) {
         require_close(explicit_unit.second, implicit.second, 1.0e-3f, 1.0e-3f);
     });
     suite.device_case("attention_postprocess.decode_factors", [] { run_attention_postprocess_cpu_reference_case(true); });
+    suite.device_case("attention_postprocess.decode_q4_native", [] {
+        run_attention_postprocess_cpu_reference_case(true, false, false, GGML_TYPE_Q4_K);
+    });
+    suite.device_case("attention_postprocess.decode_uploaded_key", [] {
+        run_attention_postprocess_cpu_reference_case(true, false, true, GGML_TYPE_Q6_K, true);
+    });
+    for (ggml_type value_type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        suite.device_case("attention_postprocess.decode_row64." + type_name(value_type), [value_type] {
+            run_attention_postprocess_cpu_reference_case(true, false, true, value_type);
+        });
+    }
     suite.device_case("attention_postprocess.metadata_reuse",
                       [] { run_attention_postprocess_metadata_reuse_case(); });
     suite.device_case("routed_moe.q4_k.next_rmsnorm", [] { run_routed_moe_cpu_reference_case(GGML_TYPE_Q4_K, true); });
@@ -11772,6 +11821,7 @@ static void register_rmsnorm_and_scheduling_cases(Suite & suite) {
     suite.device_case("flash_attention.asymmetric", [] { run_asymmetric_flash_attention_cpu_reference_case(); });
     suite.device_case("routed_moe.q6_k", [] { run_routed_moe_cpu_reference_case(GGML_TYPE_Q6_K, false); });
     suite.device_case("decode_attention_qkv.scheduling", [] { run_decode_attention_qkv_scheduling_case(); });
+    suite.host_case("decode_attention_qkv.alias_scheduling", [] { run_decode_attention_qkv_scheduling_case(true); });
     suite.device_case("decode_routed_moe.q6_k_gate_up", [] {
         run_decode_routed_moe_scheduling_case({ GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K });
     });

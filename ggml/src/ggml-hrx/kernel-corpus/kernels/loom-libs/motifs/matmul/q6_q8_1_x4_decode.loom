@@ -26,14 +26,17 @@ func.def inline @ggml_q6k_sign_extend_dot4(%code: vector<1xi32>) -> (vector<4xi8
   func.return %signed : vector<4xi8>
 }
 
-func.def inline @ggml_q6k_q8_1_x4_block_lane(%weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %q6_block: index, %lane: index) -> (f32) {
+func.def inline @ggml_q6k_q8_1_x4_block_lane_layout(%weight_layout: index, %weight_row_lane: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %q6_block: index, %lane: index) -> (f32) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
-  %block_bytes = index.constant 210 : offset
+  %native_block_bytes = index.constant 210 : offset
+  %tile_bytes = index.constant 13440 : offset
+  %row64 = index.cmp eq, %weight_layout, %c1 : index
+  %block_bytes = scf.select %row64, %tile_bytes, %native_block_bytes : offset
   %qh_byte_add = index.constant 128 : offset
   %scale_byte_add = index.constant 192 : offset
   %d_byte_add = index.constant 208 : offset
@@ -48,10 +51,38 @@ func.def inline @ggml_q6k_q8_1_x4_block_lane(%weight: buffer, %weight_row_byte_b
   %qh_byte_base = index.add %block_byte_base, %qh_byte_add : offset
   %scale_byte_base = index.add %block_byte_base, %scale_byte_add : offset
   %d_byte_base = index.add %block_byte_base, %d_byte_add : offset
-  %ql_view = buffer.view %weight[%block_byte_base] : buffer -> view<32xi32>
-  %qh_view = buffer.view %weight[%qh_byte_base] : buffer -> view<16xi32>
-  %scale_view = buffer.view %weight[%scale_byte_base] : buffer -> view<16xi8>
-  %d_view = buffer.view %weight[%d_byte_base] : buffer -> view<1xf16>
+  %row_bytes = index.constant 32 : offset
+  %field_bytes = index.constant 2048 : offset
+  %payload_add = index.constant 1152 : offset
+  %d_row_bytes = index.constant 2 : offset
+  %scale_row_bytes = index.constant 16 : offset
+  %three = index.constant 3 : index
+  %half = index.div %bounded_lane, %c16 : index
+  %half_lane = index.rem %bounded_lane, %c16 : index
+  %side = index.div %half_lane, %c8 : index
+  %half_field = index.mul %half, %three : index
+  %ql_field = index.add %half_field, %side : index
+  %qh_field = index.add %half_field, %c2 : index
+  %ql_add = index.scale %ql_field, %field_bytes : index, offset -> offset
+  %qh_add = index.scale %qh_field, %field_bytes : index, offset -> offset
+  %row_add = index.scale %weight_row_lane, %row_bytes : index, offset -> offset
+  %payload_base = index.add %block_byte_base, %payload_add : offset
+  %row_base = index.add %payload_base, %row_add : offset
+  %row64_ql_base = index.add %row_base, %ql_add : offset
+  %row64_qh_base = index.add %row_base, %qh_add : offset
+  %ql_base = scf.select %row64, %row64_ql_base, %block_byte_base : offset
+  %qh_base = scf.select %row64, %row64_qh_base, %qh_byte_base : offset
+  %scale_row_add = index.scale %weight_row_lane, %scale_row_bytes : index, offset -> offset
+  %scale_plane_base = index.add %block_byte_base, %qh_byte_add : offset
+  %row64_scale_base = index.add %scale_plane_base, %scale_row_add : offset
+  %selected_scale_base = scf.select %row64, %row64_scale_base, %scale_byte_base : offset
+  %d_row_add = index.scale %weight_row_lane, %d_row_bytes : index, offset -> offset
+  %row64_d_base = index.add %block_byte_base, %d_row_add : offset
+  %selected_d_base = scf.select %row64, %row64_d_base, %d_byte_base : offset
+  %ql_view = buffer.view %weight[%ql_base] : buffer -> view<32xi32>
+  %qh_view = buffer.view %weight[%qh_base] : buffer -> view<16xi32>
+  %scale_view = buffer.view %weight[%selected_scale_base] : buffer -> view<16xi8>
+  %d_view = buffer.view %weight[%selected_d_base] : buffer -> view<1xf16>
   %lane_mod8 = index.rem %bounded_lane, %c8 : index
   %lane_mod16 = index.rem %bounded_lane, %c16 : index
   %lane_div16 = index.div %bounded_lane, %c16 : index
@@ -60,8 +91,10 @@ func.def inline @ggml_q6k_q8_1_x4_block_lane(%weight: buffer, %weight_row_byte_b
   %qh_high_base = index.mul %lane_div16, %c8 : index
   %qh_index0 = index.add %qh_high_base, %lane_mod8 : index
   %qh_index = index.assume %qh_index0 [range(%qh_index0, 0, 15)] : index
-  %ql_word = vector.load %ql_view[%bounded_lane] : view<32xi32> -> vector<1xi32>
-  %qh_word = vector.load %qh_view[%qh_index] : view<16xi32> -> vector<1xi32>
+  %ql_index = scf.select %row64, %lane_mod8, %bounded_lane : index
+  %selected_qh_index = scf.select %row64, %lane_mod8, %qh_index : index
+  %ql_word = vector.load %ql_view[%ql_index] : view<32xi32> -> vector<1xi32>
+  %qh_word = vector.load %qh_view[%selected_qh_index] : view<16xi32> -> vector<1xi32>
   %qh_base_shift_index = index.mul %lane_div8_in_16, %c2 : index
   %qh_base_shift_i32 = index.cast %qh_base_shift_index : index to i32
   %q8_block_base = index.mul %q6_block, %c8 : index
@@ -89,7 +122,12 @@ func.def inline @ggml_q6k_q8_1_x4_block_lane(%weight: buffer, %weight_row_byte_b
     %q8_block_part = index.add %q8_block_base, %q8_part_add : index
     %q8_block = index.add %q8_block_part, %q8_quadrant : index
     %q8_values, %q8_d = func.call @ggml_q8_1_x4_word(%q8_input, %q8_row_byte_base, %q8_block, %lane_mod8) : (buffer, offset, index, index) -> (vector<4xi8>, f32)
-    %scale_lane = index.add %scale_lane0, %part_shift_index : index
+    %native_scale_lane = index.add %scale_lane0, %part_shift_index : index
+    %scale_group = index.div %native_scale_lane, %c2 : index
+    %scale_half = index.rem %native_scale_lane, %c2 : index
+    %scale_half_add = index.mul %scale_half, %c8 : index
+    %row64_scale_lane = index.add %scale_half_add, %scale_group : index
+    %scale_lane = scf.select %row64, %row64_scale_lane, %native_scale_lane : index
     %scale_i8 = view.load %scale_view[%scale_lane] : view<16xi8> -> i8
     %scale = scalar.sitofp %scale_i8 : i8 to f32
     %dot = vector.dot4i<s8s8> %signed_weight, %q8_values, %c0_i32v : vector<4xi8>, vector<4xi8>, vector<1xi32>
@@ -106,7 +144,7 @@ func.def inline @ggml_q6k_q8_1_x4_block_lane(%weight: buffer, %weight_row_byte_b
 
 // Computes one lane's partial for a complete Q6_K row. Callers choose how
 // rows and activations are tiled, then reduce the returned value by subgroup.
-func.def inline @ggml_q6k_q8_1_x4_row_lane(%input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32) {
+func.def inline @ggml_q6k_q8_1_x4_row_lane_layout(%weight_layout: index, %weight_row_lane: index, %input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32) {
   %bounded_input_size = index.assume %input_size [range(%input_size, 256, 32768), multiple_of(%input_size, 256)] : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -114,11 +152,23 @@ func.def inline @ggml_q6k_q8_1_x4_row_lane(%input_size: index, %weight: buffer, 
   %c0_f32 = scalar.constant 0.0 : f32
   %block_count = index.div %bounded_input_size, %c256 : index
   %result = scf.for %block = [%c0 to %block_count step %c1](%block_acc = %c0_f32 : f32) -> (f32) {
-    %contribution = func.call @ggml_q6k_q8_1_x4_block_lane(%weight, %weight_row_byte_base, %q8_input, %q8_row_byte_base, %block, %lane) : (buffer, offset, buffer, offset, index, index) -> (f32)
+    %contribution = func.call @ggml_q6k_q8_1_x4_block_lane_layout(%weight_layout, %weight_row_lane, %weight, %weight_row_byte_base, %q8_input, %q8_row_byte_base, %block, %lane) : (index, index, buffer, offset, buffer, offset, index, index) -> (f32)
     %next = scalar.addf<reassoc|nnan|ninf|nsz> %block_acc, %contribution : f32
     scf.yield %next : f32
   }
   func.return %result : f32
+}
+
+func.def inline @ggml_q6k_q8_1_x4_block_lane(%weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %q6_block: index, %lane: index) -> (f32) {
+  %zero = index.constant 0 : index
+  %sum = func.call @ggml_q6k_q8_1_x4_block_lane_layout(%zero, %zero, %weight, %weight_row_byte_base, %q8_input, %q8_row_byte_base, %q6_block, %lane) : (index, index, buffer, offset, buffer, offset, index, index) -> (f32)
+  func.return %sum : f32
+}
+
+func.def inline @ggml_q6k_q8_1_x4_row_lane(%input_size: index, %weight: buffer, %weight_row_byte_base: offset, %q8_input: buffer, %q8_row_byte_base: offset, %lane: index) -> (f32) {
+  %zero = index.constant 0 : index
+  %sum = func.call @ggml_q6k_q8_1_x4_row_lane_layout(%zero, %zero, %input_size, %weight, %weight_row_byte_base, %q8_input, %q8_row_byte_base, %lane) : (index, index, index, buffer, offset, buffer, offset, index) -> (f32)
+  func.return %sum : f32
 }
 
 // Maps four Q6_K blocks across the four 16-lane partitions of a wave64. Each

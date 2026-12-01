@@ -826,6 +826,11 @@ static bool match_qwen_attention_qkv_postprocess_fused_decode_dispatch(const Dis
 
     const ValueId  completion_counters      = next_match_transient_value(context, dispatch_match);
     const uint32_t completion_counter_count = attention_qkv_completion_counter_count(match);
+    const bool row64_weight = context.row64_weight_policy && query_weight->alias_source.value < 0 &&
+                              key_weight->alias_source.value < 0 && value_weight->alias_source.value < 0 &&
+                              dispatch_weight_layout_eligible(*query_weight) &&
+                              dispatch_weight_layout_eligible(*key_weight) &&
+                              dispatch_weight_layout_eligible(*value_weight);
 
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kQwenAttentionQkvPostprocessFusedDecodeKernel);
@@ -836,6 +841,7 @@ static bool match_qwen_attention_qkv_postprocess_fused_decode_dispatch(const Dis
     dispatch.kernel.compile_parameters.emplace("qwen3_moe.attention.key_value_size", to_config_value(key_value_size));
     dispatch.kernel.compile_parameters.emplace("qwen3_moe.attention.value_uses_q6",
                                                value_weight->type == GGML_TYPE_Q6_K ? "1" : "0");
+    dispatch.kernel.compile_parameters.emplace("qwen3_moe.attention.weight_layout", row64_weight ? "1" : "0");
     dispatch.kernel.compile_parameters.emplace("qwen3_moe.attention.head_size",
                                                to_config_value(kQwenAttentionHeadSize));
     dispatch.kernel.compile_parameters.emplace("qwen3_moe.attention.rope_mscale",
@@ -845,9 +851,16 @@ static bool match_qwen_attention_qkv_postprocess_fused_decode_dispatch(const Dis
                                                to_config_value(match.query.token_count));
 
     dispatch.bindings.push_back({ q8_input->alternate_value, 0, q8_input->byte_count });
-    dispatch.bindings.push_back({ query_weight->id, 0, query_weight->byte_count });
-    dispatch.bindings.push_back({ key_weight->id, 0, key_weight->byte_count });
-    dispatch.bindings.push_back({ value_weight->id, 0, value_weight->byte_count });
+    for (const Value * weight : { query_weight, key_weight, value_weight }) {
+        if (row64_weight) {
+            const char * layout = weight->type == GGML_TYPE_Q6_K ? kQ6KPackedK256Row64ScaleRowLayout :
+                                                                               kQ4KPackedK256Row64Layout;
+            dispatch.bindings.push_back({ weight->id, 0, weight->byte_count, layout, weight->type,
+                                          hidden_size, weight->ne[1], weight->byte_count });
+        } else {
+            dispatch.bindings.push_back({ weight->id, 0, weight->byte_count });
+        }
+    }
     dispatch.bindings.push_back({ match.query.positions->id, 0, match.query.positions->byte_count });
     dispatch.bindings.push_back({ match.key.cache_indices->id, 0, match.key.cache_indices->byte_count });
     dispatch.bindings.push_back({ match.value.cache_indices->id, 0, match.value.cache_indices->byte_count });
