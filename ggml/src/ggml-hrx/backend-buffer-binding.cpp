@@ -155,5 +155,6 @@ bool ggml_backend_hrx_weight_layout_eligible(const ggml_tensor * tensor) {
     ggml_backend_buffer_t buffer = root->buffer;
     const bool is_weight = buffer != nullptr &&
                            ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
-    return !is_weight || ggml_backend_hrx_weight_has_repackable_source(tensor);
+    // Unallocated tensors support graph planning. Allocated transforms need immutable imported weights.
+    return buffer == nullptr || (is_weight && ggml_backend_hrx_weight_has_repackable_source(tensor));
 }
