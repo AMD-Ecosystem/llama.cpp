@@ -1604,6 +1604,7 @@ static Status record_completion_counter_fill(hrx_graph_t                        
         { allocation.buffer, commands.completion_counters.arena_offset, commands.completion_counters.byte_count },
         0,
         sizeof(uint32_t),
+        { commands.completion_counters.byte_count, 1, 1, { 0, 0 } },
     };
     hrx_graph_node_t node = nullptr;
     if (ErrorResult error = take_status(hrx_graph_add_fill_buffer_node(graph, nullptr, 0, &attrs, &node))) {
