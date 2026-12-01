@@ -3,7 +3,9 @@
 //
 // environment: GGML_HIP_HIPEP=0 turns it off; HIPEP_BACKEND_WAIT=1 compiles on the calling thread;
 // HIPEP_BACKEND_LOG=1 says what each run ran by; HIPEP_BACKEND_PROFILE=1 says where the time went;
-// HIPEP_BACKEND_PRECOMPILE=0 compiles at the first step, not when the context is made.
+// HIPEP_BACKEND_PRECOMPILE=0 compiles at the first step, not when the context is made;
+// GGML_HIP_HIPEP_MIN_COVERAGE (0.9) and GGML_HIP_HIPEP_MAX_RUNS (8; 0: any) leave a split ggml-hip runs whole when
+// the library takes less of its nodes, or would cut it into more runs.
 // the library's own: HIPEP_BACKEND_CACHE, HIPEP_BACKEND_OPS, HIPEP_BACKEND_COMPILE=0.
 
 #include "hipep.h"
@@ -35,13 +37,22 @@ static bool hipep_env(const char * name, bool otherwise) {
     return std::strcmp(value, "0") != 0;
 }
 
+static float hipep_env_float(const char * name, float otherwise) {
+    const char * value = std::getenv(name);
+    return value == nullptr || *value == 0 ? otherwise : std::strtof(value, nullptr);
+}
+
 // the environment, read once
 struct hipep_options {
-    bool enabled    = hipep_env("GGML_HIP_HIPEP", true);
-    bool wait       = hipep_env("HIPEP_BACKEND_WAIT", false);
-    bool log        = hipep_env("HIPEP_BACKEND_LOG", false);
-    bool profile    = hipep_env("HIPEP_BACKEND_PROFILE", false);
-    bool precompile = hipep_env("HIPEP_BACKEND_PRECOMPILE", true);
+    bool  enabled      = hipep_env("GGML_HIP_HIPEP", true);
+    bool  wait         = hipep_env("HIPEP_BACKEND_WAIT", false);
+    bool  log          = hipep_env("HIPEP_BACKEND_LOG", false);
+    bool  profile      = hipep_env("HIPEP_BACKEND_PROFILE", false);
+    bool  precompile   = hipep_env("HIPEP_BACKEND_PRECOMPILE", true);
+    // the share of a split's computed nodes the library must take for it to be cut into runs
+    float min_coverage = hipep_env_float("GGML_HIP_HIPEP_MIN_COVERAGE", 0.9f);
+    // the most runs a split is cut into (0: any number)
+    int   max_runs     = static_cast<int>(hipep_env_float("GGML_HIP_HIPEP_MAX_RUNS", 8.0f));
 };
 
 static const hipep_options & hipep_opts() {
@@ -267,6 +278,30 @@ static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, con
             kinds[i]                            = hipep_backend_supports(sdk, &desc) != 0 ? 1 : 0;
         }
     }
+    // a split the library takes little of runs as ggml-hip runs it, with HIP graphs and fusions
+    const auto computed  = std::count_if(kinds.begin(), kinds.end(), [](int kind) { return kind != -1; });
+    const auto supported = std::count(kinds.begin(), kinds.end(), 1);
+    if (static_cast<float>(supported) < hipep_opts().min_coverage * static_cast<float>(computed)) {
+        if (hipep_opts().log) {
+            std::map<std::string, int> missing;
+            for (int i = 0; i < graph.n_nodes; ++i) {
+                if (kinds[i] == 0) {
+                    ++missing[std::string(ggml_op_desc(graph.nodes[i])) + "(" +
+                              ggml_type_name(graph.nodes[i]->src[0] ? graph.nodes[i]->src[0]->type :
+                                                                      graph.nodes[i]->type) +
+                              ")"];
+                }
+            }
+            std::string list;
+            for (const auto & [op, count] : missing) {
+                list += " " + op + " x" + std::to_string(count);
+            }
+            fprintf(stderr, "ggml-hip/hip-ep: split of %d nodes left to ggml-hip, %d of %d compilable; not:%s\n",
+                    graph.n_nodes, static_cast<int>(supported), static_cast<int>(computed), list.c_str());
+        }
+        segments.push_back(hipep_make_segment(0, graph.n_nodes, false));
+        return segments;
+    }
     auto first = std::find_if(kinds.begin(), kinds.end(), [](int kind) { return kind != -1; });
     int  kind  = first == kinds.end() ? 0 : *first;
     for (int i = 0; i < graph.n_nodes; ++i) {
@@ -275,6 +310,12 @@ static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, con
             segments.push_back(hipep_make_segment(i, i + 1, kind == 1));
         }
         segments.back().end = i + 1;
+    }
+    // each run waits for the stream before it, and the ggml-hip work between runs has no HIP graph: a split cut
+    // into many costs more than its compiled runs save, however much of it they take
+    if (hipep_opts().max_runs > 0 && segments.size() > static_cast<size_t>(hipep_opts().max_runs)) {
+        segments.assign(1, hipep_make_segment(0, graph.n_nodes, false));
+        return segments;
     }
     // what the runs after each one read
     std::unordered_set<const ggml_tensor *> read_after;
