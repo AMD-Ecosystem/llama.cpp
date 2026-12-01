@@ -2064,9 +2064,9 @@ static __global__ void flash_attn_ext_f16(
         if (use_sparse) {
             kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
         } else if (KV_max) {
-            kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+            kb0_stop = min(kb0_stop, KV_max[(sequence % ne33)*iter_j + jt] / nbatch_fa);
             // KV blocks below KV_min are fully masked; if all blocks of this chunk are, process one of them (no-op)
-            const int kb0_min = KV_max[(ne03 + sequence)*iter_j + jt] / nbatch_fa;
+            const int kb0_min = KV_max[(ne33 + sequence % ne33)*iter_j + jt] / nbatch_fa;
             if (kb0_min >= kb0_stop) {
                 kb0_stop = min(kb0_stop, kb0_start + 1);
             } else {
@@ -2122,8 +2122,8 @@ static __global__ void flash_attn_ext_f16(
     if (use_sparse) {
         kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
     } else if (KV_max) {
-        kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
-        const int kb0_min = KV_max[(ne03 + sequence)*iter_j + jt] / nbatch_fa;
+        kb0_stop = min(kb0_stop, KV_max[(sequence % ne33)*iter_j + jt] / nbatch_fa);
+        const int kb0_min = KV_max[(ne33 + sequence % ne33)*iter_j + jt] / nbatch_fa;
         if (kb0_min >= kb0_stop) {
             kb0_stop = min(kb0_stop, kb0_start + 1);
         } else {

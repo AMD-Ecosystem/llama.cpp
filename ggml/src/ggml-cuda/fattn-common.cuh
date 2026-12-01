@@ -1266,7 +1266,8 @@ void launch_fattn(
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
-        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
+        // one entry per mask slice, sequences that broadcast the mask use entry sequence % ne33
+        const dim3 blocks_num_KV_max(ntiles_x, mask->ne[3], 1);
         const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
 
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
