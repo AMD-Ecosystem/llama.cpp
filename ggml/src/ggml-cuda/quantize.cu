@@ -594,11 +594,11 @@ static __global__ void rms_norm_mmq_q8_1(const float * x, const float * weight, 
     const int tid = threadIdx.x;
     x += int64_t(row)*ncols;
     float sum = 0.0f;
-    for (int col = tid; col < ncols; col += block_size) {
-        const float xi = x[col];
-        sum += xi*xi;
+    for (int col = 4*tid; col < ncols; col += 4*block_size) {
+        const float4 v = ((const float4 *) x)[col/4];
+        sum += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
     }
-    extern __shared__ float shared_sum[];
+    __shared__ float shared_sum[block_size / WARP_SIZE];
     sum = block_reduce<block_reduce_method::SUM, block_size>(sum, shared_sum);
     const float mean = sum/ncols;
     const float scale = rsqrtf(mean + eps);
@@ -615,11 +615,10 @@ static __global__ void rms_norm_mmq_q8_1(const float * x, const float * weight, 
 void quantize_rms_norm_mmq_q8_1_cuda(const float * x, const float * weight, void * y,
         int ncols, int nrows, float eps, cudaStream_t stream) {
     GGML_ASSERT(ncols % MATRIX_ROW_PADDING == 0);
-    // Use the existing scalar RMS reduction before packing.
     if (ncols < 1024) {
-        rms_norm_mmq_q8_1<256><<<nrows, 256, 32*sizeof(float), stream>>>(x, weight, (block_q8_1_mmq *) y, ncols, nrows, eps);
+        rms_norm_mmq_q8_1<256><<<nrows, 256, 0, stream>>>(x, weight, (block_q8_1_mmq *) y, ncols, nrows, eps);
     } else {
-        rms_norm_mmq_q8_1<1024><<<nrows, 1024, 32*sizeof(float), stream>>>(x, weight, (block_q8_1_mmq *) y, ncols, nrows, eps);
+        rms_norm_mmq_q8_1<1024><<<nrows, 1024, 0, stream>>>(x, weight, (block_q8_1_mmq *) y, ncols, nrows, eps);
     }
 }
 

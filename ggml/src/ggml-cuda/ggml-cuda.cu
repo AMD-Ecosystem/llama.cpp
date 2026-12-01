@@ -2667,6 +2667,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         }
     }
 
+    if (ggml_cuda_should_use_mmdq_id(src0, src1, dst->src[2], dst, cc)) {
+        return false;
+    }
+
     if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
         return false;
     }
@@ -4475,6 +4479,27 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 }
 
 // try and fuse nodes and return the number of nodes to skip
+static int ggml_cuda_mmdq_share_limit(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ctx.concurrent_stream_context || ctx.concurrent_stream_context->concurrent_events.empty()) {
+        return cgraph->n_nodes;
+    }
+    const auto & events = ctx.concurrent_stream_context->concurrent_events;
+    const int end_j = std::min(cgraph->n_nodes, i + 33);
+    for (int j = i + 1; j < end_j; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (events.find(t) != events.end()) {
+            return j;
+        }
+        for (const auto & kv : events) {
+            auto it = kv.second.stream_mapping.find(t);
+            if (it != kv.second.stream_mapping.end() && it->second != 0) {
+                return j;
+            }
+        }
+    }
+    return end_j;
+}
+
 static const ggml_tensor * ggml_cuda_mmdq_add_bias(const ggml_tensor * add, const ggml_tensor * prev) {
     if (add->op != GGML_OP_ADD || (add->src[0] != prev && add->src[1] != prev)) {
         return nullptr;
@@ -4521,6 +4546,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (cuda_ctx->mmdq_src1.src1 != nullptr && i > cuda_ctx->mmdq_src1.last_idx) {
+        ggml_cuda_mmdq_src1_release(*cuda_ctx);
+    }
 
     static const bool fuse_attn_set = ggml_cuda_env_int("GGML_CUDA_FUSE_ATTN_SET", 1) != 0;
     if (fuse_attn_set && node->op == GGML_OP_FLASH_ATTN_EXT && GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
@@ -4618,7 +4647,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const ggml_tensor * bias = ggml_cuda_mmdq_add_bias(cgraph->nodes[i + 1], node);
         const int output_idx = i + 1;
         if (bias && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &output_idx, 1)) {
-            ggml_cuda_mmdq_src1_share(*cuda_ctx, cgraph, i);
+            ggml_cuda_mmdq_src1_share(*cuda_ctx, cgraph, i, ggml_cuda_mmdq_share_limit(*cuda_ctx, cgraph, i));
             ggml_cuda_mul_mat_dq(*cuda_ctx, node->src[0], node->src[1], cgraph->nodes[i + 1], (const float *) bias->data);
             return 1;
         }
@@ -5465,7 +5494,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
-    ggml_cuda_mmdq_src1_share(*cuda_ctx, cgraph, i);
+    ggml_cuda_mmdq_src1_share(*cuda_ctx, cgraph, i, ggml_cuda_mmdq_share_limit(*cuda_ctx, cgraph, i));
 
     return 0;
 }
