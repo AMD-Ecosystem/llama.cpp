@@ -130,7 +130,7 @@ static void run_host_buffer_checks(ggml_backend_t backend) {
     const uint32_t pattern = 0x12345678;
     require_hrx_status(
         hrx_stream_fill_buffer_linear(context->stream, buffer_context->buffer, 0, 4096, &pattern, sizeof(pattern)));
-    require_hrx_status(hrx_stream_synchronize(context->stream));
+    require_hrx_status(hrx_stream_synchronize(context->stream, HRX_WAIT_FLAG_NONE));
     const auto * words = static_cast<const uint32_t *>(ggml_backend_buffer_get_base(buffer));
     for (size_t i = 0; i < 4096 / sizeof(uint32_t); ++i) {
         REQUIRE(words[i] == pattern);
@@ -430,7 +430,7 @@ static void run_host_transfer_checks(ggml_backend_hrx_context * context) {
     ggml::hrx::HostTransferStats stats = transfers.stats();
     REQUIRE(stats.uploads == 1);
     REQUIRE(stats.upload_bytes == 24);
-    require_hrx_status(hrx_stream_synchronize(context->stream));
+    require_hrx_status(hrx_stream_synchronize(context->stream, HRX_WAIT_FLAG_NONE));
 
     std::array<uint8_t, 64> upload_result = {};
     require_hrx_status(
@@ -453,7 +453,7 @@ static void run_host_transfer_checks(ggml_backend_hrx_context * context) {
     stats = transfers.stats();
     REQUIRE(stats.downloads == 1);
     REQUIRE(stats.download_bytes == 20);
-    require_hrx_status(hrx_stream_synchronize(context->stream));
+    require_hrx_status(hrx_stream_synchronize(context->stream, HRX_WAIT_FLAG_NONE));
     for (size_t i = 0; i < download_result.size(); ++i) {
         const uint8_t expected = i >= 4 && i < 24 ? device_values[i + 8] : 0;
         REQUIRE(download_result[i] == expected);

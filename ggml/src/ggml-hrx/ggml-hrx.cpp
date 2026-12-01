@@ -150,7 +150,7 @@ static bool buffer_submit_and_wait(ggml_backend_hrx_device_context * device,
     if (!HRX_CHECK(submit(device->buffer_stream, user_data))) {
         return false;
     }
-    return HRX_CHECK(hrx_stream_synchronize(device->buffer_stream));
+    return HRX_CHECK(hrx_stream_synchronize(device->buffer_stream, HRX_WAIT_FLAG_NONE));
 }
 
 struct FillBufferArgs {
@@ -576,7 +576,7 @@ static bool backend_copy_tensor_async(ggml_backend_t      backend_src,
 
 static void backend_synchronize(ggml_backend_t backend) {
     auto * context = static_cast<ggml_backend_hrx_context *>(backend->context);
-    if (HRX_CHECK(hrx_stream_synchronize(context->stream))) {
+    if (HRX_CHECK(hrx_stream_synchronize(context->stream, HRX_WAIT_FLAG_NONE))) {
         context->graph_replay_state.mark_stream_synchronized();
     }
 }

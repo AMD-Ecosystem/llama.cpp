@@ -1268,7 +1268,7 @@ Status HostTransferManager::upload_synchronous(hrx_stream_t stream,
         status.log("query HRX upload device failed: %s", error->c_str());
         return status;
     }
-    if (ErrorResult error = take_status(hrx_stream_synchronize(stream))) {
+    if (ErrorResult error = take_status(hrx_stream_synchronize(stream, HRX_WAIT_FLAG_NONE))) {
         status.log("synchronize before HRX host upload failed: %s", error->c_str());
         return status;
     }
@@ -1344,7 +1344,7 @@ Status HostTransferManager::download_synchronous(hrx_stream_t stream,
         status.log("query HRX download device failed: %s", error->c_str());
         return status;
     }
-    if (ErrorResult error = take_status(hrx_stream_synchronize(stream))) {
+    if (ErrorResult error = take_status(hrx_stream_synchronize(stream, HRX_WAIT_FLAG_NONE))) {
         status.log("synchronize before HRX host download failed: %s", error->c_str());
         return status;
     }

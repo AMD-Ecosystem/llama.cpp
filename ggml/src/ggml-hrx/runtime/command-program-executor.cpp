@@ -228,7 +228,7 @@ class DebugSerialExecutionTrace {
             return true;
         }
         log("sync-begin", phase, detail);
-        if (ErrorResult error = take_status(hrx_stream_synchronize(context_.stream))) {
+        if (ErrorResult error = take_status(hrx_stream_synchronize(context_.stream, HRX_WAIT_FLAG_NONE))) {
             GGML_LOG_ERROR("HRX debug serial sync failed phase=%s %s: %s\n", phase, detail.c_str(), error->c_str());
             return false;
         }
@@ -1194,7 +1194,7 @@ static Status flush_stream_commands(const CommandProgramExecutionContext & conte
 
 static Status wait_stream_commands(const CommandProgramExecutionContext & context, const char * label) {
     Status status;
-    if (ErrorResult error = take_status(hrx_stream_wait(context.stream))) {
+    if (ErrorResult error = take_status(hrx_stream_wait(context.stream, HRX_WAIT_FLAG_NONE))) {
         status.log("%s failed: %s", label, error->c_str());
     }
     return status;
@@ -1790,7 +1790,7 @@ static bool execute_prepared_kernel_command_via_graph(const CommandProgramExecut
         }
     }
     if (status.success()) {
-        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream))) {
+        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream, HRX_WAIT_FLAG_NONE))) {
             status.log("synchronize diagnostic graph: %s", error->c_str());
         }
     }
@@ -1831,7 +1831,7 @@ static bool execute_prepared_command_prefix_via_graph(const CommandProgramExecut
         }
     }
     if (status.success()) {
-        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream))) {
+        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream, HRX_WAIT_FLAG_NONE))) {
             status.log("synchronize diagnostic prefix graph: %s", error->c_str());
         }
     }
@@ -2197,7 +2197,7 @@ RecordedCommandGraphExecutionResult bind_and_launch_recorded_command_graph(
                                  (diagnostic_sync_size != nullptr && diagnostic_sync_size[0] != '\0' &&
                                   recorded.dispatch_count == std::strtoull(diagnostic_sync_size, nullptr, 0));
     if (diagnostic_sync) {
-        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream))) {
+        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream, HRX_WAIT_FLAG_NONE))) {
             result.launch_ns = hrx_graph_replay_now_ns() - launch_start_ns;
             result.status.log("synchronize diagnostic graph replay: %s", error->c_str());
             result.event = HrxGraphReplayEvent::LaunchFailed;
