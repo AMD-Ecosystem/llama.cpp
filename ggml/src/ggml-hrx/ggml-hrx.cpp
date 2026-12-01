@@ -162,7 +162,7 @@ struct FillBufferArgs {
 
 static hrx_status_t submit_fill_buffer(hrx_stream_t stream, void * user_data) {
     auto * args = static_cast<FillBufferArgs *>(user_data);
-    return hrx_stream_fill_buffer(stream, args->buffer, args->offset, args->size, &args->value, sizeof(args->value));
+    return hrx_stream_fill_buffer_linear(stream, args->buffer, args->offset, args->size, &args->value, sizeof(args->value));
 }
 
 struct CopyBufferArgs {
@@ -175,7 +175,7 @@ struct CopyBufferArgs {
 
 static hrx_status_t submit_copy_buffer(hrx_stream_t stream, void * user_data) {
     auto * args = static_cast<CopyBufferArgs *>(user_data);
-    return hrx_stream_copy_buffer(stream, args->source, args->source_offset, args->destination,
+    return hrx_stream_copy_buffer_linear(stream, args->source, args->source_offset, args->destination,
                                   args->destination_offset, args->size);
 }
 
@@ -230,7 +230,7 @@ static void buffer_set(ggml_backend_buffer_t buffer,
         return;
     }
     if (!HRX_CHECK(
-            hrx_synchronous_h2d(context->device->transfer_queue, data, context->buffer, destination_offset, size))) {
+            hrx_synchronous_h2d_linear(context->device->transfer_queue, data, context->buffer, destination_offset, size))) {
         GGML_LOG_ERROR("%s: HRX buffer upload failed\n", __func__);
     }
 }
@@ -251,7 +251,7 @@ static void buffer_get(ggml_backend_buffer_t buffer,
         return;
     }
     if (!HRX_CHECK(
-            hrx_synchronous_d2h(context->device->transfer_queue, context->buffer, source_offset, data, size))) {
+            hrx_synchronous_d2h_linear(context->device->transfer_queue, context->buffer, source_offset, data, size))) {
         GGML_LOG_ERROR("%s: HRX buffer download failed\n", __func__);
     }
 }
@@ -279,13 +279,13 @@ static bool buffer_copy(ggml_backend_buffer_t buffer, const ggml_tensor * source
     if (both_imported) {
         std::memmove(destination_context->base + destination_offset, source_context->base + source_offset, size);
     } else if (source_imported) {
-        if (!HRX_CHECK(hrx_synchronous_h2d(destination_context->device->transfer_queue,
+        if (!HRX_CHECK(hrx_synchronous_h2d_linear(destination_context->device->transfer_queue,
                                            source_context->base + source_offset, destination_context->buffer,
                                            destination_offset, size))) {
             return false;
         }
     } else if (destination_imported) {
-        if (!HRX_CHECK(hrx_synchronous_d2h(source_context->device->transfer_queue, source_context->buffer,
+        if (!HRX_CHECK(hrx_synchronous_d2h_linear(source_context->device->transfer_queue, source_context->buffer,
                                            source_offset, destination_context->base + destination_offset, size))) {
             return false;
         }
@@ -486,7 +486,7 @@ static void backend_set_tensor_async(ggml_backend_t backend,
     ggml::hrx::HostBufferRef source = backend_context->device->host_buffers.find(data, size);
     if (source.valid()) {
         // Registered host buffers can participate directly in the stream command buffer.
-        HRX_CHECK(hrx_stream_copy_buffer(backend_context->stream, source.buffer(), source.offset(), context->buffer,
+        HRX_CHECK(hrx_stream_copy_buffer_linear(backend_context->stream, source.buffer(), source.offset(), context->buffer,
                                          tensor_base + offset, size));
     } else {
         synchronous_upload_fallback(backend_context, data, context->buffer, tensor_base + offset, size);
@@ -516,7 +516,7 @@ static void backend_get_tensor_async(ggml_backend_t      backend,
     ggml::hrx::HostBufferRef destination = backend_context->device->host_buffers.find(data, size);
     if (destination.valid()) {
         // Registered host buffers can participate directly in the stream command buffer.
-        HRX_CHECK(hrx_stream_copy_buffer(backend_context->stream, context->buffer, tensor_base + offset,
+        HRX_CHECK(hrx_stream_copy_buffer_linear(backend_context->stream, context->buffer, tensor_base + offset,
                                          destination.buffer(), destination.offset(), size));
     } else {
         synchronous_download_fallback(backend_context, context->buffer, tensor_base + offset, data, size);
@@ -552,7 +552,7 @@ static bool backend_copy_tensor_async(ggml_backend_t      backend_src,
                 destination->view_src != nullptr ? destination->view_src->buffer : destination->buffer;
             return buffer_copy(destination_buffer, source, destination);
         }
-        return HRX_CHECK(hrx_stream_copy_buffer(destination_backend->stream, source_context->buffer, source_offset,
+        return HRX_CHECK(hrx_stream_copy_buffer_linear(destination_backend->stream, source_context->buffer, source_offset,
                                                 destination_context->buffer, destination_offset, size));
     }
     ggml_backend_buffer_t source_buffer = source->view_src != nullptr ? source->view_src->buffer : source->buffer;

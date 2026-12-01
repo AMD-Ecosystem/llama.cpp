@@ -659,7 +659,7 @@ static Status initialize_command_program_completion_counters(const CommandProgra
     }
     const uint32_t zero_pattern = 0;
     if (ErrorResult error = take_status(
-            hrx_stream_fill_buffer(context.stream, allocation.buffer, commands.completion_counters.arena_offset,
+            hrx_stream_fill_buffer_linear(context.stream, allocation.buffer, commands.completion_counters.arena_offset,
                                    commands.completion_counters.byte_count, &zero_pattern, sizeof(zero_pattern)))) {
         status.log("failed to initialize completion counters: %s", error->c_str());
     }
@@ -1152,7 +1152,7 @@ static Status upload_prepared_host_staging(const CommandProgramExecutionContext 
         }
         Status upload_status;
         if (staging.source_host_buffer.valid()) {
-            if (ErrorResult error = take_status(hrx_stream_copy_buffer(context.stream, staging.source_host_buffer.buffer(),
+            if (ErrorResult error = take_status(hrx_stream_copy_buffer_linear(context.stream, staging.source_host_buffer.buffer(),
                                                                        staging.source_host_buffer.offset(),
                                                                        staging.buffer, 0, staging.length))) {
                 upload_status.log("HRX host staging buffer copy failed: %s", error->c_str());
@@ -1235,7 +1235,7 @@ static Status download_prepared_host_staging(const CommandProgramExecutionContex
             status.append(allocation_status);
             return status;
         }
-        if (ErrorResult error = take_status(hrx_stream_copy_buffer(context.stream, staging.buffer, 0,
+        if (ErrorResult error = take_status(hrx_stream_copy_buffer_linear(context.stream, staging.buffer, 0,
                                                                    download_buffer, 0, staging.length))) {
             status.log("HRX host download staging copy failed for value %d: %s", staging.value, error->c_str());
             hrx_buffer_release(download_buffer);

@@ -1277,7 +1277,7 @@ Status HostTransferManager::upload_synchronous(hrx_stream_t stream,
         status.log("query HRX upload queue failed: %s", error->c_str());
         return status;
     }
-    if (ErrorResult error = take_status(hrx_synchronous_h2d(queue, host_source, destination, offset, size))) {
+    if (ErrorResult error = take_status(hrx_synchronous_h2d_linear(queue, host_source, destination, offset, size))) {
         status.log("synchronous HRX host upload failed: %s", error->c_str());
         return status;
     }
@@ -1313,7 +1313,7 @@ Status HostTransferManager::upload_async(hrx_stream_t stream,
         const size_t remaining  = size - uploaded;
         const size_t chunk_size = remaining < kMaxInlineUploadBytes ? remaining : kMaxInlineUploadBytes;
         if (ErrorResult error = take_status(
-                hrx_stream_update_buffer(stream, host_bytes + uploaded, chunk_size, destination, offset + uploaded))) {
+                hrx_stream_update_buffer_linear(stream, host_bytes + uploaded, chunk_size, destination, offset + uploaded))) {
             status.log("HRX async host upload failed: %s", error->c_str());
             return status;
         }
@@ -1353,7 +1353,7 @@ Status HostTransferManager::download_synchronous(hrx_stream_t stream,
         status.log("query HRX download queue failed: %s", error->c_str());
         return status;
     }
-    if (ErrorResult error = take_status(hrx_synchronous_d2h(queue, source, offset, host_destination, size))) {
+    if (ErrorResult error = take_status(hrx_synchronous_d2h_linear(queue, source, offset, host_destination, size))) {
         status.log("synchronous HRX host download failed: %s", error->c_str());
         return status;
     }
