@@ -175,7 +175,7 @@ void ggml_cuda_hipep_free(void * state) {
 // the split as it is now: what tells it from another
 static std::vector<uintptr_t> hipep_fingerprint(const ggml_cgraph & split) {
     std::vector<uintptr_t> fingerprint;
-    fingerprint.reserve(static_cast<size_t>(split.n_nodes) * 16);
+    fingerprint.reserve(static_cast<size_t>(split.n_nodes) * 32);
     for (int i = 0; i < split.n_nodes; ++i) {
         const ggml_tensor * node = split.nodes[i];
         for (uintptr_t word : { reinterpret_cast<uintptr_t>(node), reinterpret_cast<uintptr_t>(node->data),
@@ -186,10 +186,15 @@ static std::vector<uintptr_t> hipep_fingerprint(const ggml_cgraph & split) {
             fingerprint.push_back(static_cast<uintptr_t>(node->ne[d]));
             fingerprint.push_back(static_cast<uintptr_t>(node->nb[d]));
         }
+        // a source the split does not compute (an input, a weight) may change its extents where it is
         for (const ggml_tensor * src : node->src) {
             if (src != nullptr) {
                 fingerprint.push_back(reinterpret_cast<uintptr_t>(src));
                 fingerprint.push_back(reinterpret_cast<uintptr_t>(src->data));
+                for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                    fingerprint.push_back(static_cast<uintptr_t>(src->ne[d]));
+                    fingerprint.push_back(static_cast<uintptr_t>(src->nb[d]));
+                }
             }
         }
     }
