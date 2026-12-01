@@ -3229,6 +3229,7 @@ static void run_weight_persistence_sequence_case() {
     ggml_backend_t backend = ggml_backend_hrx_init(0);
     REQUIRE(cpu != nullptr && backend != nullptr);
     auto * state = static_cast<ggml_backend_hrx_context *>(backend->context);
+    state->graph_programs.set_row64_weight_policy(false);
 
     ggml_init_params params = {};
     params.mem_size = 1024 * 1024;
