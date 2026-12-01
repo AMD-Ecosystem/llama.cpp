@@ -10268,6 +10268,7 @@ static constexpr ArchitectureRow64Case kArchitectureRow64Cases[] = {
     { LLM_ARCH_QWEN35, true },
     { LLM_ARCH_QWEN35MOE, true },
     { LLM_ARCH_QWEN3, true },
+    { LLM_ARCH_QWEN3MOE, true },
     { LLM_ARCH_LFM2, true },
     { LLM_ARCH_LFM2MOE, false },
     { LLM_ARCH_MISTRAL3, true },
