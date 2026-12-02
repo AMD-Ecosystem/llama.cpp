@@ -6082,6 +6082,25 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// F32 matmul with values outside the normal f16 window (split-half WMMA scales the row)
+struct test_mul_mat_f32_range : public test_mul_mat {
+    float vmin;
+    float vmax;
+
+    test_mul_mat_f32_range(float vmin, float vmax, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}), vmin(vmin), vmax(vmax) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",vmin=" + std::to_string(vmin) + ",vmax=" + std::to_string(vmax);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, vmin, vmax);
+        }
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -14052,6 +14071,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 130, 2560, {2, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 130, 2560, {1, 1}, {1, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 130, 2560, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2624));
+    // split-half WMMA: a row above the f16 max, and a row whose low half would be subnormal
+    test_cases.emplace_back(new test_mul_mat_f32_range(-1.0e5f,  1.0e5f,  64, 32, 128));
+    test_cases.emplace_back(new test_mul_mat_f32_range(-1.0e-4f, 1.0e-4f, 64, 32, 128));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));

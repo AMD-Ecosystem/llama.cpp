@@ -13,9 +13,12 @@
 //
 // Both operands are read as float, split on the way into LDS and shared by the 4 waves of a block. dst[token][output]:
 // the tokens are the rows of the A operand and the outputs the columns of the B operand, so that a lane's accumulator
-// is one output of 8 tokens and the 16 lanes of a half wave store 16 consecutive outputs of a token. The activations
-// and weights must stay inside the half range (|x| < 65504 and not below ~1e-7 to keep the low half), which holds
-// for normalized activations and router weights.
+// is one output of 8 tokens and the 16 lanes of a half wave store 16 consecutive outputs of a token.
+//
+// A row whose largest magnitude sits outside the normal f16 window is scaled by a power of two before the split
+// and the accumulator is scaled back. Rows whose max is in [2^-7, 2^14) keep a shift of 0, so the split
+// of normalized activations and router weights is unchanged. One scale per row does not recover a value many
+// orders of magnitude below that row's maximum.
 #define MUL_MAT_F32_WMMA_KC  32 // K per staged chunk
 #define MUL_MAT_F32_WMMA_MAX_ROWS 1024 // most rows of the first operand
 #define MUL_MAT_F32_WMMA_ROW 40 // halves per LDS row: 16 byte aligned, and the 8 lanes of a 16 byte read hit different banks
@@ -51,6 +54,8 @@ static __global__ void __launch_bounds__(32*WAVES_M*WAVES_N) mul_mat_f32_wmma_ke
 
     __shared__ _Float16 s_x[2][2][TM][ROW]; // [buffer][hi, lo][token][k]
     __shared__ _Float16 s_w[2][2][TN][ROW]; // [buffer][hi, lo][output][k]
+    __shared__ int sx_shift[TM];
+    __shared__ int sw_shift[TN];
 
     float4 x_regs[LX];
     float4 w_regs[LW];
@@ -70,8 +75,13 @@ static __global__ void __launch_bounds__(32*WAVES_M*WAVES_N) mul_mat_f32_wmma_ke
             w_regs[l] = out0 + r < n_out ? *(const float4 *) (W + (out0 + r)*sw + k0 + c*4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     };
-    auto split_store = [&](const float4 v, _Float16 * hi, _Float16 * lo) {
-        const float xs[4] = {v.x, v.y, v.z, v.w};
+    auto split_store = [&](const float4 v, const int shift, _Float16 * hi, _Float16 * lo) {
+        const float xs[4] = {
+            shift == 0 ? v.x : ldexpf(v.x, shift),
+            shift == 0 ? v.y : ldexpf(v.y, shift),
+            shift == 0 ? v.z : ldexpf(v.z, shift),
+            shift == 0 ? v.w : ldexpf(v.w, shift),
+        };
         halfx4_t h4, l4;
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -88,14 +98,14 @@ static __global__ void __launch_bounds__(32*WAVES_M*WAVES_N) mul_mat_f32_wmma_ke
             const int i = tid + l*THREADS;
             const int r = i / (KC/4);
             const int c = i % (KC/4);
-            split_store(x_regs[l], &s_x[buf][0][r][c*4], &s_x[buf][1][r][c*4]);
+            split_store(x_regs[l], sx_shift[r], &s_x[buf][0][r][c*4], &s_x[buf][1][r][c*4]);
         }
 #pragma unroll
         for (int l = 0; l < LW; ++l) {
             const int i = tid + l*THREADS;
             const int r = i / (KC/4);
             const int c = i % (KC/4);
-            split_store(w_regs[l], &s_w[buf][0][r][c*4], &s_w[buf][1][r][c*4]);
+            split_store(w_regs[l], sw_shift[r], &s_w[buf][0][r][c*4], &s_w[buf][1][r][c*4]);
         }
     };
     auto frag = [](const _Float16 * p) {
@@ -114,6 +124,46 @@ static __global__ void __launch_bounds__(32*WAVES_M*WAVES_N) mul_mat_f32_wmma_ke
             acc[ta][tb] = floatx8_t{0, 0, 0, 0, 0, 0, 0, 0};
         }
     }
+
+    // scale a row only when its max would overflow f16 or leave the low half subnormal
+    auto row_shift = [](float max_abs) -> int {
+        if (!(max_abs > 0.0f) || !isfinite(max_abs)) {
+            return 0;
+        }
+        const unsigned u = __float_as_uint(max_abs);
+        const int be = (int) ((u >> 23) & 255);
+        const int e  = be == 0 ? -127 : be - 127; // floor(log2(max_abs))
+        if (e >= 14) {
+            return 10 - e; // [2^14, ...) -> [2^10, 2^11)
+        }
+        if (e <= -8) {
+            return 4 - e; // (..., 2^-8) -> [2^4, 2^5)
+        }
+        return 0;
+    };
+    for (int r = tid; r < TM; r += THREADS) {
+        float m = 0.0f;
+        if (tok0 + r < n_tok) {
+            const float * rowp = X + (tok0 + r)*sx;
+            for (int k = 0; k < K; k += 4) {
+                const float4 v = *(const float4 *) (rowp + k);
+                m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+        }
+        sx_shift[r] = row_shift(m);
+    }
+    for (int r = tid; r < TN; r += THREADS) {
+        float m = 0.0f;
+        if (out0 + r < n_out) {
+            const float * rowp = W + (out0 + r)*sw;
+            for (int k = 0; k < K; k += 4) {
+                const float4 v = *(const float4 *) (rowp + k);
+                m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+        }
+        sw_shift[r] = row_shift(m);
+    }
+    __syncthreads();
 
     const int n_chunks = K / KC;
     load_chunk(0);
@@ -167,13 +217,17 @@ static __global__ void __launch_bounds__(32*WAVES_M*WAVES_N) mul_mat_f32_wmma_ke
     for (int ta = 0; ta < FA; ++ta) {
 #pragma unroll
         for (int tb = 0; tb < FB; ++tb) {
-            const int64_t out = out0 + wave_n*(FB*16) + tb*16 + col;
+            const int out_l = wave_n*(FB*16) + tb*16 + col;
+            const int64_t out = out0 + out_l;
             if (out < n_out) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int64_t tok = tok0 + wave_m*(FA*16) + ta*16 + 2*i + g;
+                    const int tok_l = wave_m*(FA*16) + ta*16 + 2*i + g;
+                    const int64_t tok = tok0 + tok_l;
                     if (tok < n_tok) {
-                        dst[tok*sd + out] = acc[ta][tb][i];
+                        const int sh = sx_shift[tok_l] + sw_shift[out_l];
+                        const float sum = acc[ta][tb][i];
+                        dst[tok*sd + out] = sh == 0 ? sum : ldexpf(sum, -sh);
                     }
                 }
             }
@@ -198,7 +252,7 @@ bool ggml_cuda_should_use_mul_mat_f32_wmma(const ggml_tensor * src0, const ggml_
         src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
         src0->ne[0] % MUL_MAT_F32_WMMA_KC == 0 && src0->nb[1] % 16 == 0 && src1->nb[1] % 16 == 0 && dst->nb[1] % sizeof(float) == 0 &&
         (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
-        // router-like shapes only: a few hundred outputs (the half range of the split also rules out unnormalized activations)
+        // router-like shapes only; rows outside the f16 window are scaled inside the kernel
         src0->ne[1] >= 16 && src0->ne[1] <= MUL_MAT_F32_WMMA_MAX_ROWS && src1->ne[1] >= min_tok;
 #else
     GGML_UNUSED_VARS(src0, src1, dst, cc);

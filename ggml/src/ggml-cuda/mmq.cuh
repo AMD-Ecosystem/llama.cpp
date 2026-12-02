@@ -1505,11 +1505,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // The RDNA stream-k launch caps the grid at nsm, which is the wrong direction here, so this path
     // launches splits * ntiles blocks instead of turning config.stream_k on for every Q8_0 matmul.
     if constexpr (!has_fusion && type == GGML_TYPE_Q8_0 && J == 128 && fallback) {
-        static int ksplit_env = -2;
-        if (ksplit_env == -2) {
+        static const int ksplit_env = []() {
             const char * env = getenv("GGML_HIP_MMQ_KSPLIT");
-            ksplit_env = env ? atoi(env) : 4;
-        }
+            return env ? atoi(env) : 4;
+        }();
         const int qk = ggml_cuda_type_traits<type>::qk;
         const bool few_rows = ksplit_env > 1 && args.ids_dst == nullptr && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
                 args.nrows_x >= 256 && args.nrows_x <= 384 && args.ncols_x >= 8192 && args.ncols_dst >= 32 &&

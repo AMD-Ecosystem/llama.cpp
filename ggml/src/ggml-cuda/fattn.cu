@@ -352,8 +352,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
             }
         }
 
-        // small batches are K/V bandwidth bound, large batches fill the tiles without padding,
-        // unless the 8x8 sparse tile gathers far fewer rows than the dense kernel reads
+        // small batches are K/V bandwidth bound, large batches fill the tiles without padding.
+        // The 8x8 sparse pad only serves GQA 5-7. GQA 9-15 takes the 2x16 tile from 4*n_kv_max,
+        // which is below this tile's 6*n_kv_max crossover, so the pad never wins there.
         const bool sparse_pad = use_gqa_opt && gqa_ratio > 4 && Q->ne[1] > 8 &&
             ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 8, 8) &&
             ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8);

@@ -6133,9 +6133,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
-    if (ggml_cuda_hc_inject_on(cuda_ctx)) {
-        ggml_cuda_hc_inject_reorder(cgraph);
-    }
+    // HC inject is reordered in graph_optimize, before gallocr. Reordering here is after
+    // allocation: a tensor whose last use sits between the activation and the MUL_MAT can
+    // already have been reused for the MUL_MAT output, and moving the MUL_MAT earlier
+    // overwrites it. With GGML_CUDA_DISABLE_FUSION the optimize pass skips the reorder,
+    // so this call would be the one that changes order, and fusion is disabled anyway.
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -6240,6 +6242,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
 
+    // only place the HC inject MUL_MAT is moved: gallocr then plans reuse in this order
     if (!disable_fusion && ggml_cuda_hc_inject_on(cuda_ctx)) {
         ggml_cuda_hc_inject_reorder(cgraph);
     }

@@ -848,6 +848,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t n_new   = inp_kpool->n_new;
 
     GGML_ASSERT(kpool == hparams.indexer_kpool);
+    // a dense MTP block keeps indexer state with compress ratio 0; every other layer pools one ratio
+    const bool dense_mtp = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            il >= (int) hparams.n_layer() && hparams.dsv4_compress_ratios[il] == 0;
+    if (!dense_mtp) {
+        GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
+    }
 
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
