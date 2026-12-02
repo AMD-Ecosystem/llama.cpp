@@ -737,7 +737,8 @@ static __global__ void flash_attn_ext_cont_kv(
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int n_queries, const int64_t s31, const int64_t s33) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int n_queries, const int64_t s31, const int64_t s33,
+        const bool scan_KV_min) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -788,7 +789,7 @@ static __global__ void flash_attn_mask_to_KV_max(
 
     // KV_min: lower edge of the first tile with non-masked values, e.g. the start of a sliding window
     int KV_min_sj = 0;
-    for (; KV_min_sj < KV_max_sj - FATTN_KQ_STRIDE; KV_min_sj += FATTN_KQ_STRIDE) {
+    for (; scan_KV_min && KV_min_sj < KV_max_sj - FATTN_KQ_STRIDE; KV_min_sj += FATTN_KQ_STRIDE) {
         int all_inf = 1;
 
 #pragma unroll
@@ -818,7 +819,9 @@ static __global__ void flash_attn_mask_to_KV_max(
     }
 
     KV_max[sequence*ne31 + jt] = KV_max_sj;
-    KV_max[gridDim.y*ne31 + sequence*ne31 + jt] = KV_min_sj;
+    if (scan_KV_min) {
+        KV_max[gridDim.y*ne31 + sequence*ne31 + jt] = KV_min_sj;
+    }
 }
 
 void ggml_cuda_flash_attn_ext_compact_mask(
@@ -1273,11 +1276,14 @@ void launch_fattn(
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
         const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
 
+        // only the stream-k (MMA) kernel reads KV_min
+        const bool scan_KV_min = stream_k;
+
         // KV_max of all tiles, then KV_min of all tiles
-        KV_max.alloc(2*ne_KV_max);
+        KV_max.alloc((scan_KV_min ? 2 : 1)*ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, int(Q->ne[1]), s31, s33);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, int(Q->ne[1]), s31, s33, scan_KV_min);
         CUDA_CHECK(cudaGetLastError());
     }
 
