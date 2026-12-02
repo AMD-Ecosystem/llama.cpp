@@ -4487,6 +4487,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
+        if ((mul->src[0] != sigmoid && mul->src[1] != sigmoid) ||
+            (add->src[0] != mul && add->src[1] != mul)) {
+            return false;
+        }
+
         const ggml_tensor * g = sigmoid->src[0];
         const ggml_tensor * x = mul->src[0] == sigmoid ? mul->src[1] : mul->src[0];
         const ggml_tensor * r = add->src[0] == mul ? add->src[1] : add->src[0];
