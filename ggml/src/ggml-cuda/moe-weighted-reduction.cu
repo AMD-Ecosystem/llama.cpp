@@ -38,6 +38,42 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
     }
 }
 
+// the same sums for 4 columns per thread, in the same order, the rows read 2 at a time
+static __global__ void moe_weighted_reduction_f32_x4(const float4 * __restrict__ experts,
+                                                     const float * __restrict__ expert_scale,
+                                                     const float * __restrict__ weights,
+                                                     float4 * __restrict__ dst,
+                                                     const int64_t n_embd4,
+                                                     const int     n_expert_used) {
+    const int64_t token = blockIdx.x;
+    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= n_embd4) {
+        return;
+    }
+
+    const uint64_t first_row = (uint64_t) token * n_expert_used;
+    auto term = [&](const uint64_t row, const float4 e) {
+        const float s = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        const float w = weights[row];
+        return make_float4((e.x * s) * w, (e.y * s) * w, (e.z * s) * w, (e.w * s) * w);
+    };
+    float4 sum = term(first_row, experts[first_row * n_embd4 + col]);
+    int expert = 1;
+    for (; expert + 1 < n_expert_used; expert += 2) {
+        const float4 e0 = experts[(first_row + expert)     * n_embd4 + col];
+        const float4 e1 = experts[(first_row + expert + 1) * n_embd4 + col];
+        const float4 t0 = term(first_row + expert, e0);
+        sum.x += t0.x; sum.y += t0.y; sum.z += t0.z; sum.w += t0.w;
+        const float4 t1 = term(first_row + expert + 1, e1);
+        sum.x += t1.x; sum.y += t1.y; sum.z += t1.z; sum.w += t1.w;
+    }
+    if (expert < n_expert_used) {
+        const float4 t = term(first_row + expert, experts[(first_row + expert) * n_embd4 + col]);
+        sum.x += t.x; sum.y += t.y; sum.z += t.z; sum.w += t.w;
+    }
+    dst[token * n_embd4 + col] = sum;
+}
+
 static void launch_moe_weighted_reduction(const float * experts,
                                           const float * expert_scale,
                                           const float * weights,
@@ -47,6 +83,14 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           int           n_expert_used,
                                           block_q8_1 *  dst_q8_1,
                                           cudaStream_t  stream) {
+    if (dst_q8_1 == nullptr && n_embd % 4 == 0 && (uintptr_t) experts % 16 == 0 && (uintptr_t) dst % 16 == 0) {
+        constexpr int threads = 128;
+        const int64_t n_embd4 = n_embd / 4;
+        const dim3 blocks(n_tokens, (n_embd4 + threads - 1) / threads, 1);
+        moe_weighted_reduction_f32_x4<<<blocks, threads, 0, stream>>>(
+            (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4, n_expert_used);
+        return;
+    }
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
     moe_weighted_reduction_f32

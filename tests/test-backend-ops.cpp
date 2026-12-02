@@ -12303,6 +12303,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 31, 509, 2051, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
+    // TEMP mmpf id: prompt batches of expert matmuls, broadcast gate/up and per-slot down inputs, ragged edges
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, 8, true,  640, 600, 2560));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, 64, 8, false, 2560, 520, 640));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 4, false, 300, 700, 512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 16, 4, true,  256, 512, 256));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8, 2, true,  256, 4100, 512));
+    // TEMP mmpf f32: routers and small gates of prompt batches
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 600, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 1030, 2560, {1, 1}, {1, 1}));
+    // TEMP mmpf: prompt batches of dense Q8_0 matmuls, ragged edges included
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1000, 600, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4224, 2050, 640, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 320, 1024, 10240, {1, 1}, {1, 1}));
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
@@ -13474,6 +13487,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // TEMP fattn-rows: prompt batches, one query per list
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, 128));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 4096,  512, 1,  70));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 16, 4096,  256, 1,  64));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4,  3, 2048,  768, 1,  96));
+
     // GQA 6, sliding window rows from a 2560-cell SWA cache
     for (int64_t nb : {1, 4, 8}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 6, 2560, 768, nb, 1));
@@ -13891,6 +13910,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // TEMP fattn-rows: one ubatch of 2048 tokens, each with 2304 rows of a 32K cache
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, 2304, 1, 2048));
 
     for (float n : {128.0f, 4096.0f, 32768.0f, 1048576.0f}) {
         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, n, 1.0f));

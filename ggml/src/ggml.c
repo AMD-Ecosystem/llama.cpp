@@ -6357,18 +6357,25 @@ struct ggml_tensor * ggml_gated_delta_net(
 
 // ggml_lightning_indexer
 
-struct ggml_tensor * ggml_lightning_indexer(
+static struct ggml_tensor * ggml_lightning_indexer_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
         struct ggml_tensor  * weights,
-        struct ggml_tensor  * mask) {
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * k_rows) {
+
+    const int64_t n_kv = k_rows ? k_rows->ne[0] : k->ne[2];
+    if (k_rows) {
+        GGML_ASSERT(k_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(k_rows));
+        GGML_ASSERT(k_rows->ne[1] == 1 && k_rows->ne[2] == 1 && k_rows->ne[3] == 1);
+    }
 
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
     GGML_ASSERT(    mask->type == GGML_TYPE_F16);
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
-    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
+    GGML_ASSERT(   mask->ne[0] == n_kv);
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
     GGML_ASSERT(   mask->ne[1] == q->ne[2]);
@@ -6379,7 +6386,7 @@ struct ggml_tensor * ggml_lightning_indexer(
     GGML_ASSERT(      k->ne[3] == weights->ne[3]);
     GGML_ASSERT(weights->ne[3] % mask->ne[3] == 0);
 
-    int64_t ne[4] = { k->ne[2], q->ne[2], 1, q->ne[3] };
+    int64_t ne[4] = { n_kv, q->ne[2], 1, q->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op   = GGML_OP_LIGHTNING_INDEXER;
@@ -6387,8 +6394,28 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+    result->src[4] = k_rows;
 
     return result;
+}
+
+struct ggml_tensor * ggml_lightning_indexer(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask) {
+    return ggml_lightning_indexer_impl(ctx, q, k, weights, mask, NULL);
+}
+
+struct ggml_tensor * ggml_lightning_indexer_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * k_rows) {
+    return ggml_lightning_indexer_impl(ctx, q, k, weights, mask, k_rows);
 }
 
 // ggml_dsv4_hc_comb
