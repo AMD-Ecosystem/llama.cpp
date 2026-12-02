@@ -9279,6 +9279,10 @@ struct test_flash_attn_ext : public test_case {
         : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec),
           type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), q_head_padding(q_head_padding) {}
 
+    virtual ggml_tensor * build_mask(ggml_context * ctx) {
+        return ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_K));
         const int64_t hsv_padded = GGML_PAD(hsv, ggml_blck_size(type_V));
@@ -9329,7 +9333,7 @@ struct test_flash_attn_ext : public test_case {
 
         ggml_tensor * m = nullptr;
         if (mask) {
-            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
+            m = build_mask(ctx);
             ggml_set_name(m, "m");
         }
 
@@ -9441,6 +9445,47 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     void initialize_tensors(ggml_context * ctx) override {
         test_flash_attn_ext::initialize_tensors(ctx);
         init_tensor_uniform(ggml_get_tensor(ctx, "q"), -(float) q_range, (float) q_range);
+    }
+};
+
+// causal sliding window: the nb queries are the last nb positions, sequence s sees the last n_swa*(s + 1) positions
+// so the first KV blocks of each query tile are fully masked
+// mask_bcast: all sequences share one mask slice with window n_swa, viewed from a buffer whose second slice
+// only keeps the diagonal, so reading that slice for the second sequence skips visible KV blocks
+struct test_flash_attn_ext_swa : public test_flash_attn_ext {
+    const int64_t n_swa;
+    const bool mask_bcast;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",n_swa=" + std::to_string(n_swa) + ",mask_bcast=" + std::to_string(mask_bcast);
+    }
+
+    test_flash_attn_ext_swa(int64_t n_swa, int64_t hs, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb, bool sinks, bool mask_bcast = false)
+        : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, true, sinks), n_swa(n_swa), mask_bcast(mask_bcast) {}
+
+    ggml_tensor * build_mask(ggml_context * ctx) override {
+        if (!mask_bcast) {
+            return test_flash_attn_ext::build_mask(ctx);
+        }
+        ggml_tensor * m_base = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 2);
+        ggml_set_name(m_base, "m_base");
+        return ggml_view_4d(ctx, m_base, kv, nb, 1, 1, m_base->nb[1], m_base->nb[2], m_base->nb[3], 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, mask_bcast ? "m_base" : "m");
+        std::vector<float> f(ggml_nelements(m));
+        for (int64_t r = 0; r < ggml_nrows(m); r++) {
+            const int64_t q_pos = kv - nb + r % nb;
+            const int64_t w     = !mask_bcast ? n_swa*(1 + r / nb) : r < nb ? n_swa : 1;
+            for (int64_t i = 0; i < kv; i++) {
+                f[r*kv + i] = i <= q_pos && q_pos - i < w ? -0.03125f*(i % 7) : -INFINITY;
+            }
+        }
+        std::vector<ggml_fp16_t> h(f.size());
+        ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+        ggml_backend_tensor_set(m, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
     }
 };
 
@@ -12487,6 +12532,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 37, 2, false, 65, n, 256, 0, false, true));
         }
     }
+    // q2_K MMQ with full row tiles and more than 32 columns per tile
+    for (int n : {64, 96, 256, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, 128, n, 512, {1, 1}, {1, 1}));
+        for (bool broadcast : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 8, 2, broadcast, 128, n, 512));
+        }
+    }
 
     // Both experts receive every token
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
@@ -13431,6 +13483,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nb : {1, 3, 5, 7}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 6, 512, 768, nb, 1));
     }
+    // More than 512 queries: AMD copies strided K/V to contiguous first, n_cells < kv pads the list with -1.
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 6, 4096, 1024, 600, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 6, 1000, 1024, 777, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 1024, 600, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    // Sliding window, 2 sequences: KV blocks before the window are skipped, stream-K chunks may end before it.
+    for (bool sinks : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_swa(449, 128, 8, {4, 2}, 1024,  64, sinks));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(600, 128, 8, {4, 2}, 4096, 200, sinks));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(413,  64, 8, {4, 2}, 2048, 100, sinks));
+    }
+    // Sliding window, 2 sequences sharing one mask slice.
+    test_cases.emplace_back(new test_flash_attn_ext_swa(449, 128, 8, {4, 2}, 1024,  64, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_swa(600, 128, 8, {4, 2}, 4096, 200, true,  true));
     // Padded GQA heads must not read past the attention sinks.
     for (int64_t nb : {1, 4}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 512, nb, true, true, 0, 0,
