@@ -489,6 +489,73 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
         // 6: max  1*16= 16 bytes,   8 half
         ggml_cuda_unroll<6>{}(load);
     } else {
+#if defined(GGML_USE_HIP)
+        // Without cp.async a 16-byte load followed by its LDS store waits for the load before the next one is issued,
+        // so all global loads of a granularity go out first and are stored after. Only for the prompt-batch tiles:
+        // the staging registers would raise the register count of the small decode tiles, and with it their stream-k split.
+        if constexpr (nbatch_fa >= 64) {
+        auto load = [&] __device__ (const int n) {
+            const int stride_k = 32 >> n;
+            const int k0_start = stride_k == 32 ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
+            const int k0_stop  =                      chunks_per_row - chunks_per_row % (1*stride_k);
+            const int stride_i = warp_size / stride_k;
+
+            if (k0_start == k0_stop) {
+                return;
+            }
+
+            constexpr int ni_max = nbatch_fa / nwarps;
+            constexpr int nk_max = 2;
+            int4 buf[ni_max][nk_max];
+
+#pragma unroll
+            for (int ii = 0; ii < ni_max; ++ii) {
+                const int i0 = ii*nwarps*stride_i;
+                const int i  = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+                if (i0 >= nbatch_fa || (i0 + nwarps*stride_i > nbatch_fa && i >= nbatch_fa)) {
+                    break;
+                }
+#pragma unroll
+                for (int kk = 0; kk < nk_max; ++kk) {
+                    const int k0 = k0_start + kk*stride_k;
+                    if (k0 >= k0_stop) {
+                        break;
+                    }
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                    int64_t i_KV = -1;
+                    if constexpr (use_sparse) {
+                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                        i_KV = index >= 0 ? index : -1;
+                    } else if (!oob_check || i < i_sup) {
+                        i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                    }
+                    buf[ii][kk] = i_KV >= 0 ? *((const int4 *) (KV + i_KV*stride_KV + k*h2_per_chunk)) : make_int4(0, 0, 0, 0);
+                }
+            }
+
+#pragma unroll
+            for (int ii = 0; ii < ni_max; ++ii) {
+                const int i0 = ii*nwarps*stride_i;
+                const int i  = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+                if (i0 >= nbatch_fa || (i0 + nwarps*stride_i > nbatch_fa && i >= nbatch_fa)) {
+                    break;
+                }
+#pragma unroll
+                for (int kk = 0; kk < nk_max; ++kk) {
+                    const int k0 = k0_start + kk*stride_k;
+                    if (k0 >= k0_stop) {
+                        break;
+                    }
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+                    *((int4 *) swizzle<stride_tile>(tile_KV, i*stride_tile + k*h2_per_chunk, i)) = buf[ii][kk];
+                }
+            }
+        };
+        ggml_cuda_unroll<6>{}(load);
+        return;
+        }
+#endif // defined(GGML_USE_HIP)
         const half2 zero[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
         auto load = [&] __device__ (const int n) {
             const int stride_k = 32 >> n;
