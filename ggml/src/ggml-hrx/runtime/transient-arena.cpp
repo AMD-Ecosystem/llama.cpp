@@ -90,7 +90,7 @@ Status TransientArena::ensure_capacity_locked(hrx_device_t device, hrx_stream_t 
         if (diagnostic_fresh) {
             diagnostic_retired_buffers_.push_back(buffer_);
         } else {
-            if (ErrorResult error = take_status(hrx_stream_synchronize(stream))) {
+            if (ErrorResult error = take_status(hrx_stream_synchronize(stream, HRX_WAIT_FLAG_NONE))) {
                 status.log("synchronize before growing transient arena: %s", error->c_str());
                 return status;
             }

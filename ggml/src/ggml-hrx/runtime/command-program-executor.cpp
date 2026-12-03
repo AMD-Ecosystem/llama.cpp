@@ -228,7 +228,7 @@ class DebugSerialExecutionTrace {
             return true;
         }
         log("sync-begin", phase, detail);
-        if (ErrorResult error = take_status(hrx_stream_synchronize(context_.stream))) {
+        if (ErrorResult error = take_status(hrx_stream_synchronize(context_.stream, HRX_WAIT_FLAG_NONE))) {
             GGML_LOG_ERROR("HRX debug serial sync failed phase=%s %s: %s\n", phase, detail.c_str(), error->c_str());
             return false;
         }
@@ -659,7 +659,7 @@ static Status initialize_command_program_completion_counters(const CommandProgra
     }
     const uint32_t zero_pattern = 0;
     if (ErrorResult error = take_status(
-            hrx_stream_fill_buffer(context.stream, allocation.buffer, commands.completion_counters.arena_offset,
+            hrx_stream_fill_buffer_linear(context.stream, allocation.buffer, commands.completion_counters.arena_offset,
                                    commands.completion_counters.byte_count, &zero_pattern, sizeof(zero_pattern)))) {
         status.log("failed to initialize completion counters: %s", error->c_str());
     }
@@ -1152,7 +1152,7 @@ static Status upload_prepared_host_staging(const CommandProgramExecutionContext 
         }
         Status upload_status;
         if (staging.source_host_buffer.valid()) {
-            if (ErrorResult error = take_status(hrx_stream_copy_buffer(context.stream, staging.source_host_buffer.buffer(),
+            if (ErrorResult error = take_status(hrx_stream_copy_buffer_linear(context.stream, staging.source_host_buffer.buffer(),
                                                                        staging.source_host_buffer.offset(),
                                                                        staging.buffer, 0, staging.length))) {
                 upload_status.log("HRX host staging buffer copy failed: %s", error->c_str());
@@ -1194,7 +1194,7 @@ static Status flush_stream_commands(const CommandProgramExecutionContext & conte
 
 static Status wait_stream_commands(const CommandProgramExecutionContext & context, const char * label) {
     Status status;
-    if (ErrorResult error = take_status(hrx_stream_wait(context.stream))) {
+    if (ErrorResult error = take_status(hrx_stream_wait(context.stream, HRX_WAIT_FLAG_NONE))) {
         status.log("%s failed: %s", label, error->c_str());
     }
     return status;
@@ -1235,7 +1235,7 @@ static Status download_prepared_host_staging(const CommandProgramExecutionContex
             status.append(allocation_status);
             return status;
         }
-        if (ErrorResult error = take_status(hrx_stream_copy_buffer(context.stream, staging.buffer, 0,
+        if (ErrorResult error = take_status(hrx_stream_copy_buffer_linear(context.stream, staging.buffer, 0,
                                                                    download_buffer, 0, staging.length))) {
             status.log("HRX host download staging copy failed for value %d: %s", staging.value, error->c_str());
             hrx_buffer_release(download_buffer);
@@ -1604,6 +1604,7 @@ static Status record_completion_counter_fill(hrx_graph_t                        
         { allocation.buffer, commands.completion_counters.arena_offset, commands.completion_counters.byte_count },
         0,
         sizeof(uint32_t),
+        { commands.completion_counters.byte_count, 1, 1, { 0, 0 } },
     };
     hrx_graph_node_t node = nullptr;
     if (ErrorResult error = take_status(hrx_graph_add_fill_buffer_node(graph, nullptr, 0, &attrs, &node))) {
@@ -1789,7 +1790,7 @@ static bool execute_prepared_kernel_command_via_graph(const CommandProgramExecut
         }
     }
     if (status.success()) {
-        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream))) {
+        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream, HRX_WAIT_FLAG_NONE))) {
             status.log("synchronize diagnostic graph: %s", error->c_str());
         }
     }
@@ -1830,7 +1831,7 @@ static bool execute_prepared_command_prefix_via_graph(const CommandProgramExecut
         }
     }
     if (status.success()) {
-        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream))) {
+        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream, HRX_WAIT_FLAG_NONE))) {
             status.log("synchronize diagnostic prefix graph: %s", error->c_str());
         }
     }
@@ -2196,7 +2197,7 @@ RecordedCommandGraphExecutionResult bind_and_launch_recorded_command_graph(
                                  (diagnostic_sync_size != nullptr && diagnostic_sync_size[0] != '\0' &&
                                   recorded.dispatch_count == std::strtoull(diagnostic_sync_size, nullptr, 0));
     if (diagnostic_sync) {
-        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream))) {
+        if (ErrorResult error = take_status(hrx_stream_synchronize(context.stream, HRX_WAIT_FLAG_NONE))) {
             result.launch_ns = hrx_graph_replay_now_ns() - launch_start_ns;
             result.status.log("synchronize diagnostic graph replay: %s", error->c_str());
             result.event = HrxGraphReplayEvent::LaunchFailed;

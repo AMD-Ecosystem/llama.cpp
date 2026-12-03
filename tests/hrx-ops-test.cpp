@@ -3196,7 +3196,7 @@ static void run_mutable_host_input_after_writeback_case(bool hrx_host) {
         }
         REQUIRE(backend_state->graph_replay_state.has_pending_host_writebacks());
         // Finish reading registered host memory without draining the backend's deferred writebacks.
-        REQUIRE(!ggml::hrx::take_status(hrx_stream_synchronize(backend_state->stream)));
+        REQUIRE(!ggml::hrx::take_status(hrx_stream_synchronize(backend_state->stream, HRX_WAIT_FLAG_NONE)));
         REQUIRE(backend_state->graph_replay_state.has_pending_host_writebacks());
         // Qwen's metadata initialization writes staged inputs; the next microbatch supplies new host values.
         ggml_backend_tensor_set(input, current.data(), 0, ggml_nbytes(input));
@@ -3620,7 +3620,7 @@ static void run_failed_submission_weight_lifetime_case(bool uncached = false) {
     REQUIRE(pending_stats.allocation_count == 1);
     REQUIRE(pending_stats.resident_bytes == packed_source.materialized_length);
 
-    REQUIRE(!ggml::hrx::take_status(hrx_stream_synchronize(state->stream)));
+    REQUIRE(!ggml::hrx::take_status(hrx_stream_synchronize(state->stream, HRX_WAIT_FLAG_NONE)));
     require_close(get_f32_tensor(backend, hrx_output), expected, 2.0e-2f, 3.0e-2f);
     REQUIRE(sole_resource.expired() == uncached);
     const auto completed = state->host_weights.stats();
@@ -4698,6 +4698,10 @@ static void run_mul_mat_id_expert_scale_case(ggml_type weight_type, int64_t toke
     ggml_backend_tensor_set(input, input_data.data(), 0, input_data.size() * sizeof(float));
     ggml_backend_tensor_set(ids_storage, ids_data.data(), 0, ids_data.size() * sizeof(int32_t));
     ggml_backend_tensor_set(scales, scales_data.data(), 0, scales_data.size() * sizeof(float));
+    if (include_invalid_ids) {
+        const std::vector<float> initial_output(output_size * route_count * token_count, 13.0f);
+        ggml_backend_tensor_set(output, initial_output.data(), 0, initial_output.size() * sizeof(float));
+    }
 
     REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(backend);
