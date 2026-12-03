@@ -666,6 +666,7 @@ static ggml_backend_t device_init(ggml_backend_dev_t device, const char * parame
     auto * context = new (std::nothrow) ggml_backend_hrx_context;
     if (context != nullptr) {
         context->device = device_ctx;
+        context->graph_programs.set_row64_weight_policy(true);
         context->graph_programs.set_compute_units(device_ctx->compute_units);
         context->stream = stream;
         context->name   = device_ctx->name;
