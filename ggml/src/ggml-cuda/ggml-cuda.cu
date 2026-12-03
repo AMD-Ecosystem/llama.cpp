@@ -35,6 +35,7 @@
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/sgemm-tn.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -2646,8 +2647,10 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
-    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
-    return turing_mma_available(ggml_cuda_info().devices[device].cc);
+    // The fused write-back pairs accumulators l and l + ne/2 of a C tile, rows r and r + 8 in the same thread: the NVIDIA MMA
+    // layout and the RDNA3 WMMA layout (RDNA4 pairs rows r and r + 4).
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return turing_mma_available(cc) || GGML_CUDA_CC_IS_RDNA3(cc);
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
@@ -2748,6 +2751,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
+        return;
+    }
+    if (ggml_cuda_should_use_sgemm_tn(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_sgemm_tn(ctx, src0, src1, dst);
         return;
     }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);

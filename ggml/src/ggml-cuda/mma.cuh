@@ -730,14 +730,22 @@ namespace ggml_cuda_mma {
     static __device__ __forceinline__ tile<16, 8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED> get_half2(
             const tile<16, 16, float, DATA_LAYOUT_I_MAJOR> & tile_float) {
         tile<16, 8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED> ret;
+        // Element l of a lane is row 2*l + lane/16, ret.x[l] holds rows 2*l and 2*l + 1 in both halves of the warp.
+        // Two elements are converted and packed first, so that one exchange between the warp halves moves both,
+        // and v_perm puts the own and the exchanged half into place (byte selectors depend on the warp half).
+        const bool upper = threadIdx.x & 16;
+        const uint32_t sel_lo = upper ? 0x01000504u : 0x05040100u;
+        const uint32_t sel_hi = upper ? 0x03020706u : 0x07060302u;
 #pragma unroll
-        for (int l = 0; l < tile_float.ne; ++l) {
-            float tmp[2];
-            int i = threadIdx.x / 16;
-            tmp[i] = tile_float.x[l];
-            i ^= 1;
-            tmp[i] = __shfl_xor_sync(0xFFFFFFFF, tile_float.x[l], 16, WARP_SIZE);
-            ret.x[l] = make_half2(tmp[0], tmp[1]);
+        for (int l = 0; l < tile_float.ne; l += 2) {
+            const half2 own_h2 = make_half2(tile_float.x[l + 0], tile_float.x[l + 1]);
+            uint32_t own;
+            memcpy(&own, &own_h2, sizeof(own));
+            const uint32_t other = __shfl_xor_sync(0xFFFFFFFF, own, 16, WARP_SIZE);
+            const uint32_t lo = __builtin_amdgcn_perm(other, own, sel_lo);
+            const uint32_t hi = __builtin_amdgcn_perm(other, own, sel_hi);
+            memcpy(&ret.x[l + 0], &lo, sizeof(lo));
+            memcpy(&ret.x[l + 1], &hi, sizeof(hi));
         }
         return ret;
     }
