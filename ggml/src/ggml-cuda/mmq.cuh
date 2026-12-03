@@ -973,6 +973,51 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
+#if defined(AMD_WMMA_AVAILABLE)
+    // Without cp.async the src1 half that is needed next is loaded into registers before the vec_dot of the current one,
+    // so that the loads complete while it runs.
+    constexpr int ny = (J*MMQ_TILE_Y_K + nwarps*warp_size - 1) / (nwarps*warp_size);
+    int buf_y[ny];
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+    auto load_y = [&](const int * by0) {
+#pragma unroll
+        for (int n = 0; n < ny; ++n) {
+            buf_y[n] = by0[n*nwarps*warp_size + tid];
+        }
+    };
+    auto store_y = [&]() {
+#pragma unroll
+        for (int n = 0; n < ny; ++n) {
+            tile_y[n*nwarps*warp_size + tid] = buf_y[n];
+        }
+    };
+
+    if (kb0_start < kb0_stop) {
+        load_y(y + ncols_y * (kb0_start * qk / ne_block) * sz);
+    }
+    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+        store_y();
+        load_y(y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
+        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+
+        __syncthreads();
+
+        vec_dot(tile_x, tile_y, sum, 0);
+
+        __syncthreads();
+
+        store_y();
+        if (kb0 + blocks_per_iter < kb0_stop) {
+            load_y(y + ncols_y * ((kb0 + blocks_per_iter) * qk / ne_block) * sz);
+        }
+
+        __syncthreads();
+
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+
+        __syncthreads();
+    }
+#else
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         {
@@ -1007,6 +1052,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
     }
+#endif // defined(AMD_WMMA_AVAILABLE)
 
     if (fixup) {
         write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J, glu_op, glu_limit, x_scale, gate_scale);
