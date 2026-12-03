@@ -3029,6 +3029,13 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
+    if (params != nullptr && params->prepare) {
+#ifdef GGML_HIP_HIPEP
+        ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params);
+#endif
+        return;
+    }
+
     static bool enable_graph_optimization = [] {
         const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
         return env != nullptr && atoi(env) == 1;

@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1210,6 +1211,9 @@ struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
 
+    // the graphs reserved since the last ggml_backend_sched_begin_reservation, unique among all schedulers
+    uint64_t reservation;
+
     int n_backends;
 
     ggml_backend_t backends[GGML_SCHED_MAX_BACKENDS];
@@ -1536,7 +1540,8 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
-static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool split_only) {
+static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool split_only,
+                                                bool reserve = false) {
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -2006,6 +2011,9 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         },
         /* .user_data     = */ &opt_state,
         /* .split_only    = */ split_only,
+        /* .reservation   = */ sched->reservation,
+        /* .reserve       = */ reserve,
+        /* .prepare       = */ false,
     };
 
     // the nodes a later split reads, directly or through a view: what a split hands on, whatever memory the
@@ -2597,6 +2605,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
 
+    ggml_backend_sched_begin_reservation(sched);
+
     ggml_backend_sched_set_graph_size(sched, graph_size);
 
     sched->graph_size      = 0;
@@ -2687,6 +2697,27 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     ggml_backend_sched_split_graph_impl(sched, graph, /*split_only =*/ true);
 }
 
+void ggml_backend_sched_begin_reservation(ggml_backend_sched_t sched) {
+    static std::atomic<uint64_t> reservations{0};
+    sched->reservation = ++reservations;
+}
+
+void ggml_backend_sched_end_reservation(ggml_backend_sched_t sched) {
+    struct ggml_cgraph none = {};
+    struct ggml_backend_graph_optimize_params params = {
+        /* .add_alloc_dep = */ nullptr,
+        /* .add_scratch   = */ nullptr,
+        /* .user_data     = */ nullptr,
+        /* .split_only    = */ false,
+        /* .reservation   = */ sched->reservation,
+        /* .reserve       = */ false,
+        /* .prepare       = */ true,
+    };
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_graph_optimize(sched->backends[i], &none, &params);
+    }
+}
+
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
     GGML_ASSERT(sched);
     GGML_ASSERT(sizes);
@@ -2707,7 +2738,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     ggml_backend_sched_synchronize(sched);
 
-    ggml_backend_sched_split_graph_impl(sched, measure_graph, /*split_only =*/ false);
+    ggml_backend_sched_split_graph_impl(sched, measure_graph, /*split_only =*/ false, /*reserve =*/ true);
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
