@@ -1220,6 +1220,11 @@ extern "C" {
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
+    // Reserve the context's graphs again now - for the outputs and inputs set on it since it was made, as speculative
+    // decoding sets them - rather than at its next decode, and say these are the graphs it runs: a backend that
+    // compiles the graphs it runs compiles them now
+    LLAMA_API void llama_reserve(struct llama_context * ctx);
+
     //
     // backend sampling API [EXPERIMENTAL]
     // note: use only if the llama_context was created with at least one llama_sampler_seq_config

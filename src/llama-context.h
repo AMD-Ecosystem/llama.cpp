@@ -279,9 +279,17 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
+    // what a reserved graph's dummy ubatch holds: tokens, rows of ctx_other's layer input device buffer as the
+    // embeddings, or tokens with rows of ctx_state_src's h_nextn device buffer as their states
+    enum class reserve_input { tokens, embd_rows, state_rows };
+
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        reserve_input input = reserve_input::tokens);
+
+    // reserve the graphs again, now, and say the reservation is complete (llama_reserve)
+    void reserve_now();
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
