@@ -113,6 +113,8 @@ struct hipep_segment {
 struct hipep_memo {
     std::vector<uintptr_t>     fingerprint;
     std::vector<hipep_segment> segments;
+    // the clears run before it (hipep_clears_of)
+    std::vector<ggml_tensor *> clears;
 };
 
 struct hipep_profile {
@@ -265,10 +267,57 @@ static ggml_cgraph hipep_subgraph(ggml_cgraph * graph, int begin, int end) {
     return view;
 }
 
-// the split cut into runs of what the library compiles and what it does not. a view goes with the run it is
-// in. a compiled run hands on what the split does and what a later run reads
-static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, const ggml_cgraph & graph) {
+// the clears of memory the split keeps (a recurrent state's row zeroed for a sequence that starts: FILL in place of a
+// leaf) that come before anything else of the split reads or writes that memory. ggml-hip runs them before the split
+// and the compiled runs leave them out, so that their code is the same whether a step clears a state or not (a step
+// that clears none fills nothing)
+static std::vector<ggml_tensor *> hipep_clears_of(const ggml_cgraph & graph) {
+    std::vector<ggml_tensor *>              clears;
+    std::unordered_set<const ggml_tensor *> touched;
+    const auto root_of = [](const ggml_tensor * t) { return t->view_src != nullptr ? t->view_src : t; };
+    for (int i = 0; i < graph.n_nodes; ++i) {
+        ggml_tensor * node = graph.nodes[i];
+        if (node->op == GGML_OP_FILL && node->view_src != nullptr && node->view_src->op == GGML_OP_NONE &&
+            (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && touched.count(node->view_src) == 0) {
+            clears.push_back(node);
+        }
+        // a view reads and writes nothing
+        if (hipep_is_view(node)) {
+            continue;
+        }
+        touched.insert(root_of(node));
+        for (const ggml_tensor * src : node->src) {
+            if (src != nullptr) {
+                touched.insert(root_of(src));
+            }
+        }
+    }
+    return clears;
+}
+
+// the split cut into runs of what the library compiles and what it does not. a view, and a clear run before the split,
+// goes with the run it is in. a compiled run hands on what the split does and what a later run reads
+static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, const ggml_cgraph & graph,
+                                                    const std::vector<ggml_tensor *> & clears) {
     std::vector<hipep_segment> segments;
+    // the clears, and the views only they read (what they clear)
+    std::unordered_set<const ggml_tensor *> cleared(clears.begin(), clears.end());
+    {
+        std::unordered_map<const ggml_tensor *, int> readers;
+        for (int i = 0; i < graph.n_nodes; ++i) {
+            for (const ggml_tensor * src : graph.nodes[i]->src) {
+                if (src != nullptr) {
+                    ++readers[src];
+                }
+            }
+        }
+        for (const ggml_tensor * clear : clears) {
+            const ggml_tensor * what = clear->src[0];
+            if (what != nullptr && hipep_is_view(what) && readers[what] == 1) {
+                cleared.insert(what);
+            }
+        }
+    }
     const hipep_split_nodes    whole = hipep_split_nodes_of(graph);
     if (sdk == nullptr || !whole.computable || whole.nodes.empty()) {
         segments.push_back(hipep_make_segment(0, graph.n_nodes, false));
@@ -282,7 +331,7 @@ static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, con
     std::vector<int> kinds(graph.n_nodes, -1);
     for (int i = 0; i < graph.n_nodes; ++i) {
         const ggml_tensor * node = graph.nodes[i];
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !hipep_is_view(node)) {
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !hipep_is_view(node) && cleared.count(node) == 0) {
             hipep_split_tensors op;
             hipep_collect_op(node, op);
             const hipep_backend_split_desc desc = op.desc();
@@ -336,7 +385,7 @@ static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, con
             for (int i = segment.begin; i < segment.end; ++i) {
                 const ggml_tensor * node  = graph.nodes[i];
                 auto                found = exported.find(node);
-                if (found == exported.end()) {
+                if (found == exported.end() || cleared.count(node) != 0) {
                     continue;
                 }
                 segment.split.nodes.push_back(node);
@@ -386,7 +435,7 @@ void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
         hipep_compile_reserved(s);
         return;
     }
-    for (const hipep_segment & segment : hipep_segments_of(s->sdk, *cgraph)) {
+    for (const hipep_segment & segment : hipep_segments_of(s->sdk, *cgraph, hipep_clears_of(*cgraph))) {
         if (!segment.compiled || segment.failed) {
             continue;
         }
@@ -515,7 +564,8 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
     hipep_memo &           memo        = s->memos[cgraph];
     if (memo.fingerprint != fingerprint) {
         memo.fingerprint = std::move(fingerprint);
-        memo.segments    = hipep_segments_of(s->sdk, *cgraph);
+        memo.clears      = hipep_clears_of(*cgraph);
+        memo.segments    = hipep_segments_of(s->sdk, *cgraph, memo.clears);
     }
     s->collect_seconds += since(start);
     if (std::none_of(memo.segments.begin(), memo.segments.end(),
@@ -523,6 +573,21 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
         return false;
     }
     ++s->splits;
+
+    // the clears, before the runs (hipep_clears_of). a run ggml-hip computes clears again where the split does,
+    // before anything reads the memory: harmless
+    std::vector<ggml_tensor *> filled;
+    for (ggml_tensor * clear : memo.clears) {
+        if (ggml_nelements(clear) > 0) {
+            filled.push_back(clear);
+        }
+    }
+    if (!filled.empty()) {
+        ggml_cgraph clears = hipep_subgraph(cgraph, 0, 0);
+        clears.n_nodes     = static_cast<int>(filled.size());
+        clears.nodes       = filled.data();
+        run_rest(&clears);
+    }
 
     const bool timed = hipep_opts().log || hipep_opts().profile;
     for (hipep_segment & segment : memo.segments) {
