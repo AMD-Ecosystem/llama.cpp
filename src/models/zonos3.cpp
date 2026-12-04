@@ -275,7 +275,8 @@ ggml_tensor * llama_model_zonos3::graph::build_layer_gdn(
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
 
-    ggml_tensor * conv_out = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_input, conv_kernel));
+    // build_conv_state() returns the channels-major layout [channels, time, n_seqs] on this branch
+    ggml_tensor * conv_out = ggml_silu(ctx0, ggml_ssm_conv_channels_major(ctx0, conv_input, conv_kernel));
     cb(conv_out, "conv_output_silu", il);
 
     const int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
