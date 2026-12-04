@@ -3383,6 +3383,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 rates.size(), acceptance_length, string_join(rates_str, ", ").c_str());
     }
 
+    // the implementations set what the contexts output and take in: their graphs are reserved again for that now,
+    // which a backend that compiles the graphs it runs compiles them for, rather than at the first step
+    for (llama_context * ctx : { params.draft.ctx_tgt, params.draft.ctx_dft }) {
+        if (ctx != nullptr) {
+            llama_reserve(ctx);
+        }
+    }
+
     return result.release();
 }
 

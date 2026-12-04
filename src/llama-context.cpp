@@ -828,6 +828,8 @@ void llama_context::sched_reserve() {
         /*.parallel   =*/ cparams.pipeline_parallel,
         /*.op_offload =*/ cparams.op_offload,
     });
+    // the graphs reserved below replace those reserved before (a reused scheduler's)
+    ggml_backend_sched_begin_reservation(sched.get());
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -901,6 +903,24 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+    }
+
+    // the other graphs the context runs, so that a backend that compiles the graphs it runs compiles them with the
+    // rest: a step of fewer tokens than the states it keeps (a speculative step, which keeps a state per token), and
+    // the rows speculative decoding feeds a draft (the target's layer inputs, its h_nextn rows), taken in without outputs
+    if (!cparams.training && !model.no_alloc()) {
+        if (cparams.n_rs_seq >= 2) {
+            const uint32_t n_step = std::min(cparams.n_rs_seq, n_tokens/n_seqs)*n_seqs;
+            if (!graph_reserve(n_step, n_seqs, n_step, mctx.get())) {
+                LLAMA_LOG_WARN("%s: failed to reserve the speculative step graph\n", __func__);
+            }
+        }
+        if (supports_embd_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd_rows)) {
+            LLAMA_LOG_WARN("%s: failed to reserve the embd row graph\n", __func__);
+        }
+        if (supports_state_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::state_rows)) {
+            LLAMA_LOG_WARN("%s: failed to reserve the state row graph\n", __func__);
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -3000,9 +3020,11 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
+        reserve_input input) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    // a draft's rows (speculative decoding's inputs) are taken in without outputs
+    GGML_ASSERT(n_outputs >= 1 || input != reserve_input::tokens);
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -3027,6 +3049,19 @@ ggml_cgraph * llama_context::graph_reserve(
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+
+    switch (input) {
+        case reserve_input::tokens:
+            break;
+        case reserve_input::embd_rows:
+            ubatch.data->embd_row.assign(ubatch.n_tokens, 0);
+            ubatch.embd_row = ubatch.data->embd_row.data();
+            ubatch.token    = nullptr;
+            break;
+        case reserve_input::state_rows:
+            ubatch.data->embd_state_row.assign(ubatch.n_tokens, 0);
+            break;
+    }
 
     auto * res = gf_res_reserve.get();
 
@@ -4811,6 +4846,16 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
+}
+
+void llama_context::reserve_now() {
+    sched_need_reserve = true;
+    sched_reserve();
+    ggml_backend_sched_end_reservation(sched.get());
+}
+
+void llama_reserve(llama_context * ctx) {
+    ctx->reserve_now();
 }
 
 struct ggml_cgraph * llama_graph_reserve(

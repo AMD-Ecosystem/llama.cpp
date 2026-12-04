@@ -1509,7 +1509,12 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         common_set_adapter_lora(lctx, params.lora_adapters);
     }
 
-    if (params.warmup) {
+    // speculative decoding sets what the target outputs after this, and reserves its graphs again for that
+    // (common_speculative_init): a warmup now would run graphs the target never runs again
+    const bool speculative = params.speculative.has_dft() ||
+                             std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                       COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    if (params.warmup && !speculative) {
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 
         std::vector<llama_token> tmp;
