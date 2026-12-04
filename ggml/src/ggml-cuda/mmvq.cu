@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "mmvq-rdna4m.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -392,6 +393,16 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
         }
     }
+#if GGML_HIP_RDNA4M_MMQ && GGML_HIP_RDNA4M_OPT_MMVQ_MC
+    if (ggml_hip_rdna4m_mmq_arch_enabled(cc) && ggml_hip_rdna4m_mmvq_mc_arch_enabled(cc)) {
+        // On RDNA4_M (gfx117x), double-buffered MMVQ wins for N=1..4,
+        // while INT8 WMMA128 MMQ (J_TILE=16) wins for N>=5.
+        if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+            (type == GGML_TYPE_Q6_K && ggml_hip_rdna4m_q6k_enabled())) {
+            return ne11 <= 4;
+        }
+    }
+#endif
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
         if (GGML_CUDA_CC_IS_CDNA1(cc)) {
             switch (type) {
@@ -1357,6 +1368,16 @@ static void mul_mat_vec_q_switch_type(
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const int ids_stride, cudaStream_t stream) {
+#if GGML_HIP_RDNA4M_OPT_MMVQ || GGML_HIP_RDNA4M_OPT_MMVQ_MC
+    if (ggml_cuda_try_mmvq_rdna4m(
+            vx, type_x, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst,
+            stride_row_x, stride_col_y, stride_col_dst,
+            nchannels_x, nchannels_y, nchannels_dst,
+            stride_channel_x, stride_channel_y, stride_channel_dst,
+            nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, stream)) {
+        return;
+    }
+#endif
     switch (type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>
@@ -1532,7 +1553,11 @@ void ggml_cuda_mul_mat_vec_q(
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+#if GGML_HIP_RDNA4M_OPT_MMVQ_MC
+        GGML_ASSERT(  ids || dst->ne[1] == 1 || (ggml_hip_rdna4m_mmvq_mc_arch_enabled(cc) && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE));
+#else
         GGML_ASSERT(  ids || dst->ne[1] == 1);
+#endif
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
