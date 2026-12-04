@@ -47,6 +47,11 @@ struct llm_build_delta_net_base : public llm_graph_context {
 
     // read conv state from cache, concat with qkv_mixed, write back (single slot or per-token)
     // qkv_mixed: (qkv_dim, n_seq_tokens, n_seqs); returns conv_input: (kernel_size + n_seq_tokens - 1, channels, n_seqs)
+    // gfx11: build_conv_state() returns the conv input channels-major, [channels, time, n_seqs], for ggml_ssm_conv_channels_major.
+    // The exception is Qwen 3 Next with -sm tensor: its q, k, v head pattern has two segment sizes per conv column, which the
+    // meta backend cannot carry through a reshape, so it keeps the time-major layout of upstream there.
+    bool conv_state_channels_major() const;
+
     ggml_tensor * build_conv_state(
             llm_graph_input_rs * inp,
             ggml_tensor *        conv_states_all,

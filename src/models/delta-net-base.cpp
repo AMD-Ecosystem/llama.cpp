@@ -50,6 +50,10 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     return {output, new_state};
 }
 
+bool llm_build_delta_net_base::conv_state_channels_major() const {
+    return !(model.arch == LLM_ARCH_QWEN3NEXT && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR);
+}
+
 ggml_tensor * llm_build_delta_net_base::build_conv_state(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
@@ -66,6 +70,22 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
 
     ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
     cb(conv_states, "conv_states", il);
+
+    if (!conv_state_channels_major()) {
+        // time-major layout of upstream: [time, conv_channels, n_seqs]
+        conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
+        cb(conv_states, "conv_states_reshaped", il);
+
+        qkv_mixed = ggml_transpose(ctx0, qkv_mixed);
+        cb(qkv_mixed, "qkv_mixed_transposed", il);
+
+        ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
+        cb(conv_input, "conv_input", il);
+
+        build_conv_state_store(inp, conv_states_all, conv_input, conv_kernel_size - 1, 0);
+
+        return conv_input;
+    }
 
     // channels-major layout: [conv_channels, time, n_seqs] (channels contiguous).
     // qkv_mixed already arrives channels-major as [conv_channels, n_tokens, n_seqs],
