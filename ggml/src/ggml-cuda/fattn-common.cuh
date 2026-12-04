@@ -45,6 +45,17 @@ typedef void (* fattn_kernel_t)(
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
 
+// Tile/vec kernel grid: y = parallel blocks, z = heads x sequences; RDNA4_M swaps y and z, see launch_fattn.
+#ifdef RDNA4_M
+static __device__ __forceinline__ uint32_t fattn_parallel_block_idx() { return blockIdx.z; }
+static __device__ __forceinline__ uint32_t fattn_parallel_blocks()    { return gridDim.z;  }
+static __device__ __forceinline__ uint32_t fattn_head_seq_idx()       { return blockIdx.y; }
+#else
+static __device__ __forceinline__ uint32_t fattn_parallel_block_idx() { return blockIdx.y; }
+static __device__ __forceinline__ uint32_t fattn_parallel_blocks()    { return gridDim.y;  }
+static __device__ __forceinline__ uint32_t fattn_head_seq_idx()       { return blockIdx.z; }
+#endif // RDNA4_M
+
 struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t K;
     uintptr_t V;
@@ -1276,9 +1287,13 @@ void launch_fattn(
             }
         }
 
+        // RDNA4_M: heads first so that the blocks of a wave read all heads of the same KV cache rows.
+        const bool heads_first = GGML_CUDA_CC_IS_RDNA4_M(cc);
+        const int  ntiles_z    = ntiles_z_gqa*K->ne[2]*Q->ne[3];
+
         blocks_num.x = ntiles_x;
-        blocks_num.y = parallel_blocks;
-        blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
+        blocks_num.y = heads_first ? ntiles_z        : parallel_blocks;
+        blocks_num.z = heads_first ? parallel_blocks : ntiles_z;
 
         if (parallel_blocks > 1) {
             dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
