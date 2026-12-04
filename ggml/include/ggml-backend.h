@@ -384,6 +384,12 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
+    // The graphs reserved from now on replace those reserved before: what a backend prepared for those (code compiled
+    // ahead of their first run) is not needed
+    GGML_API void                 ggml_backend_sched_begin_reservation(ggml_backend_sched_t sched);
+    // The graphs reserved since are those that will run: a backend may prepare them now (compile them)
+    GGML_API void                 ggml_backend_sched_end_reservation(ggml_backend_sched_t sched);
+
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 

@@ -3,7 +3,7 @@
 //
 // environment: GGML_HIP_HIPEP=0 turns it off; HIPEP_BACKEND_WAIT=1 compiles on the calling thread;
 // HIPEP_BACKEND_LOG=1 says what each run ran by; HIPEP_BACKEND_PROFILE=1 says where the time went;
-// HIPEP_BACKEND_PRECOMPILE=0 compiles at the first step, not when the context is made;
+// HIPEP_BACKEND_PRECOMPILE=0 compiles each split when it first runs, not the reserved graphs' at the first step;
 // GGML_HIP_HIPEP_MIN_COVERAGE (0.9) and GGML_HIP_HIPEP_MAX_RUNS (8; 0: any) leave a split ggml-hip runs whole when
 // the library takes less of its nodes, or would cut it into more runs.
 // the library's own: HIPEP_BACKEND_CACHE, HIPEP_BACKEND_OPS, HIPEP_BACKEND_COMPILE=0.
@@ -120,10 +120,21 @@ struct hipep_profile {
     double  seconds = 0;
 };
 
+// a split of a graph reserved before the backend computed anything, to be compiled when it first does: its
+// description, its tensors' names copied (the next reserve builds its graph anew)
+struct hipep_reserved {
+    hipep_split_tensors      tensors;
+    std::vector<std::string> names;
+};
+
 // a ggml-hip backend's
 struct hipep_state {
     int                 device = 0;
     hipep_backend_ctx * sdk    = nullptr;
+
+    // the reserved splits not compiled yet, and the reservation they belong to
+    std::vector<hipep_reserved> reserved;
+    uint64_t                    reservation = 0;
 
     std::unordered_map<const ggml_cgraph *, hipep_memo> memos;
 
@@ -351,26 +362,85 @@ static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, con
     return segments;
 }
 
-// a graph only split - a probe of where a fused op goes - never runs: its splits are not compiled
+// the splits of the graphs reserved last are compiled when the reservation is complete
+// (ggml_backend_sched_end_reservation), or else when the backend first computes: a context whose graphs change after
+// it was made (an output asked for) reserves them again, and what it reserved before never runs. a graph only split -
+// a probe of where a fused op goes - never runs either: its splits are not kept
+static void hipep_compile_reserved(hipep_state * s);
+
 void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
                                 const ggml_backend_graph_optimize_params * params) {
-    if (!hipep_opts().enabled || !hipep_opts().precompile || (params != nullptr && params->split_only)) {
+    if (!hipep_opts().enabled || !hipep_opts().precompile || params == nullptr || params->split_only ||
+        !(params->reserve || params->prepare)) {
         return;
     }
     hipep_state * s = hipep_state_of(device, state);
-    if (s->splits > 0 || s->sdk == nullptr) {
+    if (s->sdk == nullptr) {
+        return;
+    }
+    if (params->reservation != s->reservation) {
+        s->reserved.clear();
+        s->reservation = params->reservation;
+    }
+    if (params->prepare) {
+        hipep_compile_reserved(s);
         return;
     }
     for (const hipep_segment & segment : hipep_segments_of(s->sdk, *cgraph)) {
         if (!segment.compiled || segment.failed) {
             continue;
         }
-        const hipep_backend_split_desc desc   = segment.tensors.desc();
-        int                            status = HIPEP_BACKEND_STATUS_NOT_COMPILED;
-        if (hipep_backend_find(s->sdk, &desc, &status) == nullptr && status == HIPEP_BACKEND_STATUS_NOT_COMPILED) {
-            hipep_backend_compile(s->sdk, &desc, /*wait=*/true, nullptr);
+        hipep_reserved reserved;
+        reserved.tensors.tensors = segment.tensors.tensors;
+        reserved.names.reserve(reserved.tensors.tensors.size());
+        for (const hipep_backend_tensor_desc & tensor : reserved.tensors.tensors) {
+            reserved.names.emplace_back(tensor.name != nullptr ? tensor.name : "");
         }
+        for (size_t i = 0; i < reserved.names.size(); ++i) {
+            reserved.tensors.tensors[i].name = reserved.names[i].c_str();
+        }
+        s->reserved.push_back(std::move(reserved));
     }
+}
+
+// says what takes the time: a split's code is compiled - seconds -, or loaded from the cache of an earlier run
+static void hipep_compile_reserved(hipep_state * s) {
+    if (s->reserved.empty()) {
+        return;
+    }
+    using clock       = std::chrono::steady_clock;
+    const auto since  = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+    const auto start  = clock::now();
+    int        made   = 0;
+    int        loaded = 0;
+    fprintf(stderr, "ggml-hip/hip-ep: device %d: preparing the code of the reserved graphs (compiled once, loaded from "
+                    "the cache after) ...\n", s->device);
+    for (const hipep_reserved & reserved : s->reserved) {
+        const hipep_backend_split_desc desc   = reserved.tensors.desc();
+        int                            status = HIPEP_BACKEND_STATUS_NOT_COMPILED;
+        const auto                     one    = clock::now();
+        if (hipep_backend_find(s->sdk, &desc, &status) != nullptr) {
+            // in memory already, or loaded now
+            if (since(one) > 0.05) {
+                fprintf(stderr, "ggml-hip/hip-ep: device %d:   a split of %zu tensors loaded in %.1f s\n", s->device,
+                        desc.n_tensors, since(one));
+                ++loaded;
+            }
+            continue;
+        }
+        if (status != HIPEP_BACKEND_STATUS_NOT_COMPILED) {
+            continue;
+        }
+        fprintf(stderr, "ggml-hip/hip-ep: device %d:   compiling a split of %zu tensors ...\n", s->device,
+                desc.n_tensors);
+        const bool ready = hipep_backend_compile(s->sdk, &desc, /*wait=*/true, &status) != nullptr;
+        fprintf(stderr, "ggml-hip/hip-ep: device %d:   %s in %.1f s\n", s->device, ready ? "compiled" : "not compiled",
+                since(one));
+        ++made;
+    }
+    fprintf(stderr, "ggml-hip/hip-ep: device %d: ready in %.1f s (%d compiled, %d loaded)\n", s->device, since(start),
+            made, loaded);
+    s->reserved.clear();
 }
 
 // one compiled run, by its code: false when there is none (yet) or it failed
@@ -380,8 +450,18 @@ static bool hipep_run_compiled(hipep_state * s, hipep_segment & segment, void * 
         int                            status = HIPEP_BACKEND_STATUS_NOT_COMPILED;
         segment.code                          = hipep_backend_find(s->sdk, &desc, &status);
         if (segment.code == nullptr && status == HIPEP_BACKEND_STATUS_NOT_COMPILED && !segment.asked) {
-            segment.code  = hipep_backend_compile(s->sdk, &desc, hipep_opts().wait, &status);
-            segment.asked = true;
+            // a split of a shape no reserved graph had: say so, as compiling it takes seconds
+            fprintf(stderr, "ggml-hip/hip-ep: device %d: compiling a split of %zu tensors%s ...\n", s->device,
+                    desc.n_tensors, hipep_opts().wait ? "" : " in the background (ggml-hip runs it meanwhile)");
+            using clock                   = std::chrono::steady_clock;
+            const clock::time_point start = clock::now();
+            segment.code                  = hipep_backend_compile(s->sdk, &desc, hipep_opts().wait, &status);
+            segment.asked                 = true;
+            if (hipep_opts().wait) {
+                fprintf(stderr, "ggml-hip/hip-ep: device %d: %s in %.1f s\n", s->device,
+                        segment.code != nullptr ? "ready" : "not compiled",
+                        std::chrono::duration<double>(clock::now() - start).count());
+            }
         }
         if (segment.code == nullptr) {
             segment.failed = status == HIPEP_BACKEND_STATUS_REFUSED || status == HIPEP_BACKEND_STATUS_INVALID;
@@ -426,6 +506,9 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
     hipep_state * s = hipep_state_of(device, state);
     if (s->sdk == nullptr) {
         return false;
+    }
+    if (s->splits == 0 && !s->reserved.empty()) {
+        hipep_compile_reserved(s);
     }
     clock::time_point      start       = clock::now();
     std::vector<uintptr_t> fingerprint = hipep_fingerprint(*cgraph);

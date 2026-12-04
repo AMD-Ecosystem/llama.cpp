@@ -128,6 +128,12 @@ extern "C" {
         // the graph is only split - which backend takes what, as a probe of a fused op's support asks -, and will
         // not be allocated or computed
         bool split_only;
+        // the reservation it belongs to (ggml_backend_sched_begin_reservation): a later one replaces it
+        uint64_t reservation;
+        // the graph is reserved: allocated, not computed
+        bool reserve;
+        // no graph: the reservation is complete (ggml_backend_sched_end_reservation), what it reserved is what runs
+        bool prepare;
     };
 
     // whether the backends of a registry read GGML_TENSOR_FLAG_SPLIT_OUTPUT, which the scheduler then sets
