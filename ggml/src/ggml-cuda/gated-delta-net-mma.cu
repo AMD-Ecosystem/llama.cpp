@@ -1,4 +1,8 @@
 #include "gated-delta-net-mma.cuh"
+#include "hip-rdna4m-config.cuh"
+#if GGML_HIP_RDNA4M_GDN_MMA
+#include "gated-delta-net-mma-rdna4m.cuh"
+#endif
 #include "mma.cuh"
 
 #include <climits>
@@ -489,6 +493,11 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
     if (!a.state_out) {
         return false;
     }
+#if GGML_HIP_RDNA4M_GDN_MMA
+    if (ggml_hip_rdna4m_gdn::try_launch(device, a, stream)) {
+        return true;
+    }
+#endif
     const auto path = select_gdn_mma_path(device, a);
     if (path == gdn_path::ar) {
         return false;
