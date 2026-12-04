@@ -4924,6 +4924,65 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 };
 
+// GGML_OP_CONCAT + GGML_OP_SSM_CONV (+ optional BIAS + SILU) dual-pointer fusion
+struct test_ssm_conv_concat_fusion : public test_case {
+    const int64_t d_conv;
+    const int64_t d_inner;
+    const int64_t n_t;
+    const int64_t n_seqs;
+    const bool    transposed_x;
+    const bool    fuse_bias;
+    const bool    fuse_silu;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_CONCAT_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR7(d_conv, d_inner, n_t, n_seqs, transposed_x, fuse_bias, fuse_silu);
+    }
+
+    test_ssm_conv_concat_fusion(int64_t d_conv, int64_t d_inner, int64_t n_t, int64_t n_seqs,
+                                bool transposed_x, bool fuse_bias, bool fuse_silu)
+        : d_conv(d_conv), d_inner(d_inner), n_t(n_t), n_seqs(n_seqs),
+          transposed_x(transposed_x), fuse_bias(fuse_bias), fuse_silu(fuse_silu) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * s_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1, d_inner, n_seqs);
+        ggml_set_name(s_in, "s_in");
+
+        ggml_tensor * x_in = nullptr;
+        if (transposed_x) {
+            ggml_tensor * qkv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_seqs);
+            ggml_set_name(qkv, "qkv");
+            x_in = ggml_transpose(ctx, qkv);
+        } else {
+            x_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_t, d_inner, n_seqs);
+            ggml_set_name(x_in, "x_in");
+        }
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * conv_in = ggml_concat(ctx, s_in, x_in, 0);
+        ggml_tensor * out     = ggml_ssm_conv(ctx, conv_in, w);
+
+        if (fuse_bias && fuse_silu) {
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_inner);
+            ggml_set_name(bias, "bias");
+            out = ggml_add(ctx, out, bias);
+        }
+        if (fuse_silu) {
+            out = ggml_silu(ctx, out);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SSM_SCAN
 struct test_ssm_scan : public test_case {
     const ggml_type type;
@@ -11877,6 +11936,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}, fuse_bias));
                 test_cases.emplace_back(new test_ssm_conv_bias_silu(
                     GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}, fuse_bias));
+            }
+        }
+    }
+
+    for (int64_t d_conv : {2, 3, 4, 7}) {
+        for (int64_t n_t : {1, 5, 64, 147}) {
+            for (bool transposed_x : {false, true}) {
+                test_cases.emplace_back(new test_ssm_conv_concat_fusion(d_conv, 1024, n_t, 1, transposed_x, false, false));
+                test_cases.emplace_back(new test_ssm_conv_concat_fusion(d_conv, 1024, n_t, 2, transposed_x, false, true));
+                test_cases.emplace_back(new test_ssm_conv_concat_fusion(d_conv, 2048, n_t, 1, transposed_x, true,  true));
             }
         }
     }

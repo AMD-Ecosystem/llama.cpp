@@ -2,6 +2,10 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "hip-rdna4m-config.cuh"
+#if GGML_HIP_RDNA4M_MMQ
+#include "mmq-rdna4m.cuh"
+#endif
 
 #include <cstdint>
 
@@ -171,26 +175,6 @@ void ggml_cuda_mul_mat_q(
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL that applies the weight scale to the MUL_MAT.
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
-    ggml_cuda_mm_fusion_args_device fusion_device = {};
-    if (fusion) {
-        GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
-        // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
-        for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
-            GGML_ASSERT(!scale || (src0->type == GGML_TYPE_NVFP4 && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
-                ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
-        }
-        if (gate) {
-            GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
-            GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
-            fusion_device.gate       = gate->data;
-            fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
-            fusion_device.glu_op     = fusion->glu_op;
-            fusion_device.glu_limit  = fusion->glu_limit;
-        } else {
-            GGML_ASSERT(!fusion->gate_scale && fusion->x_scale);
-        }
-        fusion_device.x_scale = fusion->x_scale ? fusion->x_scale->data : nullptr;
-    }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -224,6 +208,33 @@ void ggml_cuda_mul_mat_q(
                 CUDA_CHECK(cudaMemsetAsync((char *) t->data + size_data, 0, size_alloc - size_data, stream));
             }
         }
+    }
+
+#if GGML_HIP_RDNA4M_MMQ
+    if (ggml_cuda_try_mul_mat_q_rdna4m(ctx, src0, src1, ids, dst, fusion, cc)) {
+        return;
+    }
+#endif
+
+    ggml_cuda_mm_fusion_args_device fusion_device = {};
+    if (fusion) {
+        GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
+        // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
+        for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
+            GGML_ASSERT(!scale || (src0->type == GGML_TYPE_NVFP4 && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+                ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
+        }
+        if (gate) {
+            GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
+            GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
+            fusion_device.gate       = gate->data;
+            fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
+            fusion_device.glu_op     = fusion->glu_op;
+            fusion_device.glu_limit  = fusion->glu_limit;
+        } else {
+            GGML_ASSERT(!fusion->gate_scale && fusion->x_scale);
+        }
+        fusion_device.x_scale = fusion->x_scale ? fusion->x_scale->data : nullptr;
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -497,6 +508,11 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                 case GGML_TYPE_Q2_K:
                     return ne11 <= 128;
                 case GGML_TYPE_Q6_K:
+#if GGML_HIP_RDNA4M_MMQ
+                    if (ggml_hip_rdna4m_mmq_arch_enabled(cc) && ggml_hip_rdna4m_q6k_enabled()) {
+                        return true;
+                    }
+#endif
                     return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                 case GGML_TYPE_IQ2_XS:
                 case GGML_TYPE_IQ2_S:
@@ -531,6 +547,14 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     const int    cc    = ggml_cuda_info().devices[device].cc;
     const int    nsm   = ggml_cuda_info().devices[device].nsm;
     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
+
+#if GGML_HIP_RDNA4M_MMQ
+    if (ggml_hip_rdna4m_mmq_arch_enabled(cc) && ggml_hip_rdna4m_fuse_enabled() &&
+        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+         (type == GGML_TYPE_Q6_K && ggml_hip_rdna4m_q6k_enabled())) && ncols >= 16) {
+        return true;
+    }
+#endif
 
     // Same tile width as ggml_cuda_mul_mat_q; the fused kernel has no fallback and writes I/2 output rows per tile.
     const bool      fallback  = false;
