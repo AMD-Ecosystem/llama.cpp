@@ -289,7 +289,7 @@ static __global__ void ssm_conv_step_f32(const float * __restrict__ cache, const
     if (c >= n_channels) {
         return;
     }
-    const float * state = cache + rows[0]*row_stride + (int64_t) c*(d_conv - 1);
+    const float * state = cache + (rows ? rows[0] : 0)*row_stride + (int64_t) c*(d_conv - 1);
 
     float xw[d_conv];
 #pragma unroll
@@ -374,10 +374,15 @@ void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tens
         has_norm = true;
     }
 
+    // in place in the cache when the GET_ROWS was skipped (its data then holds the row index), else its gathered copy
+    const bool      in_place   = ctx.state_rows_inplace.count(state_rows) != 0;
+    const float *   cache      = (const float *) (in_place ? state_rows->src[0]->data : state_rows->data);
+    const int32_t * rows       = in_place ? (const int32_t *) state_rows->data : nullptr;
+    const int64_t   row_stride = (in_place ? state_rows->src[0]->nb[1] : state_rows->nb[1]) / sizeof(float);
+
     auto kernel = has_norm ? ssm_conv_step_f32<4, true> : ssm_conv_step_f32<4, false>;
     kernel<<<(n_channels + threads - 1) / threads, threads, 0, ctx.stream()>>>(
-        (const float *) state_rows->src[0]->data, (const int32_t *) state_rows->src[1]->data,
-        state_rows->src[0]->nb[1] / sizeof(float), (const float *) x->data, (const float *) conv_w->data, nullptr,
+        cache, rows, row_stride, (const float *) x->data, (const float *) conv_w->data, nullptr,
         (float *) state_out->data, (float *) dst->data, n_channels, args);
 }
 
@@ -395,7 +400,7 @@ static __global__ void ssm_conv_steps_f32(const float * __restrict__ cache, cons
     const bool valid = c < n_channels;
 
     // the cache rows to read and write, before the first write
-    const int32_t row = rows[0];
+    const int32_t row = rows ? rows[0] : 0;
     int32_t slot[8];
 #pragma unroll
     for (int t = 0; t < 8; ++t) {
@@ -504,10 +509,15 @@ void ggml_cuda_op_ssm_conv_steps(ggml_backend_cuda_context & ctx, const ggml_ten
         has_norm = true;
     }
 
+    // in place in the cache when the GET_ROWS was skipped (its data then holds the row index), else its gathered copy
+    const bool      in_place   = ctx.state_rows_inplace.count(state_rows) != 0;
+    const float *   cache      = (const float *) (in_place ? state_rows->src[0]->data : state_rows->data);
+    const int32_t * rows       = in_place ? (const int32_t *) state_rows->data : nullptr;
+    const int64_t   row_stride = (in_place ? state_rows->src[0]->nb[1] : state_rows->nb[1]) / sizeof(float);
+
     auto kernel = has_norm ? ssm_conv_steps_f32<4, true> : ssm_conv_steps_f32<4, false>;
     kernel<<<(n_channels + threads - 1) / threads, threads, 0, ctx.stream()>>>(
-        (const float *) state_rows->src[0]->data, (const int32_t *) state_rows->src[1]->data,
-        state_rows->src[0]->nb[1] / sizeof(float), (const float *) x->data, (const float *) conv_w->data,
+        cache, rows, row_stride, (const float *) x->data, (const float *) conv_w->data,
         (float *) set_rows->data, (const int32_t *) set_rows->src[1]->data, set_rows->nb[1] / sizeof(float),
         set_rows->nb[2] / sizeof(float), (float *) dst->data, n_channels, n_tokens, args);
 }

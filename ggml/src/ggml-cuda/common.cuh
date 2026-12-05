@@ -30,6 +30,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <unordered_set>
 
 #if defined(GGML_USE_HIP)
 #include "vendors/hip.h"
@@ -1455,6 +1456,9 @@ struct ggml_backend_cuda_context {
     // the CONCAT and SET_ROWS nodes of a multi-token convolution step computed at the SET_ROWS, see
     // ggml_cuda_conv_steps_skip
     int                 conv_steps_cat      = -1;
+    // the GET_ROWS nodes of the graph being evaluated whose gathered copy nothing reads: they hold the row index in
+    // their data instead, where the readers that take the state in place in the cache find it
+    std::unordered_set<const ggml_tensor *> state_rows_inplace;
     int                 conv_steps_set_rows = -1;
     const ggml_tensor * conv_norm_done[2] = { nullptr, nullptr };
 

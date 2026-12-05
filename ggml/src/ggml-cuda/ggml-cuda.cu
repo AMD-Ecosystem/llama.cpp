@@ -7027,6 +7027,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             cuda_ctx->moe_down_node  = nullptr;
             cuda_ctx->conv_done_node = nullptr;
             cuda_ctx->conv_steps_cat = -1;
+            cuda_ctx->state_rows_inplace.clear();
             cuda_ctx->conv_steps_set_rows = -1;
             cuda_ctx->conv_norm_done[0] = nullptr;
             cuda_ctx->conv_norm_done[1] = nullptr;
@@ -7083,6 +7084,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (ggml_cuda_gdn_state_rows_unused(cgraph, i) || ggml_cuda_conv_state_rows_unused(cgraph, i)) {
+                    // the reader takes the state in place, but the index tensor may be reused by the nodes after
+                    // this one, its only reader in the graph: the index goes into the unread copy instead
+                    GGML_ASSERT(node->src[1]->type == GGML_TYPE_I32);
+                    CUDA_CHECK(cudaMemcpyAsync(node->data, node->src[1]->data, sizeof(int32_t), cudaMemcpyDeviceToDevice,
+                        cuda_ctx->stream()));
+                    cuda_ctx->state_rows_inplace.insert(node);
                     continue;
                 }
 
