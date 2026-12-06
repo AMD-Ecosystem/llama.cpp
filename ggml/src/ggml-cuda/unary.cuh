@@ -109,6 +109,12 @@ void ggml_cuda_op_unary_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * u
 void ggml_cuda_op_gdn_alpha_beta(ggml_backend_cuda_context & ctx, const ggml_tensor * alpha_mm, const ggml_tensor * dt,
                                  const ggml_tensor * a, ggml_tensor * gate, const ggml_tensor * beta_mm, ggml_tensor * beta);
 
+// gate = softplus(alpha + dt)*a and beta = sigmoid(beta_in) in one kernel, alpha and beta_in views of one product with
+// a row per token
+void ggml_cuda_op_gdn_alpha_beta_views(ggml_backend_cuda_context & ctx, const ggml_tensor * alpha, const ggml_tensor * dt,
+                                       const ggml_tensor * a, ggml_tensor * gate, const ggml_tensor * beta_in,
+                                       ggml_tensor * beta);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {

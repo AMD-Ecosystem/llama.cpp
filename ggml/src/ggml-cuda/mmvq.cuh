@@ -19,9 +19,11 @@ void ggml_cuda_mul_mat_vec_q_hc_pre(ggml_backend_cuda_context & ctx, const ggml_
                                     const float * src1_copy, ggml_tensor * hc_pre, bool write_q8_1,
                                     const ggml_tensor * inject = nullptr, float * inject_dst = nullptr);
 
-// unary_node = silu(scale_node(src0 x src1)) for one token in one kernel, also written to dst_copy if not nullptr
+// unary_node = silu(scale_node(src0 x src1)) for one token in one kernel, also written to dst_copy if not nullptr; with
+// scaled, scale_node(src0 x src1) is written there too and unary_node is the SiLU of its leading rows
 void ggml_cuda_mul_mat_vec_q_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                                        const ggml_tensor * scale_node, ggml_tensor * unary_node, float * dst_copy);
+                                        const ggml_tensor * scale_node, ggml_tensor * unary_node, float * dst_copy,
+                                        ggml_tensor * scaled);
 
 // the size of ggml_backend_cuda_context::moe_glu_counter: one counter per group of 32 rows of each expert
 #define GGML_CUDA_MOE_GLU_COUNTERS 4096

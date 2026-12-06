@@ -877,14 +877,20 @@ static bool ggml_cuda_ranges_overlap(const ggml_tensor * a, const ggml_tensor * 
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
+// the post weights before the gate: the input of SCALE -> SIGMOID -> SCALE, or of SIGMOID -> SCALE
+static const ggml_tensor * hc_post_gate_input(const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+    return gate_scale_in != nullptr ? gate_scale_in->src[0] : gate_scale_out->src[0]->src[0];
+}
+
 bool ggml_cuda_hc_post_rms_norm_supported(const ggml_tensor * post, const ggml_tensor * gate_scale_in,
-                                          const float * post_data, const ggml_tensor * rms, const ggml_tensor * mul) {
-    if (gate_scale_in == nullptr || post->src[3] != nullptr || rms->src[0] != post) {
+                                          const ggml_tensor * gate_scale_out, const float * post_data,
+                                          const ggml_tensor * rms, const ggml_tensor * mul) {
+    if (gate_scale_out == nullptr || post->src[3] != nullptr || rms->src[0] != post) {
         return false;
     }
     const ggml_tensor * x        = post->src[0];
     const ggml_tensor * residual = post->src[1];
-    const ggml_tensor * p        = gate_scale_in->src[0];
+    const ggml_tensor * p        = hc_post_gate_input(gate_scale_in, gate_scale_out);
     const ggml_tensor * mul_src  = mul->src[0] == rms ? mul->src[1] : mul->src[0];
     const int64_t ncols = post->ne[0];
     const int64_t hc    = residual->ne[1];
@@ -906,7 +912,7 @@ bool ggml_cuda_hc_post_rms_norm_supported(const ggml_tensor * post, const ggml_t
     }
     // the configuration rms_norm_f32_dispatch picks for the RMS_NORM + MUL fusion with the q8_1 copy
     const int64_t n4 = ncols / 4;
-    if (ncols % MATRIX_ROW_PADDING != 0 || n4 <= 512 || n4 > 1024 || ((uintptr_t) mul->data & 15) != 0 ||
+    if (ncols % MATRIX_ROW_PADDING != 0 || n4 <= 256 || n4 > 1024 || ((uintptr_t) mul->data & 15) != 0 ||
             !ggml_cuda_is_aligned(post, 16) || !ggml_cuda_is_aligned(mul_src, 16) || !ggml_cuda_is_aligned(x, 16) ||
             !ggml_cuda_is_aligned(residual, 16) || x->nb[1] % 16 != 0) {
         return false;
@@ -925,7 +931,7 @@ void ggml_cuda_op_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor 
                                    block_q8_1 * q8_1) {
     const ggml_tensor * x        = post->src[0];
     const ggml_tensor * residual = post->src[1];
-    const ggml_tensor * p        = gate_scale_in->src[0];
+    const ggml_tensor * p        = hc_post_gate_input(gate_scale_in, gate_scale_out);
     const ggml_tensor * mul_src  = mul->src[0] == rms ? mul->src[1] : mul->src[0];
 
     float eps = 0.0f;
@@ -935,14 +941,76 @@ void ggml_cuda_op_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int64_t hc    = residual->ne[1];
 
     const int64_t mul_stride_row = mul_src->ne[1] == 1 ? 0 : mul_src->nb[1] / sizeof(float);
-    constexpr int block_size = 1024;
     const int64_t nt             = x->ne[1];
-    hc_post_rms_norm_f32<block_size><<<hc*nt, block_size, (block_size/WARP_SIZE)*sizeof(float), ctx.stream()>>>(
+    const float   gate_in        = gate_scale_in != nullptr ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
+    // the block size of rms_norm_f32_dispatch, see ggml_cuda_hc_post_rms_norm_supported
+    const int     block_size     = ncols/4 > 512 ? 1024 : 512;
+    auto kernel = block_size == 1024 ? hc_post_rms_norm_f32<1024> : hc_post_rms_norm_f32<512>;
+    kernel<<<hc*nt, block_size, (block_size/WARP_SIZE)*sizeof(float), ctx.stream()>>>(
         (const float *) x->data, (const float *) residual->data, post_data ? post_data : (const float *) p->data,
         (float *) post->data, (float *) mul->data, (const float *) mul_src->data, q8_1, ncols, hc,
         x->nb[1] / sizeof(float), residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
         p->nb[0] / sizeof(float), p->nb[1] / sizeof(float), post->nb[1] / sizeof(float), post->nb[2] / sizeof(float),
-        mul_stride_row, ggml_get_op_params_f32(gate_scale_in, 0), ggml_get_op_params_f32(gate_scale_out, 0), eps);
+        mul_stride_row, gate_in, ggml_get_op_params_f32(gate_scale_out, 0), eps);
+}
+
+// as op_sigmoid in unary.cu
+static __device__ __forceinline__ float rms_norm_gate_sigmoid(const float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+// The RMS norm of a row of 128 values times mul, gated: dst = sigmoid(z)*n, with MMVQ's q8_1 copy. Block row (one warp)
+// normalizes row row = t*nh + h, at h*sx1 + t*sx2 in x, as rms_norm_f32<WARP_SIZE, 1, true, true> does, and gates it
+// with z (at h*sz1 + t*sz2) as unary_gated_op_q8_1_kernel does.
+static __global__ void rms_norm_gate_f32(
+        const float * x, const float * mul, const float * z, float * dst, block_q8_1 * q8_1, const int nh,
+        const int64_t sx1, const int64_t sx2, const int64_t sz1, const int64_t sz2, const float eps) {
+    constexpr int ncols = 128;
+    const int row = blockIdx.x;
+    const int h   = row % nh;
+    const int t   = row / nh;
+    const int tid = threadIdx.x;
+
+    __shared__ float s_sum[1];
+
+    const float4 xs = ((const float4 *) (x + h*sx1 + t*sx2))[tid];
+    float tmp = 0.0f;
+    tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    tmp = block_reduce<block_reduce_method::SUM, WARP_SIZE>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+    const float4 m = ((const float4 *) mul)[tid];
+    r.x *= m.x;
+    r.y *= m.y;
+    r.z *= m.z;
+    r.w *= m.w;
+
+    const float4 zs = ((const float4 *) (z + h*sz1 + t*sz2))[tid];
+    float4 v;
+    v.x = rms_norm_gate_sigmoid(zs.x) * r.x;
+    v.y = rms_norm_gate_sigmoid(zs.y) * r.y;
+    v.z = rms_norm_gate_sigmoid(zs.z) * r.z;
+    v.w = rms_norm_gate_sigmoid(zs.w) * r.w;
+    ((float4 *) (dst + (int64_t) row*ncols))[tid] = v;
+    if (q8_1) {
+        rms_norm_store_q8_1(q8_1 + row*(ncols/QK8_1), tid, v);
+    }
+}
+
+void ggml_cuda_op_rms_norm_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul_node,
+                                const ggml_tensor * z, ggml_tensor * dst, block_q8_1 * q8_1) {
+    const ggml_tensor * x = rms->src[0];
+    const ggml_tensor * w = mul_node->src[0] == rms ? mul_node->src[1] : mul_node->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    const int nh    = x->ne[1];
+    const int nrows = nh*x->ne[2];
+    rms_norm_gate_f32<<<nrows, WARP_SIZE, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) w->data, (const float *) z->data, (float *) dst->data, q8_1, nh,
+        x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), z->nb[1] / sizeof(float), z->nb[2] / sizeof(float), eps);
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,

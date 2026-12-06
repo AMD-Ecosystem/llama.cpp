@@ -1852,13 +1852,14 @@ static const char * ggml_cuda_mmvq_src1_q8_1(ggml_backend_cuda_context & ctx, co
 }
 
 // silu(s*(row . y) + b), the MMVQ product for one token followed by SCALE -> SILU, block row summing row with nw warps,
-// each over every nw-th step of mul_mat_vec_q with one warp per row
+// each over every nw-th step of mul_mat_vec_q with one warp per row. With dst_scaled, s*(row . y) + b goes there too,
+// and only the first nrows_silu rows get their SiLU.
 template <ggml_type type, int nw, int ncols>
 __launch_bounds__(QK8_1*nw, 1)
 static __global__ void mul_mat_vec_q_scale_silu(
         const void * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
-        float * __restrict__ dst_copy, const int ncols_x, const int stride_row_x, const int stride_col_y,
-        const int nrows_dst, const float s, const float b) {
+        float * __restrict__ dst_copy, float * __restrict__ dst_scaled, const int ncols_x, const int stride_row_x,
+        const int stride_col_y, const int nrows_dst, const int nrows_silu, const float s, const float b) {
     constexpr int qk              = ggml_cuda_type_traits<type>::qk;
     constexpr int qi              = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr             = get_vdr_mmvq(type);
@@ -1914,17 +1915,24 @@ static __global__ void mul_mat_vec_q_scale_silu(
     if (tid == 0) {
 #pragma unroll
         for (int c = 0; c < ncols; ++c) {
-            const float v = ggml_cuda_op_silu_single(s * tmp[c] + b);
-            dst[c*nrows_dst + row] = v;
-            if (dst_copy != nullptr) {
-                dst_copy[c*nrows_dst + row] = v;
+            const float v = s * tmp[c] + b;
+            if (dst_scaled != nullptr) {
+                dst_scaled[c*nrows_dst + row] = v;
+            }
+            if (row < nrows_silu) {
+                const float a = ggml_cuda_op_silu_single(v);
+                dst[c*nrows_silu + row] = a;
+                if (dst_copy != nullptr) {
+                    dst_copy[c*nrows_silu + row] = a;
+                }
             }
         }
     }
 }
 
 void ggml_cuda_mul_mat_vec_q_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                                        const ggml_tensor * scale_node, ggml_tensor * unary_node, float * dst_copy) {
+                                        const ggml_tensor * scale_node, ggml_tensor * unary_node, float * dst_copy,
+                                        ggml_tensor * scaled) {
     ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
     const char * src1_q8_1 = ggml_cuda_mmvq_src1_q8_1(ctx, src1, src1_q8_1_pool);
 
@@ -1934,16 +1942,29 @@ void ggml_cuda_mul_mat_vec_q_scale_silu(ggml_backend_cuda_context & ctx, const g
     memcpy(&b, (const float *) scale_node->op_params + 1, sizeof(float));
 
     ctx.q8_1_cache.invalidate(unary_node);
+    if (scaled != nullptr) {
+        ctx.q8_1_cache.invalidate(scaled);
+    }
+    float *   dst_scaled = scaled != nullptr ? (float *) scaled->data : nullptr;
+    const int nrows_silu = unary_node->ne[0];
     switch (src0->type) {
         case GGML_TYPE_Q8_0: {
-            // 2 warps per row: the hc down rows are few (320) and long, one warp each leaves the memory system idle
+            // 2 warps per row: the hc down rows are few (320) and long, one warp each leaves the memory system idle.
+            // With the scaled product kept, one warp per row, so that it is summed as the separate MMVQ sums it
+            // (the RDNA3.5 parameters) and has the same values.
             const int ncols        = ggml_nrows(src1);
             const int stride_col_y = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING) / QK8_1;
+#define MMVQ_SCALE_SILU_LAUNCH(NW, NC) \
+            mul_mat_vec_q_scale_silu<GGML_TYPE_Q8_0, NW, NC><<<src0->ne[1], dim3(QK8_1, NW, 1), 0, ctx.stream()>>>( \
+                src0->data, (const block_q8_1 *) src1_q8_1, (float *) unary_node->data, dst_copy, dst_scaled, \
+                src0->ne[0], src0->nb[1] / ggml_type_size(src0->type), stride_col_y, src0->ne[1], nrows_silu, s, b)
 #define MMVQ_SCALE_SILU_CASE(NC) \
             case NC: \
-                mul_mat_vec_q_scale_silu<GGML_TYPE_Q8_0, 2, NC><<<src0->ne[1], dim3(QK8_1, 2, 1), 0, ctx.stream()>>>( \
-                    src0->data, (const block_q8_1 *) src1_q8_1, (float *) unary_node->data, dst_copy, src0->ne[0], \
-                    src0->nb[1] / ggml_type_size(src0->type), stride_col_y, src0->ne[1], s, b); \
+                if (dst_scaled != nullptr) { \
+                    MMVQ_SCALE_SILU_LAUNCH(1, NC); \
+                } else { \
+                    MMVQ_SCALE_SILU_LAUNCH(2, NC); \
+                } \
                 break;
             switch (ncols) {
                 MMVQ_SCALE_SILU_CASE(1)
@@ -1958,6 +1979,7 @@ void ggml_cuda_mul_mat_vec_q_scale_silu(ggml_backend_cuda_context & ctx, const g
                     GGML_ABORT("too many tokens for the fused MMVQ + scale + silu");
             }
 #undef MMVQ_SCALE_SILU_CASE
+#undef MMVQ_SCALE_SILU_LAUNCH
         } break;
         default:
             GGML_ABORT("unsupported type for the fused MMVQ + scale + silu");
@@ -2555,7 +2577,8 @@ void ggml_cuda_mul_mat_vec_q_moe_glu_shared(ggml_backend_cuda_context & ctx, con
 
 bool ggml_cuda_mmvq_moe_down_shared_supported(ggml_type type, ggml_type type_s) {
     return type_s == GGML_TYPE_Q8_0 && (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0 ||
-        type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_1);
+        type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+        type == GGML_TYPE_Q6_K);
 }
 
 // row . y for one row, as mul_mat_vec_q computes it with one warp per row and block
@@ -2817,6 +2840,9 @@ void ggml_cuda_mul_mat_vec_q_moe_down_shared(ggml_backend_cuda_context & ctx, co
     MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0)
     MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q4_0,   GGML_TYPE_Q8_0)
     MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q5_1,   GGML_TYPE_Q8_0)
+    MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q4_K,   GGML_TYPE_Q8_0)
+    MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q5_K,   GGML_TYPE_Q8_0)
+    MMVQ_MOE_DOWN_SHARED_CASE(GGML_TYPE_Q6_K,   GGML_TYPE_Q8_0)
 #undef MMVQ_MOE_DOWN_SHARED_CASE
     GGML_ABORT("unsupported types for the fused routed + shared expert down stage");
 }

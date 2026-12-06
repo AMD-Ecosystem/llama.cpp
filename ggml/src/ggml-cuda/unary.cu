@@ -1006,3 +1006,30 @@ void ggml_cuda_op_gdn_alpha_beta(ggml_backend_cuda_context & ctx, const ggml_ten
     }
 #undef GDN_ALPHA_BETA_CASE
 }
+
+// gate = softplus(alpha + dt)*a and beta = sigmoid(beta_in) per token, alpha and beta_in token t at t*stride, as the
+// separate ADD, the fused softplus + MUL and SIGMOID compute them
+static __global__ void gdn_alpha_beta_views_f32(
+        const float * __restrict__ alpha, const float * __restrict__ beta_in, const int64_t stride,
+        const float * __restrict__ dt, const float * __restrict__ a, float * __restrict__ gate, float * __restrict__ beta,
+        const int nrows, const int n) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int t   = i / nrows;
+    const int row = i % nrows;
+    const float biased = alpha[t*stride + row] + dt[row];
+    gate[i] = op_softplus(biased) * a[row];
+    beta[i] = op_sigmoid(beta_in[t*stride + row]);
+}
+
+void ggml_cuda_op_gdn_alpha_beta_views(ggml_backend_cuda_context & ctx, const ggml_tensor * alpha, const ggml_tensor * dt,
+                                       const ggml_tensor * a, ggml_tensor * gate, const ggml_tensor * beta_in,
+                                       ggml_tensor * beta) {
+    const int nrows = alpha->ne[0];
+    const int n     = nrows*alpha->ne[1];
+    gdn_alpha_beta_views_f32<<<(n + 255) / 256, 256, 0, ctx.stream()>>>(
+        (const float *) alpha->data, (const float *) beta_in->data, alpha->nb[1] / sizeof(float), (const float *) dt->data,
+        (const float *) a->data, (float *) gate->data, (float *) beta->data, nrows, n);
+}

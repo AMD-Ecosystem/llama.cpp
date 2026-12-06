@@ -392,7 +392,8 @@ void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tens
 // ssm_conv_step_f32, for each token, into norm.dst[k] + t*(norm.c1[k] - norm.c0[k]).
 template <int d_conv, bool has_norm>
 static __global__ void ssm_conv_steps_f32(const float * __restrict__ cache, const int32_t * __restrict__ rows,
-                                          const int64_t row_stride, const float * x, const float * __restrict__ w,
+                                          const int64_t row_stride, const float * x, const int64_t x_stride,
+                                          const float * __restrict__ w,
                                           float * __restrict__ slots_dst, const int32_t * __restrict__ slots,
                                           const int64_t slot_stride, const int64_t slot_channel_stride, float * dst,
                                           const int n_channels, const int n_tokens, const ssm_conv_step_norm norm) {
@@ -436,7 +437,7 @@ static __global__ void ssm_conv_steps_f32(const float * __restrict__ cache, cons
         float y = 0.0f;
         if (valid) {
             // x and dst may be the same memory: each element is read before it is written, by its thread only
-            const float xt = x[(int64_t) t*n_channels + c];
+            const float xt = x[(int64_t) t*x_stride + c];
             float sumf = 0.0f;
 #pragma unroll
             for (int j = 0; j < d_conv - 1; ++j) {
@@ -517,7 +518,7 @@ void ggml_cuda_op_ssm_conv_steps(ggml_backend_cuda_context & ctx, const ggml_ten
 
     auto kernel = has_norm ? ssm_conv_steps_f32<4, true> : ssm_conv_steps_f32<4, false>;
     kernel<<<(n_channels + threads - 1) / threads, threads, 0, ctx.stream()>>>(
-        cache, rows, row_stride, (const float *) x->data, (const float *) conv_w->data,
+        cache, rows, row_stride, (const float *) x->data, x->nb[1] / sizeof(float), (const float *) conv_w->data,
         (float *) set_rows->data, (const int32_t *) set_rows->src[1]->data, set_rows->nb[1] / sizeof(float),
         set_rows->nb[2] / sizeof(float), (float *) dst->data, n_channels, n_tokens, args);
 }
