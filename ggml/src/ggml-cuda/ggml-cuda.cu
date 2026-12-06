@@ -5777,6 +5777,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        // the dense gate/up products of a prompt batch (the shared expert) with their SWIGLU in one pass
+        ggml_tensor * glu  = cgraph->nodes[i + 2];
+        ggml_tensor * gate = glu->src[0] == node ? node : cgraph->nodes[i + 1];
+        ggml_tensor * up   = gate == node ? cgraph->nodes[i + 1] : node;
+        if (ggml_cuda_should_use_mmpf_glu(gate, up, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            cuda_ctx->q8_1_cache.invalidate(glu);
+            ggml_cuda_mul_mat_pf_glu(*cuda_ctx, gate, up, glu);
+            return 2;
+        }
+    }
+
     if (node->op == GGML_OP_RMS_NORM && cuda_ctx->stream_context().concurrent_events.empty()) {
         int mm_idx = -1;
         const ggml_tensor * norm_w = nullptr;

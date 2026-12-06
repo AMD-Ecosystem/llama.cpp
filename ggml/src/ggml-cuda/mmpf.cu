@@ -2,6 +2,7 @@
 #include "convert.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
+#include "vecdotq.cuh"
 
 #include <cstdlib>
 
@@ -98,6 +99,42 @@ template <> struct mmpf_w<GGML_TYPE_Q5_K> {
         for (int i = 0; i < 16; ++i) {
             const int q = ((qs[i] >> 4*(j % 2)) & 0xF) | (((qh[i] >> j) & 1) << 4);
             v[i] = (_Float16) (d*q - m);
+        }
+    }
+};
+
+template <> struct mmpf_w<GGML_TYPE_Q6_K> {
+    static __device__ __forceinline__ void load(const char * row, const int kb, const int part, mmpf_half16 & v) {
+        const block_q6_K * b = (const block_q6_K *) row + kb/8;
+        // the 32 values of kb are quarter g of the half n of the 256-value block: low or high nibbles of ql, bits 2g of qh
+        const int j = kb % 8, n = j/4, g = j % 4;
+        const float d = __half2float(b->d)*b->scales[8*n + 2*g + part];
+        const uint8_t * ql = b->ql + 64*n + 32*(g % 2) + 16*part;
+        const uint8_t * qh = b->qh + 32*n + 16*part;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int q = ((ql[i] >> 4*(g/2)) & 0xF) | (((qh[i] >> 2*g) & 3) << 4);
+            v[i] = (_Float16) (d*(q - 32));
+        }
+    }
+};
+
+template <> struct mmpf_w<GGML_TYPE_IQ4_XS> {
+    static __device__ __forceinline__ void load(const char * row, const int kb, const int part, mmpf_half16 & v) {
+        const block_iq4_xs * b = (const block_iq4_xs *) row + kb/8;
+        const int ib = kb % 8;
+        const int ls = ((b->scales_l[ib/2] >> 4*(ib % 2)) & 0xF) | (((b->scales_h >> 2*ib) & 3) << 4);
+        const float d = __half2float(b->d)*(ls - 32);
+        // the low nibbles of the 16 bytes of kb are its first 16 values, the high nibbles the others
+        const int * qs = (const int *) (b->qs + 16*ib);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int2 q = get_int_from_table_16(qs[i], kvalues_iq4nl);
+            const int  x = part ? q.y : q.x;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                v[4*i + l] = (_Float16) (d*(float) (int8_t) (x >> 8*l));
+            }
         }
     }
 };
@@ -560,7 +597,7 @@ static bool ggml_cuda_mmpf_enabled(const int cc) {
     return enabled && GGML_CUDA_CC_IS_RDNA3_5(cc);
 }
 
-// TEMP mmpf: LLAMA_MMPF_MASK bits 1 dense quantized, 2 dense F32, 4 experts, 8 HC down + inject, 16 expert GLU, 32 HC pre-mix
+// TEMP mmpf: LLAMA_MMPF_MASK bits 1 dense quantized, 2 dense F32, 4 experts, 8 HC down + inject, 16 GLU, 32 HC pre-mix
 static bool ggml_cuda_mmpf_part(const int bit) {
     static const int mask = [] {
         const char * e = getenv("LLAMA_MMPF_MASK");
@@ -575,6 +612,8 @@ static bool ggml_cuda_mmpf_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_XS:
             return true;
         default:
             return false;
@@ -640,8 +679,12 @@ static void ggml_cuda_mul_mat_pf_launch(const mmpf_args & p, const int bm, cudaS
 template <int EPI>
 static void ggml_cuda_mul_mat_pf_type(const ggml_type type, const mmpf_args & p, const int bm, cudaStream_t stream) {
     if constexpr (EPI == MMPF_EPI_HC_PRE) {
-        GGML_ASSERT(type == GGML_TYPE_Q8_0);
-        ggml_cuda_mul_mat_pf_launch<GGML_TYPE_Q8_0, EPI>(p, bm, stream);
+        switch (type) {
+            case GGML_TYPE_Q8_0: ggml_cuda_mul_mat_pf_launch<GGML_TYPE_Q8_0, EPI>(p, bm, stream); break;
+            case GGML_TYPE_Q6_K: ggml_cuda_mul_mat_pf_launch<GGML_TYPE_Q6_K, EPI>(p, bm, stream); break;
+            default:
+                GGML_ABORT("unsupported type");
+        }
     } else {
         switch (type) {
             case GGML_TYPE_F32:
@@ -654,6 +697,8 @@ static void ggml_cuda_mul_mat_pf_type(const ggml_type type, const mmpf_args & p,
             case GGML_TYPE_Q5_1: ggml_cuda_mul_mat_pf_launch<GGML_TYPE_Q5_1, EPI>(p, bm, stream); break;
             case GGML_TYPE_Q4_K: ggml_cuda_mul_mat_pf_launch<GGML_TYPE_Q4_K, EPI>(p, bm, stream); break;
             case GGML_TYPE_Q5_K: ggml_cuda_mul_mat_pf_launch<GGML_TYPE_Q5_K, EPI>(p, bm, stream); break;
+            case GGML_TYPE_Q6_K: ggml_cuda_mul_mat_pf_launch<GGML_TYPE_Q6_K, EPI>(p, bm, stream); break;
+            case GGML_TYPE_IQ4_XS: ggml_cuda_mul_mat_pf_launch<GGML_TYPE_IQ4_XS, EPI>(p, bm, stream); break;
             default:
                 GGML_ABORT("unsupported type");
         }
@@ -768,6 +813,19 @@ void ggml_cuda_mmpf_check(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         M, (int) src0->ne[1], (int) src0->ne[0], sqrtf(h[0]/fmaxf(h[1], 1e-30f)), h[2]);
 }
 
+// the token rows of a dense block tile of bn output columns: wide outputs fill the CUs with the taller tile, which reads
+// each W block for twice the rows, narrow ones take the shorter tile so that there are blocks for all CUs
+static int ggml_cuda_mmpf_dense_bm(const ggml_backend_cuda_context & ctx, const int M, const int N, const int K,
+                                   const int bn) {
+    if (N >= 4096 && M >= 2048) {
+        return 256;
+    }
+    const int64_t blocks = (int64_t) ((N + bn - 1)/bn) * ((M + 127)/128);
+    // with short rows the shorter tile pays off up to more blocks, with long ones it reads each W block too often
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    return blocks < 2*nsm || (blocks < 4*nsm && K <= 2048) ? 64 : 128;
+}
+
 void ggml_cuda_mul_mat_pf(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     mmpf_args p = {};
     p.a = ggml_cuda_mmpf_f16(ctx, src1);
@@ -780,15 +838,14 @@ void ggml_cuda_mul_mat_pf(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     p.stride_w = src0->nb[1];
     p.stride_c = dst->nb[1] / sizeof(float);
 
-    // wide outputs fill the CUs with the taller tile, which reads each W block for twice the rows
-    const int bm = p.N >= 4096 && p.M >= 2048 ? 256 : 128;
+    const int bm = ggml_cuda_mmpf_dense_bm(ctx, p.M, p.N, p.K, 128);
     ggml_cuda_mul_mat_pf_type<MMPF_EPI_PLAIN>(src0->type, p, bm, ctx.stream());
 }
 
 bool ggml_cuda_should_use_mmpf_hc_pre(const ggml_tensor * mm, const ggml_tensor * hc_pre, int cc) {
     const ggml_tensor * x = hc_pre->src[0];
     const ggml_tensor * w = hc_pre->src[1];
-    return ggml_cuda_mmpf_part(32) && mm->src[0]->type == GGML_TYPE_Q8_0 &&
+    return ggml_cuda_mmpf_part(32) && (mm->src[0]->type == GGML_TYPE_Q8_0 || mm->src[0]->type == GGML_TYPE_Q6_K) &&
         ggml_cuda_should_use_mmpf(mm->src[0], mm->src[1], mm, cc) && ggml_get_op_params_i32(hc_pre, 1) != 0 &&
         w->view_src == mm && w->view_offs == 0 && ggml_nbytes(w) == ggml_nbytes(mm) && ggml_is_contiguous(mm) &&
         x->type == GGML_TYPE_F32 && x->ne[1] == mmpf_nsplit<MMPF_EPI_HC_PRE> && x->ne[3] == 1 &&
@@ -905,6 +962,37 @@ bool ggml_cuda_should_use_mmpf_id_glu(const ggml_tensor * gate, const ggml_tenso
 void ggml_cuda_mul_mat_pf_id_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
                                  ggml_tensor * glu) {
     ggml_cuda_mul_mat_pf_id_impl(ctx, gate->src[0], up->src[0], gate->src[1], gate->src[2], glu);
+}
+
+bool ggml_cuda_should_use_mmpf_glu(const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu, int cc) {
+    const ggml_tensor * src1 = gate->src[1];
+    return ggml_cuda_mmpf_part(16) && gate->op == GGML_OP_MUL_MAT && up->op == GGML_OP_MUL_MAT &&
+        gate->src[0]->type != GGML_TYPE_F32 && ggml_cuda_should_use_mmpf(gate->src[0], src1, gate, cc) &&
+        up->src[1] == src1 &&
+        up->src[0]->type == gate->src[0]->type && ggml_are_same_shape(up->src[0], gate->src[0]) &&
+        ggml_are_same_stride(up->src[0], gate->src[0]) &&
+        ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(glu, 1) == 0 &&
+        glu->src[0] == gate && glu->src[1] == up && glu->type == GGML_TYPE_F32 && ggml_are_same_shape(glu, gate) &&
+        glu->nb[0] == sizeof(float);
+}
+
+void ggml_cuda_mul_mat_pf_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+                              ggml_tensor * glu) {
+    const ggml_tensor * src0 = gate->src[0];
+    const ggml_tensor * src1 = gate->src[1];
+    mmpf_args p = {};
+    p.a  = ggml_cuda_mmpf_f16(ctx, src1);
+    p.w  = (const char *) src0->data;
+    p.w2 = (const char *) up->src[0]->data;
+    p.c  = (float *) glu->data;
+    p.M  = src1->ne[1];
+    p.N  = src0->ne[1];
+    p.K  = src0->ne[0];
+    p.stride_a = p.K;
+    p.stride_w = src0->nb[1];
+    p.stride_c = glu->nb[1] / sizeof(float);
+    const int bm = ggml_cuda_mmpf_dense_bm(ctx, p.M, p.N, p.K, 128/mmpf_nsplit<MMPF_EPI_GLU>);
+    ggml_cuda_mul_mat_pf_type<MMPF_EPI_GLU>(src0->type, p, bm, ctx.stream());
 }
 
 // the rows of W0 one block covers

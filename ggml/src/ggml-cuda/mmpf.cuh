@@ -21,8 +21,14 @@ bool ggml_cuda_should_use_mmpf_id_glu(const ggml_tensor * gate, const ggml_tenso
 void ggml_cuda_mul_mat_pf_id_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
                                  ggml_tensor * glu);
 
-// The Q8_0 hyper-connection gate product of a prompt batch with the gated DSV4_HC_PRE that reads it: the gate stays in
-// registers, hc_pre gets the pre-mix.
+// The dense gate and up products of the same input with their SWIGLU in one pass (the shared expert).
+bool ggml_cuda_should_use_mmpf_glu(const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu, int cc);
+
+void ggml_cuda_mul_mat_pf_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+                              ggml_tensor * glu);
+
+// The Q8_0 or Q6_K hyper-connection gate product of a prompt batch with the gated DSV4_HC_PRE that reads it: the gate
+// stays in registers, hc_pre gets the pre-mix.
 bool ggml_cuda_should_use_mmpf_hc_pre(const ggml_tensor * mm, const ggml_tensor * hc_pre, int cc);
 
 void ggml_cuda_mul_mat_pf_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * hc_pre);

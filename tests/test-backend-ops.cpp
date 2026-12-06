@@ -12210,6 +12210,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // prompt batches of 512 and more rows: the RDNA3.5 WMMA tiles, also for narrow outputs
+    for (ggml_type t : {GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 16, 4, false, 256, 512, 512));
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 16, 4, true, 256, 512, 1024));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, 512, 512, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 600, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 64, 600, 1024, {1, 1}, {1, 1}));
+
 #if 0
     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.
