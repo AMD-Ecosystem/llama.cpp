@@ -1183,6 +1183,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (moe_scratch != nullptr) {
         ggml_cuda_device_free(moe_scratch, device);
     }
+    if (state_rows_buf != nullptr) {
+        ggml_cuda_device_free(state_rows_buf, device);
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -7262,12 +7265,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (ggml_cuda_gdn_state_rows_unused(cgraph, i) || ggml_cuda_conv_state_rows_unused(cgraph, i)) {
                     // the reader takes the state in place, but the index tensor may be reused by the nodes after
-                    // this one, its only reader in the graph: the index goes into the unread copy instead
-                    GGML_ASSERT(node->src[1]->type == GGML_TYPE_I32);
-                    CUDA_CHECK(cudaMemcpyAsync(node->data, node->src[1]->data, sizeof(int32_t), cudaMemcpyDeviceToDevice,
-                        cuda_ctx->stream()));
-                    cuda_ctx->state_rows_inplace.insert(node);
-                    continue;
+                    // this one, its only reader in the graph, and so may the unread copy: the index goes into a slot
+                    // of state_rows_buf instead; without a free slot the node runs
+                    constexpr int max_slots = 1024;
+                    const int     slot      = (int) cuda_ctx->state_rows_inplace.size();
+                    if (cuda_ctx->state_rows_buf == nullptr) {
+                        CUDA_CHECK(ggml_cuda_device_malloc((void **) &cuda_ctx->state_rows_buf, max_slots*sizeof(int32_t),
+                            cuda_ctx->device, true));
+                    }
+                    if (slot < max_slots) {
+                        GGML_ASSERT(node->src[1]->type == GGML_TYPE_I32);
+                        int32_t * idx = cuda_ctx->state_rows_buf + slot;
+                        CUDA_CHECK(cudaMemcpyAsync(idx, node->src[1]->data, sizeof(int32_t), cudaMemcpyDeviceToDevice,
+                            cuda_ctx->stream()));
+                        cuda_ctx->state_rows_inplace.emplace(node, idx);
+                        continue;
+                    }
                 }
 
                 if (ggml_cuda_conv_steps_skip(cuda_ctx, cgraph, i)) {

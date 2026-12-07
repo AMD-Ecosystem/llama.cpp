@@ -374,10 +374,11 @@ void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tens
         has_norm = true;
     }
 
-    // in place in the cache when the GET_ROWS was skipped (its data then holds the row index), else its gathered copy
-    const bool      in_place   = ctx.state_rows_inplace.count(state_rows) != 0;
+    // in place in the cache when the GET_ROWS was skipped (see state_rows_inplace), else its gathered copy
+    const auto      idx        = ctx.state_rows_inplace.find(state_rows);
+    const bool      in_place   = idx != ctx.state_rows_inplace.end();
     const float *   cache      = (const float *) (in_place ? state_rows->src[0]->data : state_rows->data);
-    const int32_t * rows       = in_place ? (const int32_t *) state_rows->data : nullptr;
+    const int32_t * rows       = in_place ? idx->second : nullptr;
     const int64_t   row_stride = (in_place ? state_rows->src[0]->nb[1] : state_rows->nb[1]) / sizeof(float);
 
     auto kernel = has_norm ? ssm_conv_step_f32<4, true> : ssm_conv_step_f32<4, false>;
@@ -510,10 +511,11 @@ void ggml_cuda_op_ssm_conv_steps(ggml_backend_cuda_context & ctx, const ggml_ten
         has_norm = true;
     }
 
-    // in place in the cache when the GET_ROWS was skipped (its data then holds the row index), else its gathered copy
-    const bool      in_place   = ctx.state_rows_inplace.count(state_rows) != 0;
+    // in place in the cache when the GET_ROWS was skipped (see state_rows_inplace), else its gathered copy
+    const auto      idx        = ctx.state_rows_inplace.find(state_rows);
+    const bool      in_place   = idx != ctx.state_rows_inplace.end();
     const float *   cache      = (const float *) (in_place ? state_rows->src[0]->data : state_rows->data);
-    const int32_t * rows       = in_place ? (const int32_t *) state_rows->data : nullptr;
+    const int32_t * rows       = in_place ? idx->second : nullptr;
     const int64_t   row_stride = (in_place ? state_rows->src[0]->nb[1] : state_rows->nb[1]) / sizeof(float);
 
     auto kernel = has_norm ? ssm_conv_steps_f32<4, true> : ssm_conv_steps_f32<4, false>;
