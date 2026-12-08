@@ -915,11 +915,27 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: failed to reserve the speculative step graph\n", __func__);
             }
         }
+        // the same steps at the start of the context: a graph whose structure depends on how much of the cache a
+        // step attends (a sparse attention's top-k of min(blocks, budget) keeps whole rows while the blocks are
+        // fewer) is another graph there than at the worst case, which a backend that compiles the graphs it runs
+        // would otherwise compile at its first run
+        if (memory && n_seqs == 1) {
+            if (!graph_reserve_fresh(n_tokens, n_outputs_pp) || !graph_reserve_fresh(1, 1) ||
+                (cparams.n_rs_seq >= 2 &&
+                 !graph_reserve_fresh(std::min(cparams.n_rs_seq, n_tokens), std::min(cparams.n_rs_seq, n_tokens)))) {
+                LLAMA_LOG_WARN("%s: failed to reserve the graphs of steps at the start of the context\n", __func__);
+            }
+        }
         if (supports_embd_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd_rows)) {
             LLAMA_LOG_WARN("%s: failed to reserve the embd row graph\n", __func__);
         }
         if (supports_state_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::state_rows)) {
             LLAMA_LOG_WARN("%s: failed to reserve the state row graph\n", __func__);
+        }
+        if (memory && n_seqs == 1 &&
+            ((supports_embd_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::embd_rows)) ||
+             (supports_state_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::state_rows)))) {
+            LLAMA_LOG_WARN("%s: failed to reserve the draft row graphs at the start of the context\n", __func__);
         }
     }
 
@@ -3094,6 +3110,39 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     return gf;
+}
+
+bool llama_context::graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input) {
+    // the cells an empty memory module gives a step of n_tokens tokens of sequence 0 (its last n_outputs output),
+    // taken and given back: only an empty memory module (a context being made) has them to give
+    for (llama_seq_id s = 0; s < (llama_seq_id) cparams.n_seq_max; ++s) {
+        if (memory->seq_pos_max(s) >= 0) {
+            return true;
+        }
+    }
+    llama_batch_ext        batch(this);
+    std::vector<llama_pos> pos(model.hparams.n_pos_per_embd());
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const int32_t idx = batch.add_token(0);
+        std::fill(pos.begin(), pos.end(), (llama_pos) i);
+        if (idx < 0 || !batch.set_token_id(idx, 0) || !batch.set_token_pos(idx, pos.data()) ||
+            !batch.set_output(idx, i + n_outputs >= n_tokens)) {
+            return false;
+        }
+    }
+    llama_batch_allocr fresh(model.hparams.n_pos_per_embd());
+    if (!fresh.init(batch, model.vocab, false)) {
+        return false;
+    }
+    const auto mctx = memory->init_batch(fresh, cparams.n_ubatch, false);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || !mctx->apply()) {
+        memory->clear(false);
+        return false;
+    }
+    const bool reserved =
+        graph_reserve(std::min(n_tokens, cparams.n_ubatch), 1, n_outputs, mctx.get(), false, nullptr, input) != nullptr;
+    memory->clear(false);
+    return reserved;
 }
 
 llm_graph_params llama_context::graph_params(

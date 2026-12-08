@@ -288,6 +288,9 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
         reserve_input input = reserve_input::tokens);
 
+    // reserve the graph of a step of n_tokens tokens at the start of an empty context
+    bool graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input = reserve_input::tokens);
+
     // reserve the graphs again, now, and say the reservation is complete (llama_reserve)
     void reserve_now();
 
