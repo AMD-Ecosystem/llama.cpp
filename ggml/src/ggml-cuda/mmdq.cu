@@ -879,7 +879,7 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     if (!mmdq_supported(src0, src1, dst, cc)) {
         return false;
     }
-    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc) || ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1])) {
+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc) || ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1])) {
         return false;
     }
     static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0");

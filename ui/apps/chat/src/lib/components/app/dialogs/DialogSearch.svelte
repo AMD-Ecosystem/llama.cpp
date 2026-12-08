@@ -1,6 +1,7 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import {
+		Archive,
 		ArrowDown,
 		ArrowUp,
 		CornerDownLeft,
@@ -10,6 +11,7 @@
 		X
 	} from '@lucide/svelte';
 	import { ActionIcon, KeyboardShortcutInfo, ModelOrgAvatar } from '#lib/components/app/index.ts';
+	import { ModelsDiscoverDetailsContainer } from '#lib/components/app/models/discover/index.ts';
 	import {
 		CONVERSATION_SEARCH_CONTENT_DEBOUNCE_MS,
 		CONVERSATION_SEARCH_CONTENT_LIMIT,
@@ -42,8 +44,9 @@
 	import type { HfModelInfo } from '#lib/types/huggingface.js';
 	import type { ConversationSearchSnippet } from '#lib/utils/conversation-search.ts';
 	import { formatRelativeTime, isIMEComposing, orgOf } from '#lib/utils/index.ts';
-	import { goto } from '$app/navigation';
+	import { goto } from '#lib/utils/navigation.ts';
 	import { type Component, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 
 	interface Props {
 		open: boolean;
@@ -69,14 +72,20 @@
 
 	interface SearchSection {
 		entries: SearchEntry[];
+		/** Renders a toggle under the entries, revealing the chats filed away in the archive. */
+		archivedToggle?: boolean;
 		/** Results still on their way; the section shows while they load. */
 		loading?: boolean;
 		title: string;
 	}
 
 	let query = $state('');
+	/** Whether the chats filed away in the archive join the results. */
+	let showArchived = $state(false);
 	let highlighted = $state(0);
 	let inputRef = $state<HTMLInputElement | null>(null);
+	/** The Hub repo picked from the results, shown in place of them. */
+	let selectedModel = $state<SearchEntry | null>(null);
 
 	const needle = $derived(query.trim().toLowerCase());
 	const limit = $derived(
@@ -92,7 +101,7 @@
 		snippet?: ConversationSearchSnippet
 	): SearchEntry {
 		return {
-			icon: MessageSquare,
+			icon: conversation.archived ? Archive : MessageSquare,
 			id: `chat-${conversation.id}`,
 			label: conversation.name,
 			meta: formatRelativeTime(conversation.lastModified),
@@ -106,12 +115,49 @@
 		[...conversationsStore.conversations].sort((a, b) => b.lastModified - a.lastModified)
 	);
 
+	// a filed-away chat rests out of the results, reachable only through the archive toggle
 	const titleMatches = $derived(
 		recentConversations.filter((conversation) => matches(conversation.name))
 	);
 
+	// a filed-away chat counts toward the toggle whether the query met its title or its
+	// messages, so a chat matched only by what was said in it is still uncoverable
+	const archivedMatchConversations = $derived.by((): DatabaseConversation[] => {
+		if (!needle) return [];
+
+		const byId = new SvelteMap<string, DatabaseConversation>();
+
+		for (const conversation of titleMatches) {
+			if (conversation.archived) byId.set(conversation.id, conversation);
+		}
+
+		for (const { conversation } of contentMatches) {
+			if (conversation.archived && !byId.has(conversation.id)) {
+				byId.set(conversation.id, conversation);
+			}
+		}
+
+		return [...byId.values()];
+	});
+
+	const hasArchivedMatches = $derived(archivedMatchConversations.length > 0);
+
+	// the archive folds itself away once its chats stop matching, and with the query
+	$effect(() => {
+		if (!hasArchivedMatches) showArchived = false;
+	});
+
 	const chatEntries = $derived(
-		titleMatches.slice(0, limit).map((conversation) => chatEntry(conversation))
+		titleMatches
+			.filter((conversation) => !conversation.archived)
+			.slice(0, limit)
+			.map((conversation) => chatEntry(conversation))
+	);
+
+	const archivedEntries = $derived(
+		showArchived
+			? archivedMatchConversations.slice(0, limit).map((conversation) => chatEntry(conversation))
+			: []
 	);
 
 	// chats found by what was said in them, not by their title; scanned once typing settles
@@ -141,10 +187,13 @@
 
 	const contentEntries = $derived(
 		needle
-			? contentMatches.map(({ conversation, snippet }) => ({
-					...chatEntry(conversation, snippet),
-					id: `message-${conversation.id}`
-				}))
+			? contentMatches
+					// a filed-away chat does not slip in through its messages: it shows in Archived
+					.filter(({ conversation }) => !conversation.archived)
+					.map(({ conversation, snippet }) => ({
+						...chatEntry(conversation, snippet),
+						id: `message-${conversation.id}`
+					}))
 			: []
 	);
 
@@ -157,11 +206,10 @@
 		if (open && isDiscoverEnabled) untrack(() => void modelsDiscoverStore.fetch());
 	});
 
-	/** A Hub repo as a result; picking it opens Discover on that repo. */
+	/** A Hub repo as a result; picking it shows the repo's details under the search. */
 	function modelEntry(model: HfModelInfo, section: string): SearchEntry {
 		const range = modelsDiscoverStore.cachedSizeRangeFor(model.id);
-
-		return {
+		const entry: SearchEntry = {
 			icon: DISCOVER_ICON,
 			id: `${section}-${model.id}`,
 			label: model.id,
@@ -170,8 +218,16 @@
 				: `${HuggingFaceService.formatDownloads(model.downloads)} downloads`,
 			// the model's own org, the way the model cards show it
 			org: orgOf(HuggingFaceService.getBaseModels(model)[0]) || orgOf(model.id),
-			run: () => close(() => uiStore.openModelsDiscover(model.id))
+			run: () => (selectedModel = entry)
 		};
+
+		return entry;
+	}
+
+	/** Back from a picked repo to the results it was picked from. */
+	function clearSelectedModel() {
+		selectedModel = null;
+		inputRef?.focus();
 	}
 
 	const suggestedEntries = $derived.by((): SearchEntry[] =>
@@ -269,7 +325,12 @@
 	// your own chats first; the Hub answers last, so it comes last and never moves a row above it
 	const sections = $derived<SearchSection[]>(
 		[
-			{ entries: chatEntries, title: needle ? 'Chats' : 'Recents' },
+			{
+				archivedToggle: hasArchivedMatches,
+				entries: chatEntries,
+				title: needle ? 'Chats' : 'Recents'
+			},
+			...(archivedEntries.length > 0 ? [{ entries: archivedEntries, title: 'Archived' }] : []),
 			{
 				entries: contentEntries,
 				loading: contentSearch.isSearching && !!needle,
@@ -282,7 +343,8 @@
 				loading: hubSearch.isSearching && !!needle,
 				title: 'On Hugging Face'
 			}
-		].filter((section) => section.entries.length > 0 || section.loading)
+			// the Chats section stays for its archive toggle even with no chat of its own to show
+		].filter((section) => section.entries.length > 0 || section.loading || section.archivedToggle)
 	);
 
 	const entries = $derived(sections.flatMap((section) => section.entries));
@@ -307,6 +369,9 @@
 		// while an IME is composing, Enter confirms a candidate and the arrows move through them
 		if (isIMEComposing(event)) return;
 
+		// a picked repo replaces the results: there is nothing to move through or open
+		if (selectedModel) return;
+
 		if (event.key === KeyboardKey.ARROW_DOWN) {
 			event.preventDefault();
 			move(1);
@@ -323,6 +388,8 @@
 		if (!nextOpen) {
 			query = '';
 			highlighted = 0;
+			selectedModel = null;
+			showArchived = false;
 		}
 
 		open = nextOpen;
@@ -349,18 +416,82 @@
 	</span>
 {/snippet}
 
+{#snippet row(entry: SearchEntry, index: number | null, isActive: boolean)}
+	<button
+		aria-selected={isActive}
+		class="flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm transition-colors max-md:rounded-xl max-md:py-3 max-md:text-body {isActive
+			? 'bg-accent text-accent-foreground'
+			: ''}"
+		id={index === null ? undefined : `search-result-${index}`}
+		onclick={entry.run}
+		onmousemove={() => {
+			if (index !== null) highlighted = index;
+		}}
+		role="option"
+		tabindex={-1}
+		type="button"
+	>
+		{#if entry.org && HuggingFaceService.isEnabled()}
+			<ModelOrgAvatar class="shrink-0" org={entry.org} size="size-icon-md" />
+		{:else}
+			<entry.icon class="{ICON_CLASS_DEFAULT} shrink-0 text-muted-foreground" />
+		{/if}
+
+		{#if entry.snippet}
+			<span class="flex min-w-0 flex-1 flex-col">
+				<span class="truncate">{entry.label}</span>
+
+				<span class="truncate text-caption text-muted-foreground">
+					{entry.snippet.before}<mark class="bg-transparent font-medium text-foreground"
+						>{entry.snippet.match}</mark
+					>{entry.snippet.after}
+				</span>
+			</span>
+		{:else}
+			<span class="min-w-0 flex-1 truncate">{entry.label}</span>
+		{/if}
+
+		{#if entry.pinned}
+			<Pin aria-label="Pinned" class="{ICON_CLASS_SM} shrink-0 text-muted-foreground" />
+		{/if}
+
+		{#if entry.meta}
+			<span class="max-w-2/5 shrink-0 truncate text-caption text-muted-foreground">
+				{entry.meta}
+			</span>
+		{/if}
+
+		{#if entry.keys && !deviceStore.isMobile}
+			<KeyboardShortcutInfo class="opacity-100" keys={entry.keys} />
+		{/if}
+
+		{#if index !== null}
+			<CornerDownLeft
+				class="{ICON_CLASS_SM} shrink-0 max-md:hidden text-muted-foreground {isActive
+					? 'opacity-100'
+					: 'opacity-0'}"
+			/>
+		{/if}
+	</button>
+{/snippet}
+
 {#snippet search()}
 	<div class="border-b border-border/30 px-4 py-3 dark:border-border/20">
 		<div class="flex items-center gap-2">
 			<input
 				bind:this={inputRef}
 				bind:value={query}
-				aria-activedescendant={entries.length > 0 ? `search-result-${activeIndex}` : undefined}
+				aria-activedescendant={entries.length > 0 && !selectedModel
+					? `search-result-${activeIndex}`
+					: undefined}
 				aria-controls="search-results"
 				aria-expanded="true"
 				autocomplete="off"
 				class="h-10 min-w-0 flex-1 border-0 bg-transparent px-1 text-title font-normal outline-none placeholder:text-muted-foreground focus:outline-none focus-visible:ring-0"
-				oninput={() => (highlighted = 0)}
+				oninput={() => {
+					highlighted = 0;
+					selectedModel = null;
+				}}
 				onkeydown={handleKeydown}
 				placeholder="Search"
 				role="combobox"
@@ -377,100 +508,96 @@
 		</div>
 	</div>
 
-	<div class="min-h-0 flex-1 overflow-y-auto p-2" id="search-results" role="listbox">
-		{#each sections as section, sectionIndex (section.title)}
-			{@const offset = sections
-				.slice(0, sectionIndex)
-				.reduce((total, previous) => total + previous.entries.length, 0)}
+	{#if selectedModel}
+		<!-- the picked repo stays in sight; picking it again goes back to the results -->
+		<div class="border-b border-border/30 p-2 dark:border-border/20" role="listbox">
+			{@render row({ ...selectedModel, run: clearSelectedModel }, null, true)}
+		</div>
 
-			<div class="flex flex-col gap-0.5 {sectionIndex > 0 ? 'mt-3' : ''}" role="group">
-				<p class="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5 text-label-sm text-muted-foreground">
-					{section.title}
+		<!-- the details pane leaves its right edge to its host, as Discover pads it -->
+		<div class="min-h-0 flex-1 overflow-y-auto pr-6">
+			<ModelsDiscoverDetailsContainer compact modelId={selectedModel.label} />
+		</div>
+	{:else}
+		<div class="min-h-0 flex-1 overflow-y-auto p-2" id="search-results" role="listbox">
+			{#each sections as section, sectionIndex (section.title)}
+				{@const offset = sections
+					.slice(0, sectionIndex)
+					.reduce((total, previous) => total + previous.entries.length, 0)}
 
-					{#if section.loading}
-						<Loader2 aria-label="Searching" class="{ICON_CLASS_XS} animate-spin" />
-					{/if}
-				</p>
-
-				{#each section.entries as entry, entryIndex (entry.id)}
-					{@const index = offset + entryIndex}
-					{@const isActive = index === activeIndex && !deviceStore.isMobile}
-
-					<!-- a phone has no keyboard to move a highlight with: no row is lit there -->
-					<button
-						aria-selected={isActive}
-						class="flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm transition-colors max-md:rounded-xl max-md:py-3 max-md:text-body {isActive
-							? 'bg-accent text-accent-foreground'
-							: ''}"
-						id="search-result-{index}"
-						onclick={entry.run}
-						onmousemove={() => (highlighted = index)}
-						role="option"
-						tabindex={-1}
-						type="button"
+				<div class="flex flex-col gap-0.5 {sectionIndex > 0 ? 'mt-3' : ''}" role="group">
+					<p
+						class="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5 text-label-sm text-muted-foreground"
 					>
-						{#if entry.org && HuggingFaceService.isEnabled()}
-							<ModelOrgAvatar class="shrink-0" org={entry.org} size="size-icon-md" />
-						{:else}
-							<entry.icon class="{ICON_CLASS_DEFAULT} shrink-0 text-muted-foreground" />
+						{section.title}
+
+						{#if section.loading}
+							<Loader2 aria-label="Searching" class="{ICON_CLASS_XS} animate-spin" />
 						{/if}
+					</p>
 
-						{#if entry.snippet}
-							<span class="flex min-w-0 flex-1 flex-col">
-								<span class="truncate">{entry.label}</span>
+					{#each section.entries as entry, entryIndex (entry.id)}
+						{@const index = offset + entryIndex}
+						{@const isActive = index === activeIndex && !deviceStore.isMobile}
 
-								<span class="truncate text-caption text-muted-foreground">
-									{entry.snippet.before}<mark class="bg-transparent font-medium text-foreground"
-										>{entry.snippet.match}</mark
-									>{entry.snippet.after}
-								</span>
+						<!-- a phone has no keyboard to move a highlight with: no row is lit there -->
+						{@render row(entry, index, isActive)}
+					{/each}
+
+					{#if section.archivedToggle}
+						<!-- the filed-away chats a query matched, one click away -->
+						<button
+							class="text-muted-foreground hover:text-foreground flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm transition-colors max-md:rounded-xl max-md:py-3"
+							onclick={() => {
+								showArchived = !showArchived;
+								highlighted = 0;
+							}}
+							type="button"
+						>
+							<Archive class="{ICON_CLASS_DEFAULT} shrink-0" />
+
+							<span class="min-w-0 flex-1 truncate">
+								{#if showArchived}
+									Hide archived
+								{:else}
+									Show {archivedMatchConversations.length} archived
+								{/if}
 							</span>
-						{:else}
-							<span class="min-w-0 flex-1 truncate">{entry.label}</span>
-						{/if}
-
-						{#if entry.pinned}
-							<Pin aria-label="Pinned" class="{ICON_CLASS_SM} shrink-0 text-muted-foreground" />
-						{/if}
-
-						{#if entry.meta}
-							<span class="max-w-2/5 shrink-0 truncate text-caption text-muted-foreground">
-								{entry.meta}
-							</span>
-						{/if}
-
-						{#if entry.keys && !deviceStore.isMobile}
-							<KeyboardShortcutInfo class="opacity-100" keys={entry.keys} />
-						{/if}
-
-						<CornerDownLeft
-							class="{ICON_CLASS_SM} shrink-0 max-md:hidden text-muted-foreground {isActive
-								? 'opacity-100'
-								: 'opacity-0'}"
-						/>
-					</button>
-				{/each}
-			</div>
-		{:else}
-			<p class="px-3 py-12 text-center text-body-sm text-muted-foreground">{emptyMessage}</p>
-		{/each}
-	</div>
+						</button>
+					{/if}
+				</div>
+			{:else}
+				<p class="px-3 py-12 text-center text-body-sm text-muted-foreground">{emptyMessage}</p>
+			{/each}
+		</div>
+	{/if}
 
 	<div
 		class="flex items-center gap-5 border-t border-border/30 px-4 py-2.5 text-caption text-muted-foreground max-md:hidden dark:border-border/20"
 	>
-		{@render hint('Close', ['Esc'])}
+		{#if selectedModel}
+			{@render hint('Back', ['Esc'])}
+		{:else}
+			{@render hint('Close', ['Esc'])}
 
-		{@render hint('Navigate', [ArrowUp, ArrowDown])}
+			{@render hint('Navigate', [ArrowUp, ArrowDown])}
 
-		<span class="ml-auto">{@render hint('Open', [CornerDownLeft])}</span>
+			<span class="ml-auto">{@render hint('Open', [CornerDownLeft])}</span>
+		{/if}
 	</div>
 {/snippet}
 
 <!-- like every dialog, a phone shows it full screen -->
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
 	<Dialog.Content
-		class="top-[12%] flex h-[min(36rem,76dvh)]! w-full max-w-2xl! md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
+		class="top-[12%] flex h-[min(36rem,76dvh)]! w-full max-w-3xl! md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
+		onEscapeKeydown={(event) => {
+			// Esc steps back from a picked repo before it closes the search
+			if (!selectedModel) return;
+
+			event.preventDefault();
+			clearSelectedModel();
+		}}
 		onOpenAutoFocus={(event) => {
 			event.preventDefault();
 			inputRef?.focus();
