@@ -139,8 +139,64 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// dim 0 with src1 a transposed matrix (rows of dst run along its columns, e.g. a conv state followed by the transposed
+// inputs): 32x32 tiles through shared memory, so both the src1 reads and the dst writes are coalesced
+template <typename T>
+static __global__ void concat_transposed_src1(const char * src1, char * dst, const int64_t ne00, const int64_t ne10,
+        const int64_t ne11, const int64_t ne12, const uint64_t nb10, const uint64_t nb12, const uint64_t nb13,
+        const uint64_t nb1, const uint64_t nb2, const uint64_t nb3) {
+    __shared__ T tile[32][33];
+
+    const int64_t i0 = blockIdx.x*32; // along src1 dim 0 (the dst rows' tail)
+    const int64_t i1 = blockIdx.y*32; // along src1 dim 1 (the dst rows)
+    const int64_t i2 = blockIdx.z % ne12;
+    const int64_t i3 = blockIdx.z / ne12;
+    const char * s = src1 + i2*nb12 + i3*nb13;
+    char       * d = dst  + i2*nb2  + i3*nb3;
+
+    for (int k = threadIdx.y; k < 32; k += blockDim.y) {
+        const int64_t a = i0 + k, b = i1 + threadIdx.x;
+        if (a < ne10 && b < ne11) {
+            tile[k][threadIdx.x] = *(const T *) (s + a*nb10 + b*sizeof(T));
+        }
+    }
+    __syncthreads();
+    for (int k = threadIdx.y; k < 32; k += blockDim.y) {
+        const int64_t a = i0 + threadIdx.x, b = i1 + k;
+        if (a < ne10 && b < ne11) {
+            *(T *) (d + b*nb1 + (ne00 + a)*sizeof(T)) = tile[threadIdx.x][k];
+        }
+    }
+}
+
+template <typename T>
+static __global__ void concat_head_src0(const char * src0, char * dst, const int64_t ne00, const int64_t ne01,
+        const int64_t ne02, const uint64_t nb01, const uint64_t nb02, const uint64_t nb03,
+        const uint64_t nb1, const uint64_t nb2, const uint64_t nb3) {
+    const int64_t i1 = blockIdx.x*blockDim.y + threadIdx.y;
+    const int64_t i2 = blockIdx.y % ne02;
+    const int64_t i3 = blockIdx.y / ne02;
+    if (i1 >= ne01) {
+        return;
+    }
+    for (int64_t i0 = threadIdx.x; i0 < ne00; i0 += blockDim.x) {
+        *(T *) (dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*sizeof(T)) = *(const T *) (src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*sizeof(T));
+    }
+}
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
+    if (dim == 0 && src0->nb[0] == sizeof(T) && dst->nb[0] == sizeof(T) && src1->nb[1] == sizeof(T) &&
+            src1->nb[0] > src1->nb[1] && src1->ne[2] == src0->ne[2] && src1->ne[3] == src0->ne[3]) {
+        const dim3 grid_t((src1->ne[0] + 31)/32, (src1->ne[1] + 31)/32, src1->ne[2]*src1->ne[3]);
+        concat_transposed_src1<T><<<grid_t, dim3(32, 8), 0, stream>>>((const char *) src1->data, (char *) dst->data,
+            src0->ne[0], src1->ne[0], src1->ne[1], src1->ne[2], src1->nb[0], src1->nb[2], src1->nb[3],
+            dst->nb[1], dst->nb[2], dst->nb[3]);
+        const dim3 grid_h((src0->ne[1] + 7)/8, src0->ne[2]*src0->ne[3]);
+        concat_head_src0<T><<<grid_h, dim3(32, 8), 0, stream>>>((const char *) src0->data, (char *) dst->data,
+            src0->ne[0], src0->ne[1], src0->ne[2], src0->nb[1], src0->nb[2], src0->nb[3], dst->nb[1], dst->nb[2], dst->nb[3]);
+        return;
+    }
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
         const T * src0_d = (const T *) src0->data;
         const T * src1_d = (const T *) src1->data;

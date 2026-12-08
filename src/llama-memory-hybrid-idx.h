@@ -84,6 +84,13 @@ public:
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
+    // The compact pooled keys of layer il (indexer_kpool_compact), nullptr without them: pool k of sequence s has row
+    // s*get_kpool_slots_seq() + k, so the pools of a sequence are contiguous and the indexer reads them in one sweep
+    // instead of picking the last members' rows out of the whole cache.
+    ggml_tensor * get_kpool_compact(int32_t il) const;
+    uint32_t get_kpool_slots_seq() const { return kpool_slots_seq; } // 0 without compact pooled keys
+    uint32_t get_kpool_slot_dump() const { return kpool_slot_dump; } // the row of the padding, never a pool's
+
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
     // sequence's first one, so a ubatch only ever appends to it. Sequence edits drop it, see mem_idx_stale.
@@ -128,6 +135,12 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    // see get_kpool_compact
+    llama_memory_bufs          kpool_compact_bufs;
+    std::vector<ggml_tensor *> kpool_compact;
+    uint32_t                   kpool_slots_seq = 0;
+    uint32_t                   kpool_slot_dump = 0;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -137,15 +150,18 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // writes values into the compact pooled keys (see llama_memory_hybrid_idx::get_kpool_compact)
+        ggml_tensor * scatter_compact(ggml_tensor * values, ggml_tensor * slots) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd, ggml_tensor * compact);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        ggml_tensor  * compact;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
@@ -194,9 +210,11 @@ public:
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // pool_slots (I32 [n_pool]), new_pool_slots (I64 [n_new]): the compact rows of the pools and of the new pools
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * pool_slots = nullptr, ggml_tensor * new_pool_slots = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

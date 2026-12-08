@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "mmpf.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -167,6 +168,11 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    if (ids && !fusion && ggml_cuda_should_use_mmpf_id(src0, src1, ids, dst, ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        ggml_cuda_mul_mat_pf_id(ctx, src0, src1, ids, dst);
+        return;
+    }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL that applies the weight scale to the MUL_MAT.
@@ -483,6 +489,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     }
 
     if (amd_wmma_available(cc)) {
+        static const int64_t dense_blas_min = [] { // TEMP denseblas: LLAMA_DENSE_BLAS_MIN
+            const char * e = getenv("LLAMA_DENSE_BLAS_MIN");
+            return e ? (int64_t) atoll(e) : (int64_t) 0;
+        }();
+        if (n_experts == 0 && dense_blas_min > 0 && ne11 >= dense_blas_min) {
+            return false;
+        }
         if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
             // High expert counts are almost always better on MMQ due to
             //     the synchronization overhead in the cuBLAS/hipBLAS path:
