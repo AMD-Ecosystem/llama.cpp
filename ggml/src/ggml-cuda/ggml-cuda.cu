@@ -3771,11 +3771,16 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
     return true;
 }
 
+static int ggml_cuda_conv_step_norms(const ggml_cgraph * cgraph, int silu_idx, const ggml_tensor ** norm,
+                                     const ggml_tensor ** norm_scale);
+static bool ggml_cuda_conv_steps_overlap(const ggml_tensor * a, const ggml_tensor * b);
+
 // The SSM_CONV computed by the convolution step starting at the CONCAT node j, -1 otherwise: the CONCAT of the state
 // (d_conv - 1 values per channel, a GET_ROWS of one cache row, through views) and the new input x (the leading
 // channels of a contiguous product, through views and a transpose); its last d_conv - 1 columns copied back to the
 // cache (VIEW, VIEW, CPY right after); and SSM_CONV -> SILU of it a few nodes on, without bias. Nothing else reads the
-// CONCAT, so ggml_cuda_op_ssm_conv_step can read the state in place and compute all of them.
+// CONCAT, so ggml_cuda_op_ssm_conv_step can read the state in place and compute all of them, and the norms of
+// ggml_cuda_conv_step_norms.
 static int ggml_cuda_conv_step_fusion(const ggml_cgraph * cgraph, int j) {
     const ggml_tensor * cat = cgraph->nodes[j];
     if (cat->op != GGML_OP_CONCAT || j + 3 >= cgraph->n_nodes || ggml_get_op_params_i32(cat, 0) != 0 ||
@@ -3818,7 +3823,63 @@ static int ggml_cuda_conv_step_fusion(const ggml_cgraph * cgraph, int j) {
         const bool ok = w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && w->ne[0] == 4 && w->ne[1] == n_channels &&
             silu->op == GGML_OP_UNARY && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == conv &&
             ggml_node_get_use_count(cgraph, k) == 1 && ggml_is_contiguous(silu) && ggml_nelements(silu) == n_channels;
-        return ok ? k : -1;
+        if (!ok) {
+            return -1;
+        }
+        const ggml_tensor * norm[2]       = { nullptr, nullptr };
+        const ggml_tensor * norm_scale[2] = { nullptr, nullptr };
+        ggml_cuda_conv_step_norms(cgraph, k + 1, norm, norm_scale);
+        int last = k + 1;
+        for (const ggml_tensor * ns : norm_scale) {
+            for (int q = last + 1; ns != nullptr && q < cgraph->n_nodes; ++q) {
+                if (cgraph->nodes[q] == ns) {
+                    last = q;
+                    break;
+                }
+            }
+        }
+        // the SiLU and the norms are allocated at their nodes, so they may reuse the memory of tensors that die before:
+        // none may overlap the indices, the state and the weights the step reads, and only the SiLU may alias x, in
+        // place when x holds just the convolved channels
+        const ggml_tensor * const inputs[] = { rows->src[0], rows->src[1], w, v_dst };
+        for (const ggml_tensor * o : { silu, norm_scale[0], norm_scale[1] }) {
+            if (o == nullptr) {
+                continue;
+            }
+            for (const ggml_tensor * in : inputs) {
+                if (ggml_cuda_conv_steps_overlap(o, in)) {
+                    return -1;
+                }
+            }
+            if (ggml_cuda_conv_steps_overlap(o, x) && !(o == silu && silu->data == x->data && x->ne[0] == n_channels)) {
+                return -1;
+            }
+        }
+        // they are written at the CONCAT instead of later: no node in between may read or write their memory
+        for (int q = j + 4; q <= last; ++q) {
+            const ggml_tensor * t = cgraph->nodes[q];
+            if (q == k || q == k + 1 || t == norm[0] || t == norm[1] || t == norm_scale[0] || t == norm_scale[1] ||
+                    ggml_cuda_is_view_or_noop(t) || ggml_nelements(t) == 0) {
+                continue;
+            }
+            for (const ggml_tensor * o : { silu, norm_scale[0], norm_scale[1] }) {
+                if (o != nullptr && ggml_cuda_conv_steps_overlap(t, o)) {
+                    return -1;
+                }
+            }
+            for (int r = 0; r < GGML_MAX_SRC; ++r) {
+                const ggml_tensor * src = t->src[r];
+                if (src == nullptr || ggml_nelements(src) == 0) {
+                    continue;
+                }
+                for (const ggml_tensor * o : { silu, norm_scale[0], norm_scale[1] }) {
+                    if (o != nullptr && src != o && src->view_src != o && ggml_cuda_conv_steps_overlap(src, o)) {
+                        return -1;
+                    }
+                }
+            }
+        }
+        return k;
     }
     return -1;
 }
