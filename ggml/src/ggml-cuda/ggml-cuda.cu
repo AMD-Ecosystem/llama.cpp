@@ -3719,7 +3719,11 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const int64_t       n_seqs    = src_v->ne[3];
     const int64_t       D         = S_v * S_v * H;
     const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
+#if GGML_HIP_RDNA4M_OPT_MMVQ_MC
+    const int64_t       n_written = (ggml_hip_rdna4m_mmvq_mc_enabled() && n_tokens > K) ? 1 : std::min<int64_t>(n_tokens, K);
+#else
     const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
+#endif
 
     // snapshot tail starts right after the attention scores
     const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
@@ -4639,59 +4643,156 @@ static bool ggml_cuda_match_ssm_conv_concat_prefix(
     }
 
     if (ggml_node_has_n_uses(cgraph, i, 2)) {
-        int k_cpy = -1;
-        for (int k = i + 1; k < std::min(cgraph->n_nodes, i + 8); ++k) {
+        int k_term = -1;
+        for (int k = i + 1; k < std::min(cgraph->n_nodes, i + 12); ++k) {
             const ggml_tensor * nk = cgraph->nodes[k];
+            if ((nk->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                return false;
+            }
             if (ggml_cuda_is_view_or_noop(nk)) {
-                if ((nk->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
-                    return false;
-                }
                 continue;
             }
-            if (nk->op != GGML_OP_CPY || (nk->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
-                ggml_node_get_use_count(cgraph, k) != 0) {
+            if ((nk->op == GGML_OP_CPY || nk->op == GGML_OP_SET_ROWS) &&
+                ggml_node_get_use_count(cgraph, k) == 0) {
+                k_term = k;
+                break;
+            }
+            if (nk->op == GGML_OP_ARANGE || nk->op == GGML_OP_SCALE ||
+                (nk->op == GGML_OP_CPY && nk->src[1] == nk && nk->type == GGML_TYPE_I32)) {
+                continue;
+            }
+            return false;
+        }
+        if (k_term < 0) {
+            return false;
+        }
+
+        ggml_tensor * term_node = cgraph->nodes[k_term];
+        if (term_node->op == GGML_OP_CPY) {
+            for (int k = i + 1; k < k_term; ++k) {
+                if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                    return false;
+                }
+            }
+            ggml_tensor * last = term_node->src[0];
+            ggml_tensor * cell = term_node->src[1];
+            for (int k = i + 1; k < k_term; ++k) {
+                const ggml_tensor * nk = cgraph->nodes[k];
+                if (nk == last && ggml_node_get_use_count(cgraph, k) != 1) {
+                    return false;
+                }
+                if (nk != last && nk != cell && nk->view_src == concat_node) {
+                    return false;
+                }
+            }
+            if (last->op != GGML_OP_VIEW || last->view_src != concat_node || last->type != GGML_TYPE_F32) {
                 return false;
             }
-            k_cpy = k;
-            break;
-        }
-        if (k_cpy < 0) {
-            return false;
-        }
-        ggml_tensor * cpy_node = cgraph->nodes[k_cpy];
-        ggml_tensor * last     = cpy_node->src[0];
-        ggml_tensor * cell     = cpy_node->src[1];
-        for (int k = i + 1; k < k_cpy; ++k) {
-            const ggml_tensor * nk = cgraph->nodes[k];
-            if (nk == last && ggml_node_get_use_count(cgraph, k) != 1) {
+            if (last->ne[0] != n_hist || last->ne[1] != nr || last->ne[2] != n_s || last->ne[3] != 1) {
                 return false;
             }
-            if (nk != last && nk != cell && nk->view_src == concat_node) {
+            if (last->nb[0] != sizeof(float) || last->nb[1] != concat_node->nb[1] || last->nb[2] != concat_node->nb[2] ||
+                last->view_offs != (size_t)n_t * sizeof(float)) {
                 return false;
             }
+            if (cell->op != GGML_OP_VIEW || cell->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (cell->ne[0] != n_hist * nr || cell->ne[1] != n_s || cell->ne[2] != 1 || cell->ne[3] != 1 ||
+                cell->nb[0] != sizeof(float)) {
+                return false;
+            }
+            args.s_in           = s_in;
+            args.x_in           = x_in;
+            args.state_dst      = cell;
+            args.n_state_slots  = 1;
+            args.state_slot_nb1 = 0;
+            args.state_chan_nb2 = (size_t)n_hist * sizeof(float);
+            args.state_seq_nb3  = cell->nb[1];
+            end_prefix          = k_term + 1;
+            return true;
         }
-        if (last->op != GGML_OP_VIEW || last->view_src != concat_node || last->type != GGML_TYPE_F32) {
-            return false;
+
+        if (term_node->op == GGML_OP_SET_ROWS && n_t <= 32) {
+            if (term_node->type != GGML_TYPE_F32 || term_node->nb[0] != sizeof(float)) {
+                return false;
+            }
+            const int64_t K = term_node->ne[1];
+            if (K < 1 || term_node->ne[0] != n_hist || term_node->ne[2] != nr || term_node->ne[3] != n_s) {
+                return false;
+            }
+            const ggml_tensor * windows    = term_node->src[0];
+            const ggml_tensor * slot_order = term_node->src[1];
+            if (!windows || windows->op != GGML_OP_VIEW || windows->view_src != concat_node || windows->type != GGML_TYPE_F32) {
+                return false;
+            }
+            const int64_t Kw = windows->ne[1];
+            if (Kw < 1 || Kw > K || Kw > n_t || windows->ne[0] != n_hist || windows->ne[2] != nr || windows->ne[3] != n_s) {
+                return false;
+            }
+            if (windows->nb[0] != sizeof(float) || windows->nb[1] != sizeof(float) ||
+                windows->nb[2] != concat_node->nb[1] || windows->nb[3] != concat_node->nb[2] ||
+                windows->view_offs != (size_t)(n_t - (Kw - 1)) * sizeof(float)) {
+                return false;
+            }
+            if (!slot_order || slot_order->op != GGML_OP_VIEW || slot_order->type != GGML_TYPE_I32 ||
+                slot_order->ne[0] != Kw || slot_order->ne[1] != 1 || slot_order->ne[2] != 1 || slot_order->ne[3] != 1 ||
+                slot_order->nb[0] != sizeof(int32_t) || slot_order->view_offs != (size_t)(K - Kw) * sizeof(int32_t)) {
+                return false;
+            }
+            const ggml_tensor * cast_node = slot_order->view_src;
+            if (!cast_node || cast_node->op != GGML_OP_CPY || cast_node->type != GGML_TYPE_I32 ||
+                cast_node->src[1] != cast_node || cast_node->ne[0] != K ||
+                cast_node->ne[1] != 1 || cast_node->ne[2] != 1 || cast_node->ne[3] != 1 ||
+                cast_node->nb[0] != sizeof(int32_t)) {
+                return false;
+            }
+            const ggml_tensor * scale_node = cast_node->src[0];
+            if (!scale_node || scale_node->op != GGML_OP_SCALE || scale_node->type != GGML_TYPE_F32 ||
+                scale_node->src[1] != nullptr ||
+                ggml_get_op_params_f32(scale_node, 0) != -1.0f ||
+                ggml_get_op_params_f32(scale_node, 1) != (float)(K - 1)) {
+                return false;
+            }
+            const ggml_tensor * arange_node = scale_node->src[0];
+            if (!arange_node || arange_node->op != GGML_OP_ARANGE || arange_node->type != GGML_TYPE_F32 ||
+                arange_node->ne[0] != K || arange_node->ne[1] != 1 || arange_node->ne[2] != 1 || arange_node->ne[3] != 1 ||
+                ggml_get_op_params_f32(arange_node, 0) != 0.0f ||
+                ggml_get_op_params_f32(arange_node, 1) != (float)K ||
+                ggml_get_op_params_f32(arange_node, 2) != 1.0f) {
+                return false;
+            }
+            for (int k = i + 1; k < k_term; ++k) {
+                const ggml_tensor * nk = cgraph->nodes[k];
+                if (nk->view_src == concat_node && nk != windows) {
+                    return false;
+                }
+                if (!ggml_cuda_is_view_or_noop(nk) &&
+                    nk != arange_node && nk != scale_node && nk != cast_node) {
+                    return false;
+                }
+                int internal_uses = 0;
+                for (int m = i + 1; m <= k_term; ++m) {
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (cgraph->nodes[m]->src[s] == nk) {
+                            ++internal_uses;
+                        }
+                    }
+                }
+                if (internal_uses != ggml_node_get_use_count(cgraph, k)) {
+                    return false;
+                }
+            }
+            args.s_in           = s_in;
+            args.x_in           = x_in;
+            args.state_dst      = term_node;
+            args.n_state_slots  = Kw;
+            args.state_slot_nb1 = term_node->nb[1];
+            args.state_chan_nb2 = term_node->nb[2];
+            args.state_seq_nb3  = term_node->nb[3];
+            end_prefix          = k_term + 1;
+            return true;
         }
-        if (last->ne[0] != n_hist || last->ne[1] != nr || last->ne[2] != n_s || last->ne[3] != 1) {
-            return false;
-        }
-        if (last->nb[0] != sizeof(float) || last->nb[1] != concat_node->nb[1] || last->nb[2] != concat_node->nb[2] ||
-            last->view_offs != (size_t)n_t * sizeof(float)) {
-            return false;
-        }
-        if (cell->op != GGML_OP_VIEW || cell->type != GGML_TYPE_F32) {
-            return false;
-        }
-        if (cell->ne[0] != n_hist * nr || cell->ne[1] != n_s || cell->ne[2] != 1 || cell->ne[3] != 1 ||
-            cell->nb[0] != sizeof(float)) {
-            return false;
-        }
-        args.s_in      = s_in;
-        args.x_in      = x_in;
-        args.state_dst = cell;
-        end_prefix     = k_cpy + 1;
-        return true;
     }
 
     return false;
@@ -5600,7 +5701,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 const void * cell_base = m.args.state_dst->view_src ? m.args.state_dst->view_src->data : m.args.state_dst->data;
                 alias_ok = m.args.state_dst->data != nullptr &&
                            cell_base != out_base && cell_base != x_base &&
-                           (cell_base != s_base || m.out_node->ne[1] <= 32);
+                           (cell_base != s_base || (m.out_node->ne[1] <= 32 && (m.args.n_state_slots <= 1 || m.out_node->ne[2] == 1)));
             }
             if (alias_ok) {
                 ggml_cuda_op_ssm_conv_fused_concat(*cuda_ctx, m.conv_node, m.args, m.bias_add, m.silu_node);

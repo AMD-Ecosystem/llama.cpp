@@ -4289,7 +4289,12 @@ void llm_graph_context::build_conv_state_store(
     const size_t row_size  = s->nb[1];
     const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
 
-    if (cparams.n_rs_seq == 0) {
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_MMVQ_MC) && GGML_HIP_RDNA4M_OPT_MMVQ_MC
+    const bool rdna4m_skip_conv_snaps = llama_hip_rdna4m_mmvq_mc_enabled() && n > (int64_t) cparams.n_rs_seq + 1;
+#else
+    const bool rdna4m_skip_conv_snaps = false;
+#endif
+    if (cparams.n_rs_seq == 0 || rdna4m_skip_conv_snaps) {
         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
                 n_cols, channels, n_seqs,
                 conv_x->nb[1], conv_x->nb[2],

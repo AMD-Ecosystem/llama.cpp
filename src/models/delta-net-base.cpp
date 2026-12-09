@@ -130,8 +130,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
 
-    // op writes the last min(n_seq_tokens, K) snapshots; trailing slots are left unwritten
+    // op writes the last min(n_seq_tokens, K) snapshots when n_seq_tokens <= K;
+    // for prefill ubatches (n_seq_tokens > K), rs_max == 0 so only slot 0 (final state) is written/used
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_MMVQ_MC) && GGML_HIP_RDNA4M_OPT_MMVQ_MC
+    const int64_t n_written = (llama_hip_rdna4m_mmvq_mc_enabled() && n_seq_tokens > K) ? 1 : std::min<int64_t>(n_seq_tokens, K);
+#else
     const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
+#endif
 
     // write the produced snapshots into the recurrent cache (snapshot slot i -> rollback group i)
     ggml_tensor * src = ggml_view_3d(ctx0, gdn_out,
