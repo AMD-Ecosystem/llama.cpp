@@ -6,6 +6,7 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/hip-rdna4m-config.cuh"
 #include "ggml-cuda/graph.cuh"
+#include "ggml-cuda/roctx-profile.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -5902,9 +5903,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                ggml_roctx_op_scope roctx_op_guard(cgraph, i);
+
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    roctx_op_guard.record_fusion(cgraph, i, nodes_to_skip);
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -6041,6 +6045,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    ggml_roctx_graph_scope roctx_graph_guard(cgraph, cuda_ctx->device, use_cuda_graph, cuda_graph_update_required);
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
