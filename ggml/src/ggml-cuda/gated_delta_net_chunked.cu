@@ -264,6 +264,7 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
 
             float acc0 = 0.0f;
             float acc1 = 0.0f;
+#pragma unroll 1
             for (int s = 0; s < HEAD_DIM; s += 2) {
                 acc0 += lhs[s]     * s_k[col_j][s];
                 acc1 += lhs[s + 1] * s_k[col_j][s + 1];
@@ -298,6 +299,7 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
         __syncthreads();
 
         // Y[r][c] = V[r][c]*beta[r] - sum_a K[r][a]*beta[r]*exp(g_cs[r]) * S[a][c]
+#pragma unroll 1
         for (int r = 0; r < CHUNK; r++) {
             float ks0 = 0.0f;
             float ks1 = 0.0f;
@@ -347,6 +349,7 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
         __syncthreads();
 
         // out[i][c] = sum_a S[a][c]*Q[i][a]*exp(g_cs[i]) + sum_t v_new[t][c]*qk[i][t]
+#pragma unroll 1
         for (int i = 0; i < CHUNK; i++) {
             float qs0 = 0.0f;
             float qs1 = 0.0f;
@@ -390,6 +393,7 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
             state1[u] *= chunk_decay;
         }
 
+#pragma unroll 1
         for (int t = 0; t < CHUNK; t++) {
             const float decayed0 = s_decay_end[t] * s_y[t][col0];
             const float decayed1 = s_decay_end[t] * s_y[t][col1];

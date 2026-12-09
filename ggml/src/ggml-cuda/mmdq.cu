@@ -15,6 +15,7 @@
 #if (defined(GGML_USE_HIP) && defined(RDNA3))
 typedef _Float16 mmdq_half16_t __attribute__((ext_vector_type(16)));
 typedef float    mmdq_float8_t __attribute__((ext_vector_type(8)));
+typedef uint32_t mmdq_u32x4_t  __attribute__((ext_vector_type(4)));
 #endif // (defined(GGML_USE_HIP) && defined(RDNA3))
 
 // GGML_CUDA_MMDQ_PERM_UNPACK=0 at compile time selects the shift/mask unpack
@@ -579,48 +580,48 @@ static __global__ void mul_mat_dq(
         }
     }
 
-    uint4         ry[nload_y];
+    mmdq_u32x4_t   ry[nload_y];
     mmdq_raw<type> rx[nload_x];
 
-    auto load_global = [&](const int k0) {
-#pragma unroll
-        for (int i = 0; i < nload_y; ++i) {
-            const int idx = tid + i*nthreads;
-            const int t   = t0 + idx/(MMDQ_BK/8);
-            const int c   = idx % (MMDQ_BK/8);
-            if (t < t_end) {
-                const int row = has_ids ? ids.ids_src1[t] : t;
-                ry[i] = *(const uint4 *) (y + (int64_t) row*ncols_x + k0 + 8*c);
-            } else {
-                ry[i] = make_uint4(0, 0, 0, 0);
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < nload_x; ++i) {
-            const int idx = tid + i*nthreads;
-            if constexpr (glu) {
-                const int r = idx/tpr;
-                const int o = min(o0 + (r/32)*16 + r % 16, nrows_x - 1);
-                mmdq_load(rx[i], ((r/16) % 2 ? epi.x_up : x) + o*stride_row_x, k0/QK_K, k0 % QK_K, idx % tpr);
-            } else {
-                const int o = min(o0 + idx/tpr, nrows_x - 1);
-                mmdq_load(rx[i], x + o*stride_row_x, k0/QK_K, k0 % QK_K, idx % tpr);
-            }
-        }
-    };
+#define MMDQ_LOAD_GLOBAL(K0_ARG) do { \
+        const int _k0 = (K0_ARG); \
+        _Pragma("unroll") \
+        for (int i = 0; i < nload_y; ++i) { \
+            const int idx = tid + i*nthreads; \
+            const int t   = t0 + idx/(MMDQ_BK/8); \
+            const int c   = idx % (MMDQ_BK/8); \
+            const int tc  = min(t, t_end - 1); \
+            const int row = has_ids ? ids.ids_src1[tc] : tc; \
+            ry[i] = *(const mmdq_u32x4_t *) (y + (int64_t) row*ncols_x + _k0 + 8*c); \
+        } \
+        _Pragma("unroll") \
+        for (int i = 0; i < nload_x; ++i) { \
+            const int idx = tid + i*nthreads; \
+            if constexpr (glu) { \
+                const int r = idx/tpr; \
+                const int o = min(o0 + (r/32)*16 + r % 16, nrows_x - 1); \
+                mmdq_load(rx[i], ((r/16) % 2 ? epi.x_up : x) + o*stride_row_x, _k0/QK_K, _k0 % QK_K, idx % tpr); \
+            } else { \
+                const int o = min(o0 + idx/tpr, nrows_x - 1); \
+                mmdq_load(rx[i], x + o*stride_row_x, _k0/QK_K, _k0 % QK_K, idx % tpr); \
+            } \
+        } \
+    } while (0)
 
-    auto store_lds = [&](const int k0) {
-#pragma unroll
-        for (int i = 0; i < nload_y; ++i) {
-            const int idx = tid + i*nthreads;
-            *(uint4 *) (sy + (idx/(MMDQ_BK/8))*LDK + 8*(idx % (MMDQ_BK/8))) = ry[i];
-        }
-#pragma unroll
-        for (int i = 0; i < nload_x; ++i) {
-            const int idx = tid + i*nthreads;
-            mmdq_store(rx[i], sx + (idx/tpr)*LDK, k0 % QK_K, idx % tpr);
-        }
-    };
+#define MMDQ_STORE_LDS(K0_ARG) do { \
+        const int _k0 = (K0_ARG); \
+        _Pragma("unroll") \
+        for (int i = 0; i < nload_y; ++i) { \
+            const int idx = tid + i*nthreads; \
+            const int t = t0 + idx/(MMDQ_BK/8); \
+            *(mmdq_u32x4_t *) (sy + (idx/(MMDQ_BK/8))*LDK + 8*(idx % (MMDQ_BK/8))) = t < t_end ? ry[i] : mmdq_u32x4_t{0, 0, 0, 0}; \
+        } \
+        _Pragma("unroll") \
+        for (int i = 0; i < nload_x; ++i) { \
+            const int idx = tid + i*nthreads; \
+            mmdq_store(rx[i], sx + (idx/tpr)*LDK, _k0 % QK_K, idx % tpr); \
+        } \
+    } while (0)
 
     mmdq_float8_t acc[TT][TO];
 #pragma unroll
@@ -631,14 +632,14 @@ static __global__ void mul_mat_dq(
         }
     }
 
-    load_global(k_lo);
-    store_lds(k_lo);
+    MMDQ_LOAD_GLOBAL(k_lo);
+    MMDQ_STORE_LDS(k_lo);
     __syncthreads();
 
     for (int k0 = k_lo; k0 < k_hi; k0 += MMDQ_BK) {
         const bool has_next = k0 + MMDQ_BK < k_hi;
         if (has_next) {
-            load_global(k0 + MMDQ_BK);
+            MMDQ_LOAD_GLOBAL(k0 + MMDQ_BK);
         }
 
 #pragma unroll
@@ -668,7 +669,9 @@ static __global__ void mul_mat_dq(
 
         if (has_next) {
             __syncthreads();
-            store_lds(k0 + MMDQ_BK);
+            MMDQ_STORE_LDS(k0 + MMDQ_BK);
+#undef MMDQ_LOAD_GLOBAL
+#undef MMDQ_STORE_LDS
             __syncthreads();
         }
     }
@@ -850,48 +853,50 @@ static __global__ void mul_mat_dq_moe(
     }
 
     // the weights and activations of the next chunk are loaded to registers while the current chunk is used
-    uint4 ry[nload];
+    mmdq_u32x4_t ry[nload];
     mmdq_raw<type> raw[2];
     mmdq_raw<type> raw_next[2];
 
-    auto load_y = [&](const int kc) {
-#pragma unroll
-        for (int i = 0; i < nload; ++i) {
-            const int idx = tid + i*nthreads;
-            const int t   = idx / (MMDQ_MOE_KC/8);
-            const int c   = idx % (MMDQ_MOE_KC/8);
-            const int row = s_rows[t];
-            ry[i] = row >= 0 && kc + 8*c < ncols_x ? *(const uint4 *) (y + (int64_t) row*ncols_x + kc + 8*c) : make_uint4(0, 0, 0, 0);
-        }
-    };
-    auto store_y = [&]() {
-#pragma unroll
-        for (int i = 0; i < nload; ++i) {
-            const int idx = tid + i*nthreads;
-            *(uint4 *) (sy + (idx / (MMDQ_MOE_KC/8))*LDK + 8*(idx % (MMDQ_MOE_KC/8))) = ry[i];
-        }
-    };
-    auto load_x = [&](mmdq_raw<type> * r, const int kc) {
-#pragma unroll
-        for (int j = 0; j < MMDQ_MOE_KC/64; ++j) {
-            const int k = kc + 64*j;
-            if (k < ncols_x) {
-                mmdq_load(r[j], xrow, k/QK_K, k % QK_K, h);
-            }
-        }
-    };
+#define MMDQ_MOE_LOAD_Y(KC_ARG) do { \
+        const int _kc = (KC_ARG); \
+        _Pragma("unroll") \
+        for (int i = 0; i < nload; ++i) { \
+            const int idx = tid + i*nthreads; \
+            const int t   = idx / (MMDQ_MOE_KC/8); \
+            const int c   = idx % (MMDQ_MOE_KC/8); \
+            const int row = s_rows[t]; \
+            ry[i] = row >= 0 && _kc + 8*c < ncols_x ? *(const mmdq_u32x4_t *) (y + (int64_t) row*ncols_x + _kc + 8*c) : mmdq_u32x4_t{0, 0, 0, 0}; \
+        } \
+    } while (0)
+#define MMDQ_MOE_STORE_Y() do { \
+        _Pragma("unroll") \
+        for (int i = 0; i < nload; ++i) { \
+            const int idx = tid + i*nthreads; \
+            *(mmdq_u32x4_t *) (sy + (idx / (MMDQ_MOE_KC/8))*LDK + 8*(idx % (MMDQ_MOE_KC/8))) = ry[i]; \
+        } \
+    } while (0)
+#define MMDQ_MOE_LOAD_X(R_ARG, KC_ARG) do { \
+        const int _kc = (KC_ARG); \
+        _Pragma("unroll") \
+        for (int j = 0; j < MMDQ_MOE_KC/64; ++j) { \
+            const int k = _kc + 64*j; \
+            if (k < ncols_x) { \
+                mmdq_load((R_ARG)[j], xrow, k/QK_K, k % QK_K, h); \
+            } \
+        } \
+    } while (0)
 
     __syncthreads(); // s_rows
-    load_x(raw, 0);
-    load_y(0);
-    store_y();
+    MMDQ_MOE_LOAD_X(raw, 0);
+    MMDQ_MOE_LOAD_Y(0);
+    MMDQ_MOE_STORE_Y();
     __syncthreads();
 
     for (int kc = 0; kc < ncols_x; kc += MMDQ_MOE_KC) {
         const bool has_next = kc + MMDQ_MOE_KC < ncols_x;
         if (has_next) {
-            load_x(raw_next, kc + MMDQ_MOE_KC);
-            load_y(kc + MMDQ_MOE_KC);
+            MMDQ_MOE_LOAD_X(raw_next, kc + MMDQ_MOE_KC);
+            MMDQ_MOE_LOAD_Y(kc + MMDQ_MOE_KC);
         }
 
 #pragma unroll
@@ -944,7 +949,10 @@ static __global__ void mul_mat_dq_moe(
                 raw[j] = raw_next[j];
             }
             __syncthreads();
-            store_y();
+            MMDQ_MOE_STORE_Y();
+#undef MMDQ_MOE_LOAD_Y
+#undef MMDQ_MOE_STORE_Y
+#undef MMDQ_MOE_LOAD_X
             __syncthreads();
         }
     }

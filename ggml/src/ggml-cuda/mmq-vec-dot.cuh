@@ -202,6 +202,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
         constexpr int ntiles = J/tile_C::J;
         static_assert(I == 64, "unexpected RDNA3.5 J=128 tile height");
 
+#pragma unroll 1
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
             const int k0 = k00 + k01;
 
