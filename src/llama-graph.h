@@ -7,11 +7,30 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <memory>
 #include <set>
 #include <functional>
 #include <map>
+
+static inline bool llama_hip_rdna4m_mmvq_mc_enabled() {
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_MMVQ_MC) && GGML_HIP_RDNA4M_OPT_MMVQ_MC
+    auto env_on = [](const char * name, bool def_val) {
+        const char * v = std::getenv(name);
+        if (!v || v[0] == '\0') {
+            return def_val;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "OFF") != 0 &&
+               std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0 &&
+               std::strcmp(v, "FALSE") != 0;
+    };
+    static const bool enabled = env_on("GGML_HIP_RDNA4M_OPT", true) && env_on("GGML_HIP_RDNA4M_OPT_MMVQ_MC", true);
+    return enabled;
+#else
+    return false;
+#endif
+}
 
 struct ggml_cgraph;
 struct ggml_context;
