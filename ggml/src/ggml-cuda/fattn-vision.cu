@@ -8,6 +8,7 @@
 typedef _Float16 fv_h16 __attribute__((ext_vector_type(16)));
 typedef _Float16 fv_h8  __attribute__((ext_vector_type(8)));
 typedef float    fv_f8  __attribute__((ext_vector_type(8)));
+typedef uint32_t fv_u4  __attribute__((ext_vector_type(4)));
 #endif
 
 static constexpr int FV_NW = 8;        // waves per block, 16 queries per wave
@@ -149,44 +150,47 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
     }
 
     // each load item is one 16 byte chunk of two consecutive K/V rows, so V can be written transposed as 32 bit pairs
-    uint4 kr[NLD][2];
-    uint4 vr[NLD][2];
-    auto load_regs = [&](const int k0) {
-#pragma unroll
-        for (int i = 0; i < NLD; ++i) {
-            const int c   = tid + i*NT;
-            const int row = 2*(c / NCH);
-            const int ch  = c % NCH;
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                kr[i][r] = make_uint4(0, 0, 0, 0);
-                vr[i][r] = make_uint4(0, 0, 0, 0);
-                if (c < BK/2*NCH && k0 + row + r < nkv) {
-                    kr[i][r] = *(const uint4 *) (K + (k0 + row + r)*nbk1 + ch*16);
-                    vr[i][r] = *(const uint4 *) (V + (k0 + row + r)*nbv1 + ch*16);
-                }
-            }
-        }
-    };
-    auto store_lds = [&]() {
-#pragma unroll
-        for (int i = 0; i < NLD; ++i) {
-            const int c   = tid + i*NT;
-            const int row = 2*(c / NCH);
-            const int ch  = c % NCH;
-            if (c < BK/2*NCH) {
-                *(uint4 *) (Ks + (row + 0)*SK + ch*8) = kr[i][0];
-                *(uint4 *) (Ks + (row + 1)*SK + ch*8) = kr[i][1];
-                const uint32_t * v0 = (const uint32_t *) &vr[i][0];
-                const uint32_t * v1 = (const uint32_t *) &vr[i][1];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    *(uint32_t *) (Vt + (ch*8 + 2*j + 0)*SV + row) = (v0[j] & 0x0000FFFFu) | (v1[j] << 16);
-                    *(uint32_t *) (Vt + (ch*8 + 2*j + 1)*SV + row) = (v0[j] >> 16)         | (v1[j] & 0xFFFF0000u);
-                }
-            }
-        }
-    };
+    fv_u4 kr[NLD][2];
+    fv_u4 vr[NLD][2];
+#define FV_LOAD_REGS(K0_ARG) do { \
+        const int _k0 = (K0_ARG); \
+        _Pragma("unroll") \
+        for (int i = 0; i < NLD; ++i) { \
+            const int c   = tid + i*NT; \
+            const int row = 2*(c / NCH); \
+            const int ch  = c % NCH; \
+            if (c < BK/2*NCH) { \
+                _Pragma("unroll") \
+                for (int r = 0; r < 2; ++r) { \
+                    const int kv = min(_k0 + row + r, nkv - 1); \
+                    kr[i][r] = *(const fv_u4 *) (K + kv*nbk1 + ch*16); \
+                    vr[i][r] = *(const fv_u4 *) (V + kv*nbv1 + ch*16); \
+                } \
+            } \
+        } \
+    } while (0)
+#define FV_STORE_LDS(K0_ARG) do { \
+        const int _k0 = (K0_ARG); \
+        _Pragma("unroll") \
+        for (int i = 0; i < NLD; ++i) { \
+            const int c   = tid + i*NT; \
+            const int row = 2*(c / NCH); \
+            const int ch  = c % NCH; \
+            if (c < BK/2*NCH) { \
+                const fv_u4 k0v = _k0 + row + 0 < nkv ? kr[i][0] : fv_u4{0, 0, 0, 0}; \
+                const fv_u4 k1v = _k0 + row + 1 < nkv ? kr[i][1] : fv_u4{0, 0, 0, 0}; \
+                const fv_u4 v0v = _k0 + row + 0 < nkv ? vr[i][0] : fv_u4{0, 0, 0, 0}; \
+                const fv_u4 v1v = _k0 + row + 1 < nkv ? vr[i][1] : fv_u4{0, 0, 0, 0}; \
+                *(fv_u4 *) (Ks + (row + 0)*SK + ch*8) = k0v; \
+                *(fv_u4 *) (Ks + (row + 1)*SK + ch*8) = k1v; \
+                _Pragma("unroll") \
+                for (int j = 0; j < 4; ++j) { \
+                    *(uint32_t *) (Vt + (ch*8 + 2*j + 0)*SV + row) = (v0v[j] & 0x0000FFFFu) | (v1v[j] << 16); \
+                    *(uint32_t *) (Vt + (ch*8 + 2*j + 1)*SV + row) = (v0v[j] >> 16)         | (v1v[j] & 0xFFFF0000u); \
+                } \
+            } \
+        } \
+    } while (0)
 
     float m = -INFINITY; // running max of the query column (log2 domain)
     float l = 0.0f;      // partial row sum, the other half-wave holds the rest
@@ -214,16 +218,18 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
 
     int t = next_tile(0);
     if (t < ntiles) {
-        load_regs(t*BK);
+        FV_LOAD_REGS(t*BK);
     }
     while (t < ntiles) {
         __syncthreads();
-        store_lds();
+        FV_STORE_LDS(t*BK);
         __syncthreads();
         const int t_next = next_tile(t + 1);
         if (t_next < ntiles) {
-            load_regs(t_next*BK);
+            FV_LOAD_REGS(t_next*BK);
         }
+#undef FV_LOAD_REGS
+#undef FV_STORE_LDS
 
         // s[st][v] = S^T[key st*16 + 2*v + hl][query lr]
         fv_f8 s[NST];
