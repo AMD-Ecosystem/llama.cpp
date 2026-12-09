@@ -29,10 +29,18 @@
 //     - CMake  : -DGGML_HIP_RDNA4M_OPT_MMVQ=ON/OFF        (default ON)
 //     - Runtime: GGML_HIP_RDNA4M_OPT_MMVQ=0/1             (default 1 / ON)
 //
-//   [Group 3] Multi-Column (N=2..8) MMVQ & MMQ Crossover (Unpack-Once multi-col
-//             MMVQ, multi-col Gate+Up+GLU / ResAdd fusion, N=5 MMQ J=16 switch):
+//   [Group 3] Multi-Column (N=2..8) MMVQ & MMQ Crossover (LDS-staged multi-col
+//             MMVQ, multi-col Gate+Up+GLU / ResAdd fusion, N=5 MMQ J=16 switch,
+//             prefill n_tokens > K rollback snapshot trimming):
 //     - CMake  : -DGGML_HIP_RDNA4M_OPT_MMVQ_MC=ON/OFF     (default ON)
 //     - Runtime: GGML_HIP_RDNA4M_OPT_MMVQ_MC=0/1          (default 1 / ON)
+//
+//   [Group 4] Model-Free N-Gram Speculative Decode Policy (on-device GDN
+//             n_rs_seq rollback for ngram-*, llama-server auto ngram-cache):
+//     - CMake  : -DGGML_HIP_RDNA4M_OPT_SPEC=ON/OFF        (default ON)
+//     - Runtime: GGML_HIP_RDNA4M_OPT_SPEC=0/1             (default 0 / OFF)
+//     - Tuning : GGML_HIP_RDNA4M_NGRAM_MAX=N              (host ngram-cache cap,
+//                                                          default 262144 / ~25 MiB)
 //
 //   Cross-GPU override (compatible non-gfx117x RDNA3/RDNA4 HIP GPUs):
 //     - CMake  : -DGGML_HIP_RDNA4M_OPT_ALL_TARGETS=ON/OFF (default OFF)
@@ -58,6 +66,9 @@
 #    ifndef GGML_HIP_RDNA4M_OPT_MMVQ_MC
 #        define GGML_HIP_RDNA4M_OPT_MMVQ_MC 1
 #    endif
+#    ifndef GGML_HIP_RDNA4M_OPT_SPEC
+#        define GGML_HIP_RDNA4M_OPT_SPEC 1
+#    endif
 #else
 #    undef GGML_HIP_RDNA4M_OPT_PREFILL
 #    undef GGML_HIP_RDNA4M_MMQ
@@ -65,12 +76,14 @@
 #    undef GGML_HIP_RDNA4M_SSM_CONV
 #    undef GGML_HIP_RDNA4M_OPT_MMVQ
 #    undef GGML_HIP_RDNA4M_OPT_MMVQ_MC
+#    undef GGML_HIP_RDNA4M_OPT_SPEC
 #    define GGML_HIP_RDNA4M_OPT_PREFILL  0
 #    define GGML_HIP_RDNA4M_MMQ          0
 #    define GGML_HIP_RDNA4M_GDN_MMA      0
 #    define GGML_HIP_RDNA4M_SSM_CONV     0
 #    define GGML_HIP_RDNA4M_OPT_MMVQ     0
 #    define GGML_HIP_RDNA4M_OPT_MMVQ_MC  0
+#    define GGML_HIP_RDNA4M_OPT_SPEC     0
 #endif
 
 static inline bool ggml_hip_rdna4m_env_enabled(const char * name, bool default_val = true) {
@@ -171,6 +184,15 @@ static inline bool ggml_hip_rdna4m_mmvq_mc_arch_enabled(const int cc) {
            (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc));
 #else
     GGML_UNUSED(cc);
+    return false;
+#endif
+}
+
+static inline bool ggml_hip_rdna4m_spec_enabled() {
+#if GGML_HIP_RDNA4M_OPT_SPEC
+    static const bool spec_on = ggml_hip_rdna4m_env_enabled("GGML_HIP_RDNA4M_OPT_SPEC", false);
+    return spec_on && ggml_hip_rdna4m_opt_enabled();
+#else
     return false;
 #endif
 }

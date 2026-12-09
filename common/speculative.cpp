@@ -2680,7 +2680,27 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
-        sinfos[seq_id].cache_size = 0;
+        auto & sinfo = sinfos[seq_id];
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+        if (common_hip_rdna4m_spec_enabled()) {
+            static const size_t max_entries = []() -> size_t {
+                const char * v = std::getenv("GGML_HIP_RDNA4M_NGRAM_MAX");
+                if (v && v[0] != '\0') {
+                    const long long parsed = std::atoll(v);
+                    if (parsed > 0) {
+                        return size_t(parsed);
+                    }
+                }
+                return 262144u; // ~25 MiB cap on host memory for long-running server sessions
+            }();
+            if (sinfo.ngram_cache_context.size() > max_entries) {
+                SPC_TRC("ngram_cache_context size (%zu) exceeds cap (%zu) - resetting\n",
+                        sinfo.ngram_cache_context.size(), max_entries);
+                common_ngram_cache().swap(sinfo.ngram_cache_context);
+            }
+        }
+#endif
+        sinfo.cache_size = 0;
     }
 
     void draft_one(
@@ -2699,6 +2719,24 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         inp.push_back(dparams.id_last);
 
         if (sinfo.cache_size < inp.size()) {
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+            if (common_hip_rdna4m_spec_enabled()) {
+                static const size_t max_entries = []() -> size_t {
+                    const char * v = std::getenv("GGML_HIP_RDNA4M_NGRAM_MAX");
+                    if (v && v[0] != '\0') {
+                        const long long parsed = std::atoll(v);
+                        if (parsed > 0) {
+                            return size_t(parsed);
+                        }
+                    }
+                    return 262144u;
+                }();
+                if (sinfo.ngram_cache_context.size() > max_entries * 2) {
+                    common_ngram_cache().swap(sinfo.ngram_cache_context);
+                    sinfo.cache_size = 0;
+                }
+            }
+#endif
             // Update context ngram cache with the full history so n-grams
             // ending at the new tokens have their preceding context
             common_ngram_cache_update(
@@ -2771,7 +2809,12 @@ static common_ngram_map get_common_ngram_map(
 static std::unique_ptr<common_speculative_impl_ngram_cache> create_state_ngram_cache(
         const common_speculative_config & config,
         uint32_t n_seq) {
-    uint16_t n_draft = 8; // TODO get from config?
+    uint16_t n_draft = 8;
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+    if (common_hip_rdna4m_spec_enabled() && config.params.draft.n_max > 0 && config.params.draft.n_max != 3) {
+        n_draft = uint16_t(config.params.draft.n_max);
+    }
+#endif
 
     return std::make_unique<common_speculative_impl_ngram_cache>(config.params, n_seq, n_draft);
 }
@@ -2915,9 +2958,16 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                 n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
                 break;
-            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
-                n_max = std::max(n_max, (int32_t) 8);
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
+                int32_t cfg_max = 8;
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+                if (common_hip_rdna4m_spec_enabled() && spec->draft.n_max > 0 && spec->draft.n_max != 3) {
+                    cfg_max = spec->draft.n_max;
+                }
+#endif
+                n_max = std::max(n_max, cfg_max);
                 break;
+            }
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
                 break;

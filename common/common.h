@@ -20,6 +20,28 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+static inline bool common_hip_rdna4m_env_enabled(const char * name, bool def_val) {
+    const char * v = std::getenv(name);
+    if (!v || v[0] == '\0') {
+        return def_val;
+    }
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "OFF") != 0 &&
+           std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "FALSE") != 0;
+}
+
+static inline bool common_hip_rdna4m_spec_enabled() {
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+    static const bool enabled = common_hip_rdna4m_env_enabled("GGML_HIP_RDNA4M_OPT", true) &&
+                                common_hip_rdna4m_env_enabled("GGML_HIP_RDNA4M_OPT_SPEC", false);
+    return enabled;
+#else
+    return false;
+#endif
+}
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -415,6 +437,45 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+        if (common_hip_rdna4m_spec_enabled()) {
+            constexpr uint32_t k_max_ngram_rs_seq = 16u;
+            uint32_t n_rs = 0u;
+            for (auto t : types) {
+                switch (t) {
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+                        n_rs = std::max<uint32_t>(n_rs, std::max<int32_t>(0, draft.n_max));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                        n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_simple.size_m, k_max_ngram_rs_seq));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                        n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_map_k.size_m, k_max_ngram_rs_seq));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                        n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(ngram_map_k4v.size_m, k_max_ngram_rs_seq));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                        n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(std::max<int32_t>(0, ngram_mod.n_max), k_max_ngram_rs_seq));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
+                        const uint32_t n_cache = (draft.n_max > 0 && draft.n_max != 3) ? uint32_t(draft.n_max) : 8u;
+                        n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(n_cache, k_max_ngram_rs_seq));
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+            return n_rs;
+        }
+#endif
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||

@@ -66,12 +66,25 @@ int main(int argc, char ** argv) {
     llama_context * ctx_dft = params.speculative.draft.ctx_dft;
 
     // check if the context supports partial sequence removal
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+    const auto seq_rm_type_tgt = common_context_can_seq_rm(ctx_tgt);
+    const auto seq_rm_type_dft = common_context_can_seq_rm(ctx_dft);
+    const bool use_ckpt_tgt = seq_rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    const bool use_ckpt_dft = seq_rm_type_dft == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+
+    if (use_ckpt_tgt) {
+        LOG_INF("speculative decoding will use checkpoints (context does not support partial sequence removal)\n");
+    } else if (common_hip_rdna4m_spec_enabled() && seq_rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+        LOG_INF("speculative decoding will use on-device recurrent state snapshots (n_rs_seq = %u)\n", llama_n_rs_seq(ctx_tgt));
+    }
+#else
     const bool use_ckpt_tgt = common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
     const bool use_ckpt_dft = common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
     if (use_ckpt_tgt) {
         LOG_INF("speculative decoding will use checkpoints (context does not support partial sequence removal)\n");
     }
+#endif
 
     // Tokenize the prompt
     std::vector<llama_token> inp;
@@ -202,8 +215,14 @@ int main(int argc, char ** argv) {
 
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+            const bool need_ckpt_tgt = use_ckpt_tgt ||
+                (seq_rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+#else
+            const bool need_ckpt_tgt = use_ckpt_tgt;
+#endif
             if (!draft.empty()) {
-                if (use_ckpt_tgt) {
+                if (need_ckpt_tgt) {
                     ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
@@ -218,10 +237,21 @@ int main(int argc, char ** argv) {
             }
         } else {
             // we have a previous (partial) draft to reuse from checkpoint restoration
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+            GGML_ASSERT(!ckpt.empty());
+#else
             if (use_ckpt_tgt) {
                 GGML_ASSERT(!ckpt.empty());
             }
+#endif
         }
+
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+        const bool step_ckpt_tgt = use_ckpt_tgt ||
+            (seq_rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+#else
+        const bool step_ckpt_tgt = use_ckpt_tgt;
+#endif
 
         // always have a token to evaluate from before - id_last
         batch_tgt.clear();
@@ -245,7 +275,7 @@ int main(int argc, char ** argv) {
 
         // only save the sampler sampler state if we use checkpoints
         common_sampler_ptr smpl_save;
-        if (use_ckpt_tgt) {
+        if (step_ckpt_tgt) {
             smpl_save.reset(common_sampler_clone(smpl.get()));
         }
 
@@ -268,7 +298,7 @@ int main(int argc, char ** argv) {
         // check for partial draft acceptance:
         // if the context doesn't support partial sequence removal, restore the checkpoint
         // and make the accepted tokens the new partial draft for the next iteration
-        if (use_ckpt_tgt && ids.size() - 1 < n_draft) {
+        if (step_ckpt_tgt && ids.size() - 1 < n_draft) {
             LOG_DBG("partial acceptance: %zu < %zu, restoring checkpoint\n", ids.size() - 1, n_draft);
 
             draft = std::move(ids);

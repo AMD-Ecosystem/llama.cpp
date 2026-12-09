@@ -126,12 +126,47 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_batch = params.n_ubatch;
         }
 
-        if (params.n_parallel < 0) {
+        const bool n_parallel_was_auto = params.n_parallel < 0;
+        if (n_parallel_was_auto) {
             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
 
             params.n_parallel = 4;
             params.kv_unified = true;
         }
+
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+        if (role_type == SERVER_ROLE_INSTANCE &&
+                common_hip_rdna4m_spec_enabled() &&
+                !params.embedding &&
+                (params.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED || params.pooling_type == LLAMA_POOLING_TYPE_NONE) &&
+                !params.speculative.has_dft() &&
+                (params.speculative.types.empty() ||
+                 (params.speculative.types.size() == 1 && params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE)) &&
+                std::getenv("LLAMA_ARG_SPEC_TYPE") == nullptr) {
+            bool has_hip_gpu = false;
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                if (!dev) {
+                    continue;
+                }
+                const auto dtype = ggml_backend_dev_type(dev);
+                const char * dname = ggml_backend_dev_name(dev);
+                if ((dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
+                        dname && std::strncmp(dname, "ROCm", 4) == 0) {
+                    has_hip_gpu = true;
+                    break;
+                }
+            }
+            if (has_hip_gpu) {
+                params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_CACHE };
+                if (n_parallel_was_auto) {
+                    params.n_parallel = 1;
+                }
+                SRV_INF("RDNA4_M model-free speculative decoding enabled (GGML_HIP_RDNA4M_OPT_SPEC=1 -> spec-type = ngram-cache, n_parallel = %d; pass -np N to override slots)\n",
+                        params.n_parallel);
+            }
+        }
+#endif // defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
     }
 
     // size the KV pool from --kv-unified-per-slot, unless the user pinned it with -c

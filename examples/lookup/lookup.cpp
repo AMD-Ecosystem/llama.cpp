@@ -28,6 +28,12 @@ int main(int argc, char ** argv){
 
     // max. number of additional tokens to draft if match is found
     const int n_draft = params.speculative.draft.n_max;
+#if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
+    if (common_hip_rdna4m_spec_enabled() &&
+            (params.speculative.types.empty() || params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE)) {
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
+    }
+#endif
 
     const auto output_limits = common_speculative_get_output_limits(params.n_batch, params.n_parallel, n_draft);
     params.n_outputs_max = output_limits.total;
