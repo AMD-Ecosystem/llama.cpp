@@ -15,6 +15,14 @@ namespace ggml_hip_rdna4m_gdn {
 constexpr int D = 128;
 using bf16      = nv_bfloat16;
 
+__device__ __forceinline__ void gdn_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 template <int R, int C> struct matrix {
     bf16 hi[R * C], lo[R * C];
 
@@ -34,10 +42,11 @@ template <int R, int C> struct matrix {
     }
 
     __device__ __forceinline__ void store(int r, int c, float x) {
-        const int  i = index(r, c);
-        const bf16 h = __float2bfloat16(x);
-        hi[i]        = h;
-        lo[i]        = __float2bfloat16(x - __bfloat162float(h));
+        const int    i  = index(r, c);
+        const auto   h  = __float22bfloat162_rn(make_float2(x, 0.0f));
+        const float2 rf = __bfloat1622float2(h);
+        hi[i]           = h.x;
+        lo[i]           = __float22bfloat162_rn(make_float2(x - rf.x, 0.0f)).x;
     }
 };
 
@@ -118,10 +127,19 @@ __device__ __forceinline__ void product2(
 }
 
 template <int R, int C> __device__ __forceinline__ void store_transposed(matrix<R, C> & m, const acc & x, int r, int c) {
+#if !defined(AMD_WMMA_256B_AVAILABLE)
+    const int row_m  = c + (threadIdx.x & 15);
+    const int col_m0 = r + ((threadIdx.x >> 4) << 3);
+#pragma unroll
+    for (int i = 0; i < acc::ne; i += 2) {
+        m.store2(row_m, col_m0 + i, make_float2(x.x[i], x.x[i + 1]));
+    }
+#else
 #pragma unroll
     for (int i = 0; i < acc::ne; ++i) {
         m.store(c + acc::get_j(i), r + acc::get_i(i), x.x[i]);
     }
+#endif
 }
 #endif // defined(AMD_WMMA_AVAILABLE)
 
@@ -221,7 +239,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             const int ti = warp + j * WARPS;
             store_transposed(s.scratch.state_t, state[j], (ti / (V / N)) * 16, (ti % (V / N)) * N);
         }
-        __syncthreads();
+        gdn_lds_barrier();
         if constexpr (PREFETCH) {
             if (t0 + C < a.n_tokens) {
                 read_qk(t0 + C, next_q, next_k);
@@ -272,7 +290,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         if constexpr (SPLIT_PROJECTION) {
             project();
         }
-        __syncthreads();
+        gdn_lds_barrier();
         for (int row = warp; row < C; row += WARPS) {
             constexpr int X_LEN = (C + 31) / 32;
             float         x[X_LEN];
@@ -302,14 +320,14 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         if constexpr (!SPLIT_PROJECTION) {
             project();
         }
-        __syncthreads();
+        gdn_lds_barrier();
         for (int ti = warp; ti < PROJ_TILES; ti += WARPS) {
             const int r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
             acc       x;
             product<C, false, false>(x, s.inverse, s.delta_t, r, c);
             store_transposed(s.scratch.solved_t, x, r, c);
         }
-        __syncthreads();
+        gdn_lds_barrier();
         for (int ti = (SPLIT_PROJECTION ? warp - 4 : warp); ti < PROJ_TILES && (!SPLIT_PROJECTION || warp >= 4);
              ti += (SPLIT_PROJECTION ? 4 : WARPS)) {
             const int r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
@@ -338,7 +356,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             k_t.hi[dst_i]   = s.k.hi[src_i];
             k_t.lo[dst_i]   = s.k.lo[src_i];
         }
-        __syncthreads();
+        gdn_lds_barrier();
         const float decay = expf(s.prefix[valid - 1]);
         if constexpr (C == 16 && (WARPS % (V / N)) == 0) {
             const int  c_fixed = (warp % (V / N)) * N;
@@ -368,7 +386,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                 product<C, false, false>(state[j], k_t, s.delta_t, r, c);
             }
         }
-        __syncthreads();
+        gdn_lds_barrier();
     }
 #pragma unroll
     for (int j = 0; j < PER_WARP; ++j) {
