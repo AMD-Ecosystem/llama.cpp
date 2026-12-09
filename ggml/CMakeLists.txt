@@ -224,6 +224,7 @@ option(GGML_HIP_RDNA4M_OPT_MMVQ             "ggml: compile RDNA4_M single-column
 option(GGML_HIP_RDNA4M_OPT_MMVQ_MC          "ggml: compile RDNA4_M multi-column (N=2..8) MMVQ/MMQ envelope & prefill rollback trim" ON)
 option(GGML_HIP_RDNA4M_OPT_SPEC             "ggml: compile RDNA4_M model-free ngram speculative decode policy (runtime default OFF)" ON)
 option(GGML_HIP_RDNA4M_OPT_ALL_TARGETS      "ggml: enable compatible RDNA4_M optimizations by default on other RDNA3/RDNA4 HIP GPUs" OFF)
+option(GGML_HIP_ROCTX                       "ggml: enable ROCTx markers for rocprofv3 profiling (runtime default OFF)" ON)
 option(GGML_HIP_EXPORT_METRICS              "ggml: enable kernel perf metrics output"         OFF)
 option(GGML_HIP_UNSAFE_MATH                 "ggml: compile HIP with -funsafe-math-optimizations" OFF)
 option(GGML_MUSA_GRAPHS                     "ggml: use MUSA graph, experimental, unstable"    OFF)

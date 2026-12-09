@@ -1,35 +1,42 @@
-# HIP RDNA4_M (`gfx117x`) Prefill & MMVQ Optimization Guide
+# HIP RDNA4_M (`gfx117x`) Prefill, MMVQ & Speculative Decode Optimization Guide
 
-This document describes the operator-level **HIP RDNA4_M (`gfx1170` / `gfx1171`) Prefill and MMVQ optimization suite** for AMD RDNA4_M GPUs and compatible AMD HIP targets.
+This document describes the **HIP RDNA4_M (`gfx1170` / `gfx1171`) Prefill, Single/Multi-Column MMVQ, and Speculative Decode optimization suite** for AMD RDNA4_M GPUs and compatible AMD HIP targets.
 
-The optimizations are partitioned into **three orthogonal operator groups**, each independently controllable at **both compile time (CMake `-D` options)** and **runtime (environment variables, no rebuild needed)**:
+The optimizations are partitioned into **four orthogonal functional groups** plus optional zero-sync ROCTx profiling markers, each independently controllable at **both compile time (CMake `-D` options)** and **runtime (environment variables, no rebuild needed)**:
 
 | Group | Scope | Compile-Time CMake Option (Default) | **Runtime Env Var (Default)** |
 | :--- | :--- | :--- | :--- |
-| **Master Switch** | Governs all three optimization groups | `-DGGML_HIP_RDNA4M_OPT=ON` | `GGML_HIP_RDNA4M_OPT=1` (**ON**) |
-| **Group 1: Prefill** | `Q4_K/Q5_K/Q6_K` INT8 WMMA MMQ + `SwiGLU`/`ADD` fusion + `GDN WMMA` + dual-pointer `SSM_CONV` fusion | `-DGGML_HIP_RDNA4M_OPT_PREFILL=ON` | `GGML_HIP_RDNA4M_OPT_PREFILL=1` (**ON**) |
+| **Master Switch** | Governs all four RDNA4_M optimization groups | `-DGGML_HIP_RDNA4M_OPT=ON` | `GGML_HIP_RDNA4M_OPT=1` (**ON**) |
+| **Group 1: Prefill** | `Q4_K/Q5_K/Q6_K` INT8 WMMA MMQ + `SwiGLU`/`ADD` fusion + `GDN WMMA` + dual-pointer `SSM_CONV` (+ multi-slot `SET_ROWS`) fusion | `-DGGML_HIP_RDNA4M_OPT_PREFILL=ON` | `GGML_HIP_RDNA4M_OPT_PREFILL=1` (**ON**) |
 | **Group 2: Single-Column ($N=1$) MMVQ** | Double-buffered Wave32 `MMVQ` (`Q4_K/Q5_K` `VDR=4`, `Q6_K` `VDR=2`) + `Bias`/`GLU` fusion | `-DGGML_HIP_RDNA4M_OPT_MMVQ=ON` | `GGML_HIP_RDNA4M_OPT_MMVQ=1` (**ON**) |
-| **Group 3: Multi-Column ($N=2\dots 8$) MMVQ** | Unpack-Once multi-column `MMVQ` + multi-column `GLU`/`ADD` fusion + $N=5$ `MMQ J=16` crossover | `-DGGML_HIP_RDNA4M_OPT_MMVQ_MC=ON` | `GGML_HIP_RDNA4M_OPT_MMVQ_MC=1` (**ON**) |
+| **Group 3: Multi-Column ($N=2\dots 8$) Envelope** | LDS-staged multi-column `MMVQ` + multi-col `GLU`/`ADD` fusion + $N=5$ `MMQ J=16` crossover + prefill (`n_tokens > K`) rollback snapshot trimming | `-DGGML_HIP_RDNA4M_OPT_MMVQ_MC=ON` | `GGML_HIP_RDNA4M_OPT_MMVQ_MC=1` (**ON**) |
+| **Group 4: Model-Free N-Gram Speculative** | On-device GDN `n_rs_seq` rollback for `ngram-*` + `llama-server` auto `ngram-cache` (`n_parallel=1`) + host cache cap | `-DGGML_HIP_RDNA4M_OPT_SPEC=ON` | `GGML_HIP_RDNA4M_OPT_SPEC=0` (**OFF**) |
+| **ROCTx Profiling** | Zero-sync ROCTx graph/op/fusion JSON markers for `rocprofv3` | `-DGGML_HIP_ROCTX=ON` | `GGML_ROCTX_PROFILE=0` (**OFF**) |
 
 ---
 
 ## 1. Technical Overview
 
-### Group 1: Prefill Optimizations (`GGML_HIP_RDNA4M_OPT_PREFILL`)
+### Group 1: Prefill & Recurrent State Optimizations (`GGML_HIP_RDNA4M_OPT_PREFILL`)
 1. **`Q4_K` / `Q5_K` INT8 WMMA `PairMad24` (`mmq-rdna4m.cuh`)**: `ColOuter` L2-resident grid scheduling pins activation tiles inside L2, paired with bank-conflict-free LDS layouts, hoisted zero-point terms, sub-block accumulation, tail tiles, and fused `Gate + Up + SwiGLU` epilogues.
 2. **`Q6_K` Symmetric INT8 WMMA `QuadMad24` (`mmq-rdna4m-q6k.cuh`)**: Exploits symmetric `q6 - 32` encoding to omit `sums` staging, reducing shared-memory footprint to preserve workgroup occupancy and avoid `hipBLAS` cold-start overhead.
 3. **Graph-Level `MUL_MAT + ADD` Residual Fusion (`ggml-cuda.cu`, `mmq.cu`)**: Accumulates contiguous FP32 residual tensors directly in the `MMQ` epilogue.
-4. **Wave32 WMMA `Gated Delta Net` (`gated-delta-net-mma-rdna4m.cuh`)**: `16x16x16` BF16 WMMA with `bf162` XOR-swizzled LDS and `SPLIT_PROJECTION` overlap.
-5. **Dual-Pointer `CONCAT + CPY + SSM_CONV (+ Bias + SiLU)` Fusion (`ssm-conv.cu`, `ggml-cuda.cu`)**: Safe node rotation and single-pass dual-pointer convolution eliminating non-contiguous `CONCAT` copies.
+4. **Wave32 WMMA `Gated Delta Net` (`gated-delta-net-mma-rdna4m.cuh`)**: `16x16x16` BF16 WMMA with `bf162` XOR-swizzled LDS, packed `bf162` `store_transposed`, LDS-only chunk barriers, and `SPLIT_PROJECTION` overlap.
+5. **Dual-Pointer `CONCAT + CPY / SET_ROWS + SSM_CONV (+ Bias + SiLU)` Fusion (`ssm-conv.cu`, `ggml-cuda.cu`)**: Safe node rotation and single-pass dual-pointer convolution eliminating non-contiguous `CONCAT` copies on prefill (`CPY`), plus compile-time `multi_slot` specialization fusing the recurrent rollback subgraph (`CONCAT + ARANGE + SCALE + CAST + VIEW + SET_ROWS`) when `n_tokens <= K` (e.g., MTP / speculative verification).
 
 ### Group 2: Single-Column ($N=1$) Decode MMVQ (`GGML_HIP_RDNA4M_OPT_MMVQ`)
 - Dedicated Wave32 `rdna4m_mmvq_q45k_vdr4` (`Q4_K`/`Q5_K`) and `rdna4m_mmvq_q6k_vdr2` (`Q6_K`) kernels for single-token decoding (`ncols_dst == 1`):
   - Aligned vector weight loads, quad DPP broadcasts (`__builtin_amdgcn_mov_dpp`), `v_perm_b32` scale unpacking, and `v_dot4_i32_iu8` dot products.
   - Ping-pong software pipelining with compile-time `NONE` / `BIAS` / `GATE_UP` specialization.
 
-### Group 3: Multi-Column ($N=2\dots 8$) MMVQ & Crossover (`GGML_HIP_RDNA4M_OPT_MMVQ_MC`)
-- **Unpack-Once Multi-Column MMVQ (`rdna4m_mmvq_q45k_mc_vdr4`, `rdna4m_mmvq_q6k_mc_vdr2`)**: Reads and unpacks each quantized weight block once and sweeps across $N=2\dots 8$ `Q8_1` activation columns, with multi-column `Gate+Up+GLU` and `MUL_MAT+ADD` graph fusions.
+### Group 3: Multi-Column ($N=2\dots 8$) Envelope & Rollback Trim (`GGML_HIP_RDNA4M_OPT_MMVQ_MC`)
+- **LDS-Staged Multi-Column MMVQ (`rdna4m_mmvq_q45k_mc_vdr4`, `rdna4m_mmvq_q6k_mc_vdr2`)**: Stages `Q8_1` `y` activations cooperatively in bank-conflict-free LDS with exact `int32` pre-reductions while keeping double-buffered global weight loads in flight across barriers, paired with multi-column `Gate+Up+GLU` and `MUL_MAT+ADD` graph fusions.
 - **$N = 5$ Step-Latency Crossover**: Dispatches $N=2\dots 4$ to `rdna4m_mmvq_mc` and switches to INT8 WMMA `MMQ J_TILE=16` at $N \ge 5$ when Group 1 `MMQ` is active (falls back to `rdna4m_mmvq_mc` across $N=2\dots 8$ if Group 1 is disabled).
+- **Prefill (`n_tokens > K`) Rollback Snapshot Trimming**: Writes only slot 0 on prefill ubatches where `n_tokens > K` so neural MTP (`--spec-type draft-mtp`) and speculative verification preserve full prefill `GATED_DELTA_NET + CPY` and `CONCAT + CPY + SSM_CONV` fusions with 0% prefill regression.
+
+### Group 4: Opt-In Model-Free N-Gram Speculative Decode (`GGML_HIP_RDNA4M_OPT_SPEC`, Runtime Default OFF)
+- **Zero-Copy On-Device Recurrent Rollback**: Allocates bounded GPU recurrent state snapshot slots for model-free `ngram-*` modes (`COMMON_CONTEXT_SEQ_RM_TYPE_RS`) without CPU state checkpointing or replay.
+- **Zero-Flag `llama-server` Activation & Memory Cap**: Setting `GGML_HIP_RDNA4M_OPT_SPEC=1` at runtime auto-enables `ngram-cache` with `n_parallel = 1` (unless `-np N` is explicitly passed) and bounds `ngram_cache_context` growth (overridable via `GGML_HIP_RDNA4M_NGRAM_MAX`).
 
 ---
 
@@ -37,21 +44,24 @@ The optimizations are partitioned into **three orthogonal operator groups**, eac
 
 ### 1. CMake Build-Time Configuration
 
-Default build (all three operator groups compiled in and enabled):
+Default build (all four groups + ROCTx compiled in; Groups 1–3 active by default, Group 4 & ROCTx off at runtime until enabled via env var):
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DGPU_TARGETS=gfx1171 -DLLAMA_CURL=OFF
-cmake --build build --target llama-bench llama-server test-backend-ops -j"$(nproc)"
+cmake --build build --target llama-bench llama-server llama-speculative-simple test-backend-ops -j"$(nproc)"
 ```
 
 Compile-time group stripping:
 ```bash
-# Strip multi-column (N=2..8) MMVQ kernels; compile only Prefill + N=1 MMVQ
+# Strip Group 4 (model-free ngram speculative policy) at build time
+cmake -S . -B build -DGGML_HIP=ON -DGPU_TARGETS=gfx1171 -DGGML_HIP_RDNA4M_OPT_SPEC=OFF
+
+# Strip Group 3 (multi-column N=2..8 MMVQ & snapshot trim)
 cmake -S . -B build -DGGML_HIP=ON -DGPU_TARGETS=gfx1171 -DGGML_HIP_RDNA4M_OPT_MMVQ_MC=OFF
 
-# Strip Prefill optimizations; compile only MMVQ decode optimizations
+# Strip Group 1 (Prefill optimizations)
 cmake -S . -B build -DGGML_HIP=ON -DGPU_TARGETS=gfx1171 -DGGML_HIP_RDNA4M_OPT_PREFILL=OFF
 
-# Strip N=1 MMVQ decode kernels
+# Strip Group 2 (N=1 MMVQ decode kernels)
 cmake -S . -B build -DGGML_HIP=ON -DGPU_TARGETS=gfx1171 -DGGML_HIP_RDNA4M_OPT_MMVQ=OFF
 
 # Disable all RDNA4_M optimizations at compile time
@@ -62,21 +72,29 @@ cmake -S . -B build -DGGML_HIP=ON -DGPU_TARGETS=gfx1171 -DGGML_HIP_RDNA4M_OPT=OF
 ### 2. Runtime Environment Toggles (No Rebuild Required)
 
 ```bash
-# Disable all RDNA4_M optimizations (stock baseline):
+# Default mode (Prefill + N=1 MMVQ + Multi-column envelope ON; N-gram spec OFF):
+./build/bin/llama-server -m Qwen3.5-9B-Q4_K_M.gguf -c 8192 -ngl 99
+
+# Neural MTP speculative decoding (uses Group 3 LDS multi-column MMVQ + multi-slot SSM_CONV automatically):
+./build/bin/llama-server -m Qwen3.5-9B-Q4_K_M-mtp.gguf -c 8192 -ngl 99 --spec-type draft-mtp
+
+# Enable Group 4 (opt-in model-free ngram-cache speculative decoding):
+GGML_HIP_RDNA4M_OPT_SPEC=1 ./build/bin/llama-server -m Qwen3.5-9B-Q4_K_M.gguf -c 8192 -ngl 99
+
+# Disable all RDNA4_M optimizations (stock baseline for A/B comparison):
 GGML_HIP_RDNA4M_OPT=0 ./build/bin/llama-bench -m Qwen3.5-9B-Q4_K_M.gguf -p 512 -n 128 -ngl 99
 
-# Disable only Group 1 (Prefill), keeping MMVQ decode optimizations enabled:
+# Toggle individual groups for A/B testing:
 GGML_HIP_RDNA4M_OPT_PREFILL=0 ./build/bin/llama-bench -m Qwen3.5-9B-Q4_K_M.gguf -p 512 -n 128 -ngl 99
-
-# Disable only Group 2 (N=1 MMVQ), keeping Prefill optimizations enabled:
-GGML_HIP_RDNA4M_OPT_MMVQ=0 ./build/bin/llama-bench -m Qwen3.5-9B-Q4_K_M.gguf -p 512 -n 128 -ngl 99
-
-# Disable only Group 3 (Multi-column N=2..8 MMVQ & N=5 crossover):
+GGML_HIP_RDNA4M_OPT_MMVQ=0    ./build/bin/llama-bench -m Qwen3.5-9B-Q4_K_M.gguf -p 512 -n 128 -ngl 99
 GGML_HIP_RDNA4M_OPT_MMVQ_MC=0 ./build/bin/llama-bench -m Qwen3.5-9B-Q4_K_M.gguf -p 2,4,8 -n 0 -ngl 99
+
+# Enable zero-sync ROCTx markers under rocprofv3:
+GGML_ROCTX_PROFILE=1 rocprofv3 --marker-trace --kernel-trace -- ./build/bin/llama-bench -m Qwen3.5-9B-Q4_K_M.gguf -p 512 -n 32 -ngl 99
 ```
 
 #### Fine-Grained Group 1 (Prefill) Sub-Toggles (default `1` when `GGML_HIP_RDNA4M_OPT_PREFILL=1`)
-- `GGML_HIP_RDNA4M_MMQ=0/1`: Toggle `Q4_K/Q5_K/Q6_K` INT8 WMMA128 MMQ path
+- `GGML_HIP_RDNA4M_MMQ=0/1`: Toggle `Q4_K/Q5_K/Q6_K` INT8 WMMA MMQ path
 - `GGML_HIP_RDNA4M_Q6K=0/1`: Toggle `Q6_K` symmetric `QuadMad24` WMMA path
 - `GGML_HIP_RDNA4M_FUSE=0/1`: Toggle `Gate + Up + SwiGLU` MMQ fusion
 - `GGML_HIP_RDNA4M_RES_ADD=0/1`: Toggle `MUL_MAT + ADD` residual MMQ fusion
@@ -87,10 +105,20 @@ GGML_HIP_RDNA4M_OPT_MMVQ_MC=0 ./build/bin/llama-bench -m Qwen3.5-9B-Q4_K_M.gguf 
 
 ## 3. Relative Speedup (`gfx117x`, `Qwen3.5-9B-Q4_K_M`)
 
-All performance figures are normalized to the stock HIP baseline (`GGML_HIP_RDNA4M_OPT=0` = `1.00x`).
+All performance figures are reported as relative speedups against the stock HIP baseline (`GGML_HIP_RDNA4M_OPT=0` = `1.00x`) unless noted otherwise.
 
-| Group | `llama-bench` Workload | Stock Baseline (`OPT=0`) | **Relative Speedup (`OPT=1`)** |
+### `llama-bench` (`-b 2048 -ub 512 -t 8 -ngl 99 -fa 1 -r 3`)
+
+| Group | Workload | Stock Baseline (`OPT=0`) | **Relative Speedup (`OPT=1`)** |
 | :--- | :--- | ---: | ---: |
-| **Group 1: Prefill** | `pp143` / `pp512` / `pp2048` | `1.00x` | **`1.24x` / `1.28x` / `1.31x` (`+23.5%` / `+27.9%` / `+30.8%`)** |
-| **Group 2: Decode ($N=1$)** | `tg32` / `tg128` | `1.00x` | **`1.26x` / `1.26x` (`+26.1%` / `+25.6%`)** |
-| **Group 3: Multi-Column ($N=2\dots 8$)** | `pp2` / `pp3` / `pp4` / `pp8` | `1.00x` | **`1.37x` / `1.66x` / `1.59x` / `2.49x` (`+37.2%` / `+66.1%` / `+59.1%` / `+149.2%`)** |
+| **Group 1: Prefill** | `pp143` / `pp512` / `pp2048` | `1.00x` | **`1.23x` / `1.27x` / `1.33x` (`+23.4%` / `+26.8%` / `+33.3%`)** |
+| **Group 2: Decode ($N=1$)** | `tg32` / `tg128` | `1.00x` | **`1.27x` / `1.26x` (`+26.7%` / `+26.0%`)** |
+| **Group 3: Multi-Column ($N=2\dots 8$)** | `pp2` / `pp3` / `pp4` / `pp8` | `1.00x` | **`1.49x` / `1.84x` / `2.03x` / `2.50x` (`+49.2%` / `+83.6%` / `+102.6%` / `+149.7%`)** |
+
+### `llama-server` End-to-End (`-c 8192 -ngl 99`)
+
+| Mode | Model & Flags | Prefill Speedup (`1.7k–7.0k` tok) | Decode Speedup (`TG`) | Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| **Default (`SPEC=0`)** | `Qwen3.5-9B-Q4_K_M.gguf` | **`~1.27x–1.33x`** vs. stock (`OPT=0`) | **`~1.26x`** vs. stock (`OPT=0`) | `n_parallel=4`, standard decode (`1.00x` reference for `SPEC=1`) |
+| **Neural MTP (`SPEC=0`)** | `Qwen3.5-9B-Q4_K_M-mtp.gguf --spec-type draft-mtp -np 1` | **`1.39x–1.41x`** (`+39.3%–+41.0%` vs. stock) | **`1.60x–1.62x`** (`+59.6%–+61.6%` vs. stock) | `9.7x` faster 1st-request TTFT vs. stock |
+| **Opt-In N-Gram (`SPEC=1`)** | `GGML_HIP_RDNA4M_OPT_SPEC=1` (`Qwen3.5-9B-Q4_K_M.gguf`) | **`1.00x`** vs. `SPEC=0` (`0%` regression) | **`1.8x–3.9x`** vs. `SPEC=0` (`~3.4x–3.6x` on code refactor) | Model-free speculative decode (no separate draft model) |
