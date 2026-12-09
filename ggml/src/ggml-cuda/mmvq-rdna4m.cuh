@@ -650,9 +650,32 @@ __device__ __forceinline__ void rdna4m_dot_q45k_col_mc(
 #endif
 }
 
-template <ggml_type TYPE_X, int NCOLS, int M_ROWS, Rdna4mMmvqFuseMode FUSE_MODE>
+struct Rdna4mYBlockReg {
+    int4     q0;
+    int4     q1;
+    uint32_t ds;
+};
+
+__device__ __forceinline__ void rdna4m_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+template <int NCOLS>
+struct alignas(16) Rdna4mQ45KMcSharedY {
+    int4  u0[NCOLS][32];
+    int4  u1[NCOLS][32];
+    float d8_0[NCOLS][16];
+    float d8_1[NCOLS][16];
+    float d8_su0[NCOLS][16];
+    float d8_su1[NCOLS][16];
+};
+
+template <ggml_type TYPE_X, int M_ROWS, Rdna4mMmvqFuseMode FUSE_MODE>
 struct Rdna4mQ45KMcStageBuf {
-    Rdna4mYVecVdr4 y0[NCOLS <= 4 ? 1 : 0];
     uint32_t hdr_x[M_ROWS];
     uint4    qw_x[M_ROWS];
     uint2    qh_x[TYPE_X == GGML_TYPE_Q5_K ? M_ROWS : 1];
@@ -662,7 +685,7 @@ struct Rdna4mQ45KMcStageBuf {
 };
 
 template <ggml_type TYPE_X, int NCOLS, int WARPS_M, int M_ROWS, Rdna4mMmvqFuseMode FUSE_MODE>
-__global__ __launch_bounds__(WARPS_M * 32, 8)
+__global__ __launch_bounds__(WARPS_M * 32, (NCOLS <= 4) ? (16 / WARPS_M) : (12 / WARPS_M))
 static void rdna4m_mmvq_q45k_mc_vdr4(
         const char * __restrict__ vx, const block_q8_1 * __restrict__ vy,
         const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
@@ -675,14 +698,21 @@ static void rdna4m_mmvq_q45k_mc_vdr4(
                      channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                      sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
 #else
-    constexpr size_t BS      = (TYPE_X == GGML_TYPE_Q5_K) ? 176u : 144u;
-    constexpr size_t QS_BASE = (TYPE_X == GGML_TYPE_Q5_K) ? 48u  : 16u;
-    const int lane     = threadIdx.x;
-    const int warp_m   = __builtin_amdgcn_readfirstlane(int(threadIdx.y));
-    const int row_base = (int(blockIdx.x) * WARPS_M + warp_m) * M_ROWS;
-    if (row_base >= int(nrows_x)) {
+    if (int(blockIdx.x) * WARPS_M * M_ROWS >= int(nrows_x)) {
         return;
     }
+    constexpr size_t BS       = (TYPE_X == GGML_TYPE_Q5_K) ? 176u : 144u;
+    constexpr size_t QS_BASE  = (TYPE_X == GGML_TYPE_Q5_K) ? 48u  : 16u;
+    constexpr int    NTHREADS = WARPS_M * 32;
+    constexpr int    Y_TOTAL  = 32 * NCOLS;
+    constexpr int    Y_ITERS  = (Y_TOTAL + NTHREADS - 1) / NTHREADS;
+
+    __shared__ Rdna4mQ45KMcSharedY<NCOLS> sh_y;
+
+    const int lane     = threadIdx.x;
+    const int warp_m   = __builtin_amdgcn_readfirstlane(int(threadIdx.y));
+    const int tid      = warp_m * 32 + lane;
+    const int row_base = (int(blockIdx.x) * WARPS_M + warp_m) * M_ROWS;
 
     const uint32_t channel_dst = blockIdx.y;
     const uint32_t channel_x   = fastdiv(channel_dst, channel_ratio);
@@ -723,12 +753,68 @@ static void rdna4m_mmvq_q45k_mc_vdr4(
 
     const int n_sb    = int(ncols_x >> 8);
     const int n_steps = n_sb >> 2;
+    const int p_half  = lane >> 1;
+    const bool even_l = (lane & 1) == 0;
 
-    auto load_stage = [&](int step, Rdna4mQ45KMcStageBuf<TYPE_X, NCOLS, M_ROWS, FUSE_MODE> & b) __attribute__((always_inline)) {
-        const int kbx = step * 4 + s_blk;
-        if constexpr (NCOLS <= 4) {
-            b.y0[0] = rdna4m_load_y_vdr4(y_base, kbx, j, l);
+    auto load_y_global = [&](int step, Rdna4mYBlockReg (&yb)[Y_ITERS], int max_blk32) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int it = 0; it < Y_ITERS; ++it) {
+            const int idx = it * NTHREADS + tid;
+            if (idx < Y_TOTAL) {
+                const int c     = idx >> 5;
+                const int blk32 = idx & 31;
+                if (blk32 < max_blk32) {
+                    const block_q8_1 * bq8 = y_base + size_t(c) * stride_col_y + size_t(step * 32 + blk32);
+                    yb[it].ds = *reinterpret_cast<const uint32_t *>(&bq8->ds);
+                    const int * q0 = reinterpret_cast<const int *>(bq8->qs);
+                    const int * q1 = reinterpret_cast<const int *>(bq8->qs + 16);
+                    yb[it].q0 = make_int4(q0[0], q0[1], q0[2], q0[3]);
+                    yb[it].q1 = make_int4(q1[0], q1[1], q1[2], q1[3]);
+                } else {
+                    yb[it].ds = 0u;
+                    yb[it].q0 = make_int4(0, 0, 0, 0);
+                    yb[it].q1 = make_int4(0, 0, 0, 0);
+                }
+            }
         }
+    };
+
+    auto store_y_lds = [&](const Rdna4mYBlockReg (&yb)[Y_ITERS]) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int it = 0; it < Y_ITERS; ++it) {
+            const int idx = it * NTHREADS + tid;
+            if (idx < Y_TOTAL) {
+                const int c     = idx >> 5;
+                const int blk32 = idx & 31;
+                const int p     = blk32 >> 1;
+                const int bl    = blk32 & ~1;
+                int su = __builtin_amdgcn_sudot4(true, yb[it].q0.x, false, 0x01010101, 0,  false);
+                su     = __builtin_amdgcn_sudot4(true, yb[it].q0.y, false, 0x01010101, su, false);
+                su     = __builtin_amdgcn_sudot4(true, yb[it].q0.z, false, 0x01010101, su, false);
+                su     = __builtin_amdgcn_sudot4(true, yb[it].q0.w, false, 0x01010101, su, false);
+                su     = __builtin_amdgcn_sudot4(true, yb[it].q1.x, false, 0x01010101, su, false);
+                su     = __builtin_amdgcn_sudot4(true, yb[it].q1.y, false, 0x01010101, su, false);
+                su     = __builtin_amdgcn_sudot4(true, yb[it].q1.z, false, 0x01010101, su, false);
+                su     = __builtin_amdgcn_sudot4(true, yb[it].q1.w, false, 0x01010101, su, false);
+                const float d8    = __low2float(*reinterpret_cast<const half2 *>(&yb[it].ds));
+                const float d8_su = d8 * float(su);
+                if ((blk32 & 1) == 0) {
+                    sh_y.u0[c][bl]     = yb[it].q0;
+                    sh_y.u0[c][bl + 1] = yb[it].q1;
+                    sh_y.d8_0[c][p]    = d8;
+                    sh_y.d8_su0[c][p]  = d8_su;
+                } else {
+                    sh_y.u1[c][bl]     = yb[it].q0;
+                    sh_y.u1[c][bl + 1] = yb[it].q1;
+                    sh_y.d8_1[c][p]    = d8;
+                    sh_y.d8_su1[c][p]  = d8_su;
+                }
+            }
+        }
+    };
+
+    auto load_stage = [&](int step, Rdna4mQ45KMcStageBuf<TYPE_X, M_ROWS, FUSE_MODE> & b) __attribute__((always_inline)) {
+        const int kbx = min(step * 4 + s_blk, max(n_sb - 1, 0));
         const size_t k_off = size_t(kbx) * BS;
         #pragma unroll
         for (int r = 0; r < M_ROWS; ++r) {
@@ -749,114 +835,125 @@ static void rdna4m_mmvq_q45k_mc_vdr4(
         }
     };
 
-    auto compute_stage = [&](int step, const Rdna4mQ45KMcStageBuf<TYPE_X, NCOLS, M_ROWS, FUSE_MODE> & b) __attribute__((always_inline)) {
-        const int kbx = step * 4 + s_blk;
-        Rdna4mUnpackedQ45K ux[M_ROWS];
-        Rdna4mUnpackedQ45K ug[FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP ? M_ROWS : 1];
-        #pragma unroll
-        for (int r = 0; r < M_ROWS; ++r) {
-            const uint2 qhx = (TYPE_X == GGML_TYPE_Q5_K) ? b.qh_x[r] : make_uint2(0u, 0u);
-            ux[r] = rdna4m_unpack_q45k_row_mc<TYPE_X>(b.hdr_x[r], qhx, b.qw_x[r], sel_01, sel_2, sh_a, mask_a, rot0, rot1);
-            if constexpr (FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP) {
-                const uint2 qhg = (TYPE_X == GGML_TYPE_Q5_K) ? b.qh_g[r] : make_uint2(0u, 0u);
-                ug[r] = rdna4m_unpack_q45k_row_mc<TYPE_X>(b.hdr_g[r], qhg, b.qw_g[r], sel_01, sel_2, sh_a, mask_a, rot0, rot1);
-            }
+    auto compute_stage = [&](const Rdna4mQ45KMcStageBuf<TYPE_X, M_ROWS, FUSE_MODE> & b, int valid_sb) __attribute__((always_inline)) {
+        if (s_blk >= valid_sb) {
+            return;
         }
-
-        if constexpr (NCOLS <= 4) {
-            Rdna4mYVecVdr4 yc = b.y0[0];
+        if constexpr (FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP) {
             #pragma unroll
-            for (int c = 0; c < NCOLS; ++c) {
-                Rdna4mYVecVdr4 yn;
-                if (c + 1 < NCOLS) {
-                    yn = rdna4m_load_y_vdr4(y_base + size_t(c + 1) * stride_col_y, kbx, j, l);
-                }
-                int su0 = __builtin_amdgcn_sudot4(true, yc.u0.x, false, 0x01010101, 0,   false);
-                su0     = __builtin_amdgcn_sudot4(true, yc.u0.y, false, 0x01010101, su0, false);
-                su0     = __builtin_amdgcn_sudot4(true, yc.u0.z, false, 0x01010101, su0, false);
-                su0     = __builtin_amdgcn_sudot4(true, yc.u0.w, false, 0x01010101, su0, false);
-                int su1 = __builtin_amdgcn_sudot4(true, yc.u1.x, false, 0x01010101, 0,   false);
-                su1     = __builtin_amdgcn_sudot4(true, yc.u1.y, false, 0x01010101, su1, false);
-                su1     = __builtin_amdgcn_sudot4(true, yc.u1.z, false, 0x01010101, su1, false);
-                su1     = __builtin_amdgcn_sudot4(true, yc.u1.w, false, 0x01010101, su1, false);
-                const float d8_0   = __low2float(*reinterpret_cast<const half2 *>(&yc.ds0));
-                const float d8_1   = __low2float(*reinterpret_cast<const half2 *>(&yc.ds1));
-                const float d8_su0 = d8_0 * float(su0);
-                const float d8_su1 = d8_1 * float(su1);
+            for (int r = 0; r < M_ROWS; ++r) {
+                const uint2 qhx = (TYPE_X == GGML_TYPE_Q5_K) ? b.qh_x[r] : make_uint2(0u, 0u);
+                const uint2 qhg = (TYPE_X == GGML_TYPE_Q5_K) ? b.qh_g[r] : make_uint2(0u, 0u);
+                const Rdna4mUnpackedQ45K ux = rdna4m_unpack_q45k_row_mc<TYPE_X>(b.hdr_x[r], qhx, b.qw_x[r], sel_01, sel_2, sh_a, mask_a, rot0, rot1);
+                const Rdna4mUnpackedQ45K ug = rdna4m_unpack_q45k_row_mc<TYPE_X>(b.hdr_g[r], qhg, b.qw_g[r], sel_01, sel_2, sh_a, mask_a, rot0, rot1);
                 #pragma unroll
-                for (int r = 0; r < M_ROWS; ++r) {
-                    rdna4m_dot_q45k_col_mc(ux[r], yc.u0, yc.u1, d8_0, d8_1, d8_su0, d8_su1, acc_x[r][c]);
-                    if constexpr (FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP) {
-                        rdna4m_dot_q45k_col_mc(ug[r], yc.u0, yc.u1, d8_0, d8_1, d8_su0, d8_su1, acc_g[r][c]);
-                    }
-                }
-                if (c + 1 < NCOLS) {
-                    yc = yn;
+                for (int c = 0; c < NCOLS; ++c) {
+                    const int4  u0     = sh_y.u0[c][lane];
+                    const int4  u1     = sh_y.u1[c][lane];
+                    const float d8_0   = sh_y.d8_0[c][p_half];
+                    const float d8_1   = sh_y.d8_1[c][p_half];
+                    const float d8_su0 = even_l ? sh_y.d8_su0[c][p_half] : 0.0f;
+                    const float d8_su1 = even_l ? sh_y.d8_su1[c][p_half] : 0.0f;
+                    rdna4m_dot_q45k_col_mc(ux, u0, u1, d8_0, d8_1, d8_su0, d8_su1, acc_x[r][c]);
+                    rdna4m_dot_q45k_col_mc(ug, u0, u1, d8_0, d8_1, d8_su0, d8_su1, acc_g[r][c]);
                 }
             }
         } else {
             #pragma unroll
-            for (int c = 0; c < NCOLS; ++c) {
-                __builtin_amdgcn_sched_barrier(0);
-                const Rdna4mYVecVdr4 yc = rdna4m_load_y_vdr4(y_base + size_t(c) * stride_col_y, kbx, j, l);
-                int su0 = __builtin_amdgcn_sudot4(true, yc.u0.x, false, 0x01010101, 0,   false);
-                su0     = __builtin_amdgcn_sudot4(true, yc.u0.y, false, 0x01010101, su0, false);
-                su0     = __builtin_amdgcn_sudot4(true, yc.u0.z, false, 0x01010101, su0, false);
-                su0     = __builtin_amdgcn_sudot4(true, yc.u0.w, false, 0x01010101, su0, false);
-                int su1 = __builtin_amdgcn_sudot4(true, yc.u1.x, false, 0x01010101, 0,   false);
-                su1     = __builtin_amdgcn_sudot4(true, yc.u1.y, false, 0x01010101, su1, false);
-                su1     = __builtin_amdgcn_sudot4(true, yc.u1.z, false, 0x01010101, su1, false);
-                su1     = __builtin_amdgcn_sudot4(true, yc.u1.w, false, 0x01010101, su1, false);
-                const float d8_0   = __low2float(*reinterpret_cast<const half2 *>(&yc.ds0));
-                const float d8_1   = __low2float(*reinterpret_cast<const half2 *>(&yc.ds1));
-                const float d8_su0 = d8_0 * float(su0);
-                const float d8_su1 = d8_1 * float(su1);
-                #pragma unroll
-                for (int r = 0; r < M_ROWS; ++r) {
-                    rdna4m_dot_q45k_col_mc(ux[r], yc.u0, yc.u1, d8_0, d8_1, d8_su0, d8_su1, acc_x[r][c]);
-                    if constexpr (FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP) {
-                        rdna4m_dot_q45k_col_mc(ug[r], yc.u0, yc.u1, d8_0, d8_1, d8_su0, d8_su1, acc_g[r][c]);
+            for (int r0 = 0; r0 < M_ROWS; r0 += 2) {
+                const uint2 qhx0 = (TYPE_X == GGML_TYPE_Q5_K) ? b.qh_x[r0] : make_uint2(0u, 0u);
+                const Rdna4mUnpackedQ45K ux0 = rdna4m_unpack_q45k_row_mc<TYPE_X>(b.hdr_x[r0], qhx0, b.qw_x[r0], sel_01, sel_2, sh_a, mask_a, rot0, rot1);
+                Rdna4mUnpackedQ45K ux1{};
+                if constexpr (M_ROWS > 1) {
+                    if (r0 + 1 < M_ROWS) {
+                        const uint2 qhx1 = (TYPE_X == GGML_TYPE_Q5_K) ? b.qh_x[r0 + 1] : make_uint2(0u, 0u);
+                        ux1 = rdna4m_unpack_q45k_row_mc<TYPE_X>(b.hdr_x[r0 + 1], qhx1, b.qw_x[r0 + 1], sel_01, sel_2, sh_a, mask_a, rot0, rot1);
                     }
                 }
-                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int c = 0; c < NCOLS; ++c) {
+                    const int4  u0     = sh_y.u0[c][lane];
+                    const int4  u1     = sh_y.u1[c][lane];
+                    const float d8_0   = sh_y.d8_0[c][p_half];
+                    const float d8_1   = sh_y.d8_1[c][p_half];
+                    const float d8_su0 = even_l ? sh_y.d8_su0[c][p_half] : 0.0f;
+                    const float d8_su1 = even_l ? sh_y.d8_su1[c][p_half] : 0.0f;
+                    rdna4m_dot_q45k_col_mc(ux0, u0, u1, d8_0, d8_1, d8_su0, d8_su1, acc_x[r0][c]);
+                    if constexpr (M_ROWS > 1) {
+                        if (r0 + 1 < M_ROWS) {
+                            rdna4m_dot_q45k_col_mc(ux1, u0, u1, d8_0, d8_1, d8_su0, d8_su1, acc_x[r0 + 1][c]);
+                        }
+                    }
+                }
             }
         }
     };
 
     if (n_steps > 0) {
-        Rdna4mQ45KMcStageBuf<TYPE_X, NCOLS, M_ROWS, FUSE_MODE> buf0, buf1;
+        Rdna4mQ45KMcStageBuf<TYPE_X, M_ROWS, FUSE_MODE> buf0, buf1;
+        Rdna4mYBlockReg y_next[Y_ITERS];
+        load_y_global(0, y_next, 32);
+        __builtin_amdgcn_sched_barrier(0);
         load_stage(0, buf0);
+        __builtin_amdgcn_sched_barrier(0);
+        store_y_lds(y_next);
+        __syncthreads();
+
         int st = 0;
         #pragma unroll 1
         for (; st + 2 < n_steps; st += 2) {
+            load_y_global(st + 1, y_next, 32);
+            __builtin_amdgcn_sched_barrier(0);
             load_stage(st + 1, buf1);
             __builtin_amdgcn_sched_barrier(0);
-            compute_stage(st, buf0);
+            compute_stage(buf0, 4);
             __builtin_amdgcn_sched_barrier(0);
+            __syncthreads();
+            store_y_lds(y_next);
+            __syncthreads();
 
+            load_y_global(st + 2, y_next, 32);
+            __builtin_amdgcn_sched_barrier(0);
             load_stage(st + 2, buf0);
             __builtin_amdgcn_sched_barrier(0);
-            compute_stage(st + 1, buf1);
+            compute_stage(buf1, 4);
             __builtin_amdgcn_sched_barrier(0);
+            __syncthreads();
+            store_y_lds(y_next);
+            __syncthreads();
         }
         if (st + 1 < n_steps) {
+            load_y_global(st + 1, y_next, 32);
+            __builtin_amdgcn_sched_barrier(0);
             load_stage(st + 1, buf1);
             __builtin_amdgcn_sched_barrier(0);
-            compute_stage(st, buf0);
+            compute_stage(buf0, 4);
             __builtin_amdgcn_sched_barrier(0);
-            compute_stage(st + 1, buf1);
+            __syncthreads();
+            store_y_lds(y_next);
+            __syncthreads();
+            compute_stage(buf1, 4);
         } else {
-            compute_stage(st, buf0);
+            compute_stage(buf0, 4);
         }
     }
 
     if ((n_sb & 3) != 0) {
-        const int kbx = (n_steps << 2) + s_blk;
-        if (kbx < n_sb) {
-            Rdna4mQ45KMcStageBuf<TYPE_X, NCOLS, M_ROWS, FUSE_MODE> tail_buf;
-            load_stage(n_steps, tail_buf);
-            compute_stage(n_steps, tail_buf);
+        const int rem_sb = n_sb & 3;
+        if (n_steps > 0) {
+            __syncthreads();
         }
+        Rdna4mQ45KMcStageBuf<TYPE_X, M_ROWS, FUSE_MODE> tail_buf;
+        Rdna4mYBlockReg y_tail[Y_ITERS];
+        load_y_global(n_steps, y_tail, rem_sb * 8);
+        load_stage(n_steps, tail_buf);
+        store_y_lds(y_tail);
+        __syncthreads();
+        compute_stage(tail_buf, rem_sb);
+    }
+
+    if (row_base >= int(nrows_x)) {
+        return;
     }
 
     const size_t dst_off = size_t(sample_dst) * stride_sample_dst + size_t(channel_dst) * stride_channel_dst + size_t(row_base);
@@ -917,19 +1014,6 @@ __device__ __forceinline__ Rdna4mUnpackedQ6K rdna4m_unpack_q6k_row_mc(
     return u;
 }
 
-__device__ __forceinline__ Rdna4mYVecQ6K rdna4m_load_y_q6k(
-        const block_q8_1 * __restrict__ y_col, int kbx, int bq8_sub, int l4) {
-    const block_q8_1 * bq8 = y_col + 8 * kbx + bq8_sub;
-    Rdna4mYVecQ6K y;
-    y.ds0 = *reinterpret_cast<const uint32_t *>(&bq8[0].ds);
-    y.ds1 = *reinterpret_cast<const uint32_t *>(&bq8[2].ds);
-    const int * q0 = reinterpret_cast<const int *>(bq8[0].qs + 8 * l4);
-    const int * q1 = reinterpret_cast<const int *>(bq8[2].qs + 8 * l4);
-    y.u0 = make_int2(q0[0], q0[1]);
-    y.u1 = make_int2(q1[0], q1[1]);
-    return y;
-}
-
 __device__ __forceinline__ void rdna4m_dot_q6k_col_mc(
         const Rdna4mUnpackedQ6K & uw, const int2 & u0, const int2 & u1,
         int su0_m32, int su1_m32, float d8_0, float d8_1, float & acc) {
@@ -944,9 +1028,18 @@ __device__ __forceinline__ void rdna4m_dot_q6k_col_mc(
 #endif
 }
 
-template <int NCOLS, int M_ROWS, Rdna4mMmvqFuseMode FUSE_MODE>
+template <int NCOLS>
+struct alignas(16) Rdna4mQ6KMcSharedY {
+    int2  u0[NCOLS][32];
+    int2  u1[NCOLS][32];
+    float d8_0[NCOLS][8];
+    float d8_1[NCOLS][8];
+    int   su0_m32[NCOLS][16];
+    int   su1_m32[NCOLS][16];
+};
+
+template <int M_ROWS, Rdna4mMmvqFuseMode FUSE_MODE>
 struct Rdna4mQ6KMcStageBuf {
-    Rdna4mYVecQ6K y0[NCOLS <= 4 ? 1 : 0];
     uint2    vl_x[M_ROWS];
     uint2    vh_x[M_ROWS];
     uint32_t meta_x[M_ROWS];
@@ -956,7 +1049,7 @@ struct Rdna4mQ6KMcStageBuf {
 };
 
 template <int NCOLS, int WARPS_M, int M_ROWS, Rdna4mMmvqFuseMode FUSE_MODE>
-__global__ __launch_bounds__(WARPS_M * 32, 8)
+__global__ __launch_bounds__(WARPS_M * 32, 12 / WARPS_M)
 static void rdna4m_mmvq_q6k_mc_vdr2(
         const char * __restrict__ vx, const block_q8_1 * __restrict__ vy,
         const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
@@ -969,13 +1062,20 @@ static void rdna4m_mmvq_q6k_mc_vdr2(
                      channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                      sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
 #else
-    constexpr size_t BS = 210u;
-    const int lane     = threadIdx.x;
-    const int warp_m   = __builtin_amdgcn_readfirstlane(int(threadIdx.y));
-    const int row_base = (int(blockIdx.x) * WARPS_M + warp_m) * M_ROWS;
-    if (row_base >= int(nrows_x)) {
+    if (int(blockIdx.x) * WARPS_M * M_ROWS >= int(nrows_x)) {
         return;
     }
+    constexpr size_t BS       = 210u;
+    constexpr int    NTHREADS = WARPS_M * 32;
+    constexpr int    Y_TOTAL  = 16 * NCOLS;
+    constexpr int    Y_ITERS  = (Y_TOTAL + NTHREADS - 1) / NTHREADS;
+
+    __shared__ Rdna4mQ6KMcSharedY<NCOLS> sh_y;
+
+    const int lane     = threadIdx.x;
+    const int warp_m   = __builtin_amdgcn_readfirstlane(int(threadIdx.y));
+    const int tid      = warp_m * 32 + lane;
+    const int row_base = (int(blockIdx.x) * WARPS_M + warp_m) * M_ROWS;
 
     const uint32_t channel_dst = blockIdx.y;
     const uint32_t channel_x   = fastdiv(channel_dst, channel_ratio);
@@ -1013,12 +1113,77 @@ static void rdna4m_mmvq_q6k_mc_vdr2(
 
     const int n_sb    = int(ncols_x >> 8);
     const int n_steps = n_sb >> 1;
+    const int d_lane  = lane >> 2;
+    const int s_lane  = lane >> 1;
+    const bool even_l = (lane & 1) == 0;
+    GGML_UNUSED(bq8_sub);
+    GGML_UNUSED(l4);
 
-    auto load_stage = [&](int step, Rdna4mQ6KMcStageBuf<NCOLS, M_ROWS, FUSE_MODE> & b) __attribute__((always_inline)) {
-        const int kbx = step * 2 + s_blk;
-        if constexpr (NCOLS <= 4) {
-            b.y0[0] = rdna4m_load_y_q6k(y_base, kbx, bq8_sub, l4);
+    auto load_y_global = [&](int step, Rdna4mYBlockReg (&yb)[Y_ITERS], int max_blk16) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int it = 0; it < Y_ITERS; ++it) {
+            const int idx = it * NTHREADS + tid;
+            if (idx < Y_TOTAL) {
+                const int c     = idx >> 4;
+                const int blk16 = idx & 15;
+                if (blk16 < max_blk16) {
+                    const block_q8_1 * bq8 = y_base + size_t(c) * stride_col_y + size_t(step * 16 + blk16);
+                    yb[it].ds = *reinterpret_cast<const uint32_t *>(&bq8->ds);
+                    const int * q0 = reinterpret_cast<const int *>(bq8->qs);
+                    const int * q1 = reinterpret_cast<const int *>(bq8->qs + 16);
+                    yb[it].q0 = make_int4(q0[0], q0[1], q0[2], q0[3]);
+                    yb[it].q1 = make_int4(q1[0], q1[1], q1[2], q1[3]);
+                } else {
+                    yb[it].ds = 0u;
+                    yb[it].q0 = make_int4(0, 0, 0, 0);
+                    yb[it].q1 = make_int4(0, 0, 0, 0);
+                }
+            }
         }
+    };
+
+    auto store_y_lds = [&](const Rdna4mYBlockReg (&yb)[Y_ITERS]) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int it = 0; it < Y_ITERS; ++it) {
+            const int idx = it * NTHREADS + tid;
+            if (idx < Y_TOTAL) {
+                const int c     = idx >> 4;
+                const int blk16 = idx & 15;
+                const int bl    = ((blk16 & 8) << 1) | ((blk16 & 4) << 1) | ((blk16 & 1) << 2);
+                const int di    = bl >> 2;
+                const int si    = bl >> 1;
+                int su_lo = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yb[it].q0.x, 0,     false);
+                su_lo     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yb[it].q0.y, su_lo, false);
+                su_lo     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yb[it].q0.z, su_lo, false);
+                su_lo     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yb[it].q0.w, su_lo, false);
+                int su_hi = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yb[it].q1.x, 0,     false);
+                su_hi     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yb[it].q1.y, su_hi, false);
+                su_hi     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yb[it].q1.z, su_hi, false);
+                su_hi     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yb[it].q1.w, su_hi, false);
+                const float d8 = __low2float(*reinterpret_cast<const half2 *>(&yb[it].ds));
+                if ((blk16 & 2) == 0) {
+                    sh_y.u0[c][bl]          = make_int2(yb[it].q0.x, yb[it].q0.y);
+                    sh_y.u0[c][bl + 1]      = make_int2(yb[it].q0.z, yb[it].q0.w);
+                    sh_y.u0[c][bl + 2]      = make_int2(yb[it].q1.x, yb[it].q1.y);
+                    sh_y.u0[c][bl + 3]      = make_int2(yb[it].q1.z, yb[it].q1.w);
+                    sh_y.d8_0[c][di]        = d8;
+                    sh_y.su0_m32[c][si]     = su_lo;
+                    sh_y.su0_m32[c][si + 1] = su_hi;
+                } else {
+                    sh_y.u1[c][bl]          = make_int2(yb[it].q0.x, yb[it].q0.y);
+                    sh_y.u1[c][bl + 1]      = make_int2(yb[it].q0.z, yb[it].q0.w);
+                    sh_y.u1[c][bl + 2]      = make_int2(yb[it].q1.x, yb[it].q1.y);
+                    sh_y.u1[c][bl + 3]      = make_int2(yb[it].q1.z, yb[it].q1.w);
+                    sh_y.d8_1[c][di]        = d8;
+                    sh_y.su1_m32[c][si]     = su_lo;
+                    sh_y.su1_m32[c][si + 1] = su_hi;
+                }
+            }
+        }
+    };
+
+    auto load_stage = [&](int step, Rdna4mQ6KMcStageBuf<M_ROWS, FUSE_MODE> & b) __attribute__((always_inline)) {
+        const int kbx = min(step * 2 + s_blk, max(n_sb - 1, 0));
         const size_t k_off = size_t(kbx) * BS;
         #pragma unroll
         for (int r = 0; r < M_ROWS; ++r) {
@@ -1035,8 +1200,10 @@ static void rdna4m_mmvq_q6k_mc_vdr2(
         }
     };
 
-    auto compute_stage = [&](int step, const Rdna4mQ6KMcStageBuf<NCOLS, M_ROWS, FUSE_MODE> & b) __attribute__((always_inline)) {
-        const int kbx = step * 2 + s_blk;
+    auto compute_stage = [&](const Rdna4mQ6KMcStageBuf<M_ROWS, FUSE_MODE> & b, int valid_sb) __attribute__((always_inline)) {
+        if (s_blk >= valid_sb) {
+            return;
+        }
         Rdna4mUnpackedQ6K ux[M_ROWS];
         Rdna4mUnpackedQ6K ug[FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP ? M_ROWS : 1];
         #pragma unroll
@@ -1046,89 +1213,88 @@ static void rdna4m_mmvq_q6k_mc_vdr2(
                 ug[r] = rdna4m_unpack_q6k_row_mc(b.vl_g[r], b.vh_g[r], b.meta_g[r], rot0, rot1);
             }
         }
-
-        if constexpr (NCOLS <= 4) {
-            Rdna4mYVecQ6K yc = b.y0[0];
+        #pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const int2  u0      = sh_y.u0[c][lane];
+            const int2  u1      = sh_y.u1[c][lane];
+            const float d8_0    = sh_y.d8_0[c][d_lane];
+            const float d8_1    = sh_y.d8_1[c][d_lane];
+            const int   su0_m32 = even_l ? sh_y.su0_m32[c][s_lane] : 0;
+            const int   su1_m32 = even_l ? sh_y.su1_m32[c][s_lane] : 0;
             #pragma unroll
-            for (int c = 0; c < NCOLS; ++c) {
-                Rdna4mYVecQ6K yn;
-                if (c + 1 < NCOLS) {
-                    yn = rdna4m_load_y_q6k(y_base + size_t(c + 1) * stride_col_y, kbx, bq8_sub, l4);
+            for (int r = 0; r < M_ROWS; ++r) {
+                rdna4m_dot_q6k_col_mc(ux[r], u0, u1, su0_m32, su1_m32, d8_0, d8_1, acc_x[r][c]);
+                if constexpr (FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP) {
+                    rdna4m_dot_q6k_col_mc(ug[r], u0, u1, su0_m32, su1_m32, d8_0, d8_1, acc_g[r][c]);
                 }
-                int su0_m32 = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yc.u0.x, 0,       false);
-                su0_m32     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yc.u0.y, su0_m32, false);
-                int su1_m32 = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yc.u1.x, 0,       false);
-                su1_m32     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yc.u1.y, su1_m32, false);
-                const float d8_0 = __low2float(*reinterpret_cast<const half2 *>(&yc.ds0));
-                const float d8_1 = __low2float(*reinterpret_cast<const half2 *>(&yc.ds1));
-                #pragma unroll
-                for (int r = 0; r < M_ROWS; ++r) {
-                    rdna4m_dot_q6k_col_mc(ux[r], yc.u0, yc.u1, su0_m32, su1_m32, d8_0, d8_1, acc_x[r][c]);
-                    if constexpr (FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP) {
-                        rdna4m_dot_q6k_col_mc(ug[r], yc.u0, yc.u1, su0_m32, su1_m32, d8_0, d8_1, acc_g[r][c]);
-                    }
-                }
-                if (c + 1 < NCOLS) {
-                    yc = yn;
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int c = 0; c < NCOLS; ++c) {
-                __builtin_amdgcn_sched_barrier(0);
-                const Rdna4mYVecQ6K yc = rdna4m_load_y_q6k(y_base + size_t(c) * stride_col_y, kbx, bq8_sub, l4);
-                int su0_m32 = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yc.u0.x, 0,       false);
-                su0_m32     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yc.u0.y, su0_m32, false);
-                int su1_m32 = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yc.u1.x, 0,       false);
-                su1_m32     = __builtin_amdgcn_sudot4(true, int(0xE0E0E0E0u), true, yc.u1.y, su1_m32, false);
-                const float d8_0 = __low2float(*reinterpret_cast<const half2 *>(&yc.ds0));
-                const float d8_1 = __low2float(*reinterpret_cast<const half2 *>(&yc.ds1));
-                #pragma unroll
-                for (int r = 0; r < M_ROWS; ++r) {
-                    rdna4m_dot_q6k_col_mc(ux[r], yc.u0, yc.u1, su0_m32, su1_m32, d8_0, d8_1, acc_x[r][c]);
-                    if constexpr (FUSE_MODE == RDNA4M_MMVQ_FUSE_GATE_UP) {
-                        rdna4m_dot_q6k_col_mc(ug[r], yc.u0, yc.u1, su0_m32, su1_m32, d8_0, d8_1, acc_g[r][c]);
-                    }
-                }
-                __builtin_amdgcn_sched_barrier(0);
             }
         }
     };
 
     if (n_steps > 0) {
-        Rdna4mQ6KMcStageBuf<NCOLS, M_ROWS, FUSE_MODE> buf0, buf1;
+        Rdna4mQ6KMcStageBuf<M_ROWS, FUSE_MODE> buf0, buf1;
+        Rdna4mYBlockReg y_next[Y_ITERS];
+        load_y_global(0, y_next, 16);
+        __builtin_amdgcn_sched_barrier(0);
         load_stage(0, buf0);
+        __builtin_amdgcn_sched_barrier(0);
+        store_y_lds(y_next);
+        rdna4m_lds_barrier();
+
         int st = 0;
         #pragma unroll 1
         for (; st + 2 < n_steps; st += 2) {
+            load_y_global(st + 1, y_next, 16);
+            __builtin_amdgcn_sched_barrier(0);
             load_stage(st + 1, buf1);
             __builtin_amdgcn_sched_barrier(0);
-            compute_stage(st, buf0);
+            compute_stage(buf0, 2);
             __builtin_amdgcn_sched_barrier(0);
+            rdna4m_lds_barrier();
+            store_y_lds(y_next);
+            rdna4m_lds_barrier();
 
+            load_y_global(st + 2, y_next, 16);
+            __builtin_amdgcn_sched_barrier(0);
             load_stage(st + 2, buf0);
             __builtin_amdgcn_sched_barrier(0);
-            compute_stage(st + 1, buf1);
+            compute_stage(buf1, 2);
             __builtin_amdgcn_sched_barrier(0);
+            rdna4m_lds_barrier();
+            store_y_lds(y_next);
+            rdna4m_lds_barrier();
         }
         if (st + 1 < n_steps) {
+            load_y_global(st + 1, y_next, 16);
+            __builtin_amdgcn_sched_barrier(0);
             load_stage(st + 1, buf1);
             __builtin_amdgcn_sched_barrier(0);
-            compute_stage(st, buf0);
+            compute_stage(buf0, 2);
             __builtin_amdgcn_sched_barrier(0);
-            compute_stage(st + 1, buf1);
+            rdna4m_lds_barrier();
+            store_y_lds(y_next);
+            rdna4m_lds_barrier();
+            compute_stage(buf1, 2);
         } else {
-            compute_stage(st, buf0);
+            compute_stage(buf0, 2);
         }
     }
 
     if ((n_sb & 1) != 0) {
-        const int kbx = (n_steps << 1) + s_blk;
-        if (kbx < n_sb) {
-            Rdna4mQ6KMcStageBuf<NCOLS, M_ROWS, FUSE_MODE> tail_buf;
-            load_stage(n_steps, tail_buf);
-            compute_stage(n_steps, tail_buf);
+        if (n_steps > 0) {
+            rdna4m_lds_barrier();
         }
+        Rdna4mQ6KMcStageBuf<M_ROWS, FUSE_MODE> tail_buf;
+        Rdna4mYBlockReg y_tail[Y_ITERS];
+        load_y_global(n_steps, y_tail, 8);
+        load_stage(n_steps, tail_buf);
+        store_y_lds(y_tail);
+        rdna4m_lds_barrier();
+        compute_stage(tail_buf, 1);
+    }
+
+    if (row_base >= int(nrows_x)) {
+        return;
     }
 
     const size_t dst_off = size_t(sample_dst) * stride_sample_dst + size_t(channel_dst) * stride_channel_dst + size_t(row_base);
@@ -1189,8 +1355,6 @@ static inline bool ggml_cuda_try_mmvq_rdna4m(
         }
         const uint3 channel_ratio_fd = init_fastdiv_values(nchannels_dst / nchannels_x);
         const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst / nsamples_x);
-        constexpr int WARPS_M = 2;
-        const dim3 block(32, WARPS_M, 1);
 
         auto launch_mc_q45k = [&](auto type_tag, auto ncols_tag) -> bool {
             constexpr ggml_type TX = decltype(type_tag)::value;
@@ -1199,8 +1363,10 @@ static inline bool ggml_cuda_try_mmvq_rdna4m(
                 (fusion.gate != nullptr && (reinterpret_cast<uintptr_t>(fusion.gate) & 15u) != 0)) {
                 return false;
             }
+            constexpr int WARPS_M = 4;
+            const dim3 block(32, WARPS_M, 1);
             if (fusion.gate != nullptr) {
-                constexpr int M_ROWS = 1;
+                constexpr int M_ROWS = (NC <= 4 && TX == GGML_TYPE_Q4_K) ? 2 : 1;
                 const dim3 grid((nrows_x + WARPS_M * M_ROWS - 1) / (WARPS_M * M_ROWS), nchannels_dst, nsamples_dst);
                 rdna4m_mmvq_q45k_mc_vdr4<TX, NC, WARPS_M, M_ROWS, RDNA4M_MMVQ_FUSE_GATE_UP><<<grid, block, 0, stream>>>(
                     reinterpret_cast<const char *>(vx), reinterpret_cast<const block_q8_1 *>(vy), fusion, dst,
@@ -1209,7 +1375,7 @@ static inline bool ggml_cuda_try_mmvq_rdna4m(
                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
                 return true;
             }
-            constexpr int M_ROWS = 2;
+            constexpr int M_ROWS = (NC <= 4) ? ((TX == GGML_TYPE_Q4_K) ? 4 : 3) : 2;
             const dim3 grid((nrows_x + WARPS_M * M_ROWS - 1) / (WARPS_M * M_ROWS), nchannels_dst, nsamples_dst);
             if (fusion.x_bias != nullptr) {
                 rdna4m_mmvq_q45k_mc_vdr4<TX, NC, WARPS_M, M_ROWS, RDNA4M_MMVQ_FUSE_BIAS><<<grid, block, 0, stream>>>(
@@ -1233,8 +1399,10 @@ static inline bool ggml_cuda_try_mmvq_rdna4m(
                 (fusion.gate != nullptr && (reinterpret_cast<uintptr_t>(fusion.gate) & 1u) != 0)) {
                 return false;
             }
+            constexpr int WARPS_M = (NC <= 4) ? 2 : 4;
+            const dim3 block(32, WARPS_M, 1);
             if (fusion.gate != nullptr) {
-                constexpr int M_ROWS = 1;
+                constexpr int M_ROWS = (NC <= 4) ? 2 : 1;
                 const dim3 grid((nrows_x + WARPS_M * M_ROWS - 1) / (WARPS_M * M_ROWS), nchannels_dst, nsamples_dst);
                 rdna4m_mmvq_q6k_mc_vdr2<NC, WARPS_M, M_ROWS, RDNA4M_MMVQ_FUSE_GATE_UP><<<grid, block, 0, stream>>>(
                     reinterpret_cast<const char *>(vx), reinterpret_cast<const block_q8_1 *>(vy), fusion, dst,
@@ -1243,7 +1411,7 @@ static inline bool ggml_cuda_try_mmvq_rdna4m(
                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
                 return true;
             }
-            constexpr int M_ROWS = 2;
+            constexpr int M_ROWS = (NC <= 4) ? 4 : 2;
             const dim3 grid((nrows_x + WARPS_M * M_ROWS - 1) / (WARPS_M * M_ROWS), nchannels_dst, nsamples_dst);
             if (fusion.x_bias != nullptr) {
                 rdna4m_mmvq_q6k_mc_vdr2<NC, WARPS_M, M_ROWS, RDNA4M_MMVQ_FUSE_BIAS><<<grid, block, 0, stream>>>(
