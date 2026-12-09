@@ -208,7 +208,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
 }
 
 #if GGML_HIP_RDNA4M_SSM_CONV
-template <bool apply_silu, size_t split_d_inner, size_t d_conv, int64_t split_n_t>
+template <bool apply_silu, size_t split_d_inner, size_t d_conv, int64_t split_n_t, bool multi_slot = false>
 static __global__ void ssm_conv_dual_reg_f32(
         const char * __restrict__ s_ptr, const size_t s_nb0, const size_t s_nb1, const size_t s_nb2,
         const char * __restrict__ x_ptr, const size_t x_nb0, const size_t x_nb1, const size_t x_nb2,
@@ -216,7 +216,8 @@ static __global__ void ssm_conv_dual_reg_f32(
         const float * __restrict__ bias,
         char * __restrict__ dst_ptr, const size_t dst_nb0, const size_t dst_nb1, const size_t dst_nb2,
         char * __restrict__ cell_ptr, const size_t cell_nb1,
-        const int64_t n_t) {
+        const int64_t n_t,
+        const int64_t n_state_slots = 0, const size_t state_slot_nb1 = 0, const size_t state_chan_nb2 = 0) {
     const int     tid       = threadIdx.x;
     const int     bidx      = blockIdx.x;
     const int     bidy      = blockIdx.y;
@@ -248,6 +249,37 @@ static __global__ void ssm_conv_dual_reg_f32(
         hist[k] = (idx < n_hist)
             ? *(const float *)(s_ch + (size_t)idx * s_nb0)
             : *(const float *)(x_ch + (size_t)(idx - n_hist) * x_nb0);
+    }
+
+    if constexpr (multi_slot) {
+        char * slot_base = cell_ptr + (size_t)bidx * cell_nb1 + ch * state_chan_nb2;
+#pragma unroll 1
+        for (int64_t i = 0; i < local_n_t; ++i) {
+            const int64_t t   = t0 + i;
+            const float   cur = *(const float *)(x_ch + (size_t)t * x_nb0);
+            float sumf = b;
+#pragma unroll
+            for (size_t k = 0; k < d_conv - 1; ++k) {
+                sumf = fmaf(hist[k], w[k], sumf);
+            }
+            sumf = fmaf(cur, w[d_conv - 1], sumf);
+            *(float *)(y_ch + (size_t)t * dst_nb1) =
+                apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+#pragma unroll
+            for (size_t k = 0; k + 1 < d_conv - 1; ++k) {
+                hist[k] = hist[k + 1];
+            }
+            hist[d_conv - 2] = cur;
+            if (cell_ptr != nullptr && t >= n_t - n_state_slots) {
+                const size_t slot = (size_t)((n_t - 1) - t);
+                float * slot_out  = (float *)(slot_base + slot * state_slot_nb1);
+#pragma unroll
+                for (size_t k = 0; k < d_conv - 1; ++k) {
+                    slot_out[k] = hist[k];
+                }
+            }
+        }
+        return;
     }
 
     int64_t i = 0;
@@ -385,7 +417,8 @@ static __global__ void ssm_conv_dual_smem_f32(
 template <bool apply_silu>
 static void ssm_conv_dual_f32_cuda(
         const ggml_tensor * s_in, const ggml_tensor * x_in, const ggml_tensor * src1,
-        const ggml_tensor * bias, const ggml_tensor * out, ggml_tensor * state_dst, cudaStream_t stream) {
+        const ggml_tensor * bias, const ggml_tensor * out,
+        const ggml_cuda_ssm_conv_concat_args & concat_args, cudaStream_t stream) {
     constexpr int threads = 128;
     const int64_t nc  = src1->ne[0];
     const int64_t nr  = out->ne[0];
@@ -393,22 +426,37 @@ static void ssm_conv_dual_f32_cuda(
     const int64_t n_s = out->ne[2];
     GGML_ASSERT(nr % threads == 0);
 
+    const ggml_tensor * state_dst = concat_args.state_dst;
+    const bool use_multi_slot     = state_dst != nullptr && (concat_args.n_state_slots > 1 || concat_args.state_slot_nb1 != 0 ||
+                                     concat_args.state_chan_nb2 != (size_t)(nc - 1) * sizeof(float));
+
     const char *  s_d    = (const char *)  s_in->data;
     const char *  x_d    = (const char *)  x_in->data;
     const char *  w_d    = (const char *)  src1->data;
     const float * bias_d = bias      ? (const float *) bias->data  : nullptr;
     char *        dst_d  = (char *)        out->data;
     char *        cell_d = state_dst ? (char *)        state_dst->data : nullptr;
-    const size_t  cell_nb1 = state_dst ? state_dst->nb[1] : 0;
+    const size_t  cell_nb1 = state_dst ? (concat_args.state_seq_nb3 ? concat_args.state_seq_nb3 : state_dst->nb[1]) : 0;
 
     const bool x_chan_contig = (x_in->nb[1] == sizeof(float));
 
     auto launch_kernel = [&](auto NC) {
         constexpr int kNC = decltype(NC)::value;
-        if (n_t <= 32) {
+        if (use_multi_slot) {
+            GGML_ASSERT(n_t <= 32);
             constexpr int64_t split_n_t = 32;
             const dim3 blocks(n_s, nr / threads, 1);
-            ssm_conv_dual_reg_f32<apply_silu, threads, kNC, split_n_t><<<blocks, threads, 0, stream>>>(
+            ssm_conv_dual_reg_f32<apply_silu, threads, kNC, split_n_t, true><<<blocks, threads, 0, stream>>>(
+                s_d, s_in->nb[0], s_in->nb[1], s_in->nb[2],
+                x_d, x_in->nb[0], x_in->nb[1], x_in->nb[2],
+                w_d, src1->nb[1], bias_d,
+                dst_d, out->nb[0], out->nb[1], out->nb[2],
+                cell_d, cell_nb1, n_t,
+                concat_args.n_state_slots, concat_args.state_slot_nb1, concat_args.state_chan_nb2);
+        } else if (n_t <= 32) {
+            constexpr int64_t split_n_t = 32;
+            const dim3 blocks(n_s, nr / threads, 1);
+            ssm_conv_dual_reg_f32<apply_silu, threads, kNC, split_n_t, false><<<blocks, threads, 0, stream>>>(
                 s_d, s_in->nb[0], s_in->nb[1], s_in->nb[2],
                 x_d, x_in->nb[0], x_in->nb[1], x_in->nb[2],
                 w_d, src1->nb[1], bias_d,
@@ -417,7 +465,7 @@ static void ssm_conv_dual_f32_cuda(
         } else if (x_chan_contig) {
             constexpr int64_t split_n_t = 64;
             const dim3 blocks(n_s, nr / threads, (n_t + split_n_t - 1) / split_n_t);
-            ssm_conv_dual_reg_f32<apply_silu, threads, kNC, split_n_t><<<blocks, threads, 0, stream>>>(
+            ssm_conv_dual_reg_f32<apply_silu, threads, kNC, split_n_t, false><<<blocks, threads, 0, stream>>>(
                 s_d, s_in->nb[0], s_in->nb[1], s_in->nb[2],
                 x_d, x_in->nb[0], x_in->nb[1], x_in->nb[2],
                 w_d, src1->nb[1], bias_d,
@@ -473,9 +521,9 @@ void ggml_cuda_op_ssm_conv_fused_concat(
 
     cudaStream_t stream = ctx.stream();
     if (fuse_silu) {
-        ssm_conv_dual_f32_cuda<true>(s_in, x_in, src1, bias, out, concat_args.state_dst, stream);
+        ssm_conv_dual_f32_cuda<true>(s_in, x_in, src1, bias, out, concat_args, stream);
     } else {
-        ssm_conv_dual_f32_cuda<false>(s_in, x_in, src1, bias, out, concat_args.state_dst, stream);
+        ssm_conv_dual_f32_cuda<false>(s_in, x_in, src1, bias, out, concat_args, stream);
     }
 }
 #endif // GGML_HIP_RDNA4M_SSM_CONV
