@@ -33,9 +33,18 @@ static inline bool common_hip_rdna4m_env_enabled(const char * name, bool def_val
            std::strcmp(v, "FALSE") != 0;
 }
 
+static inline bool common_hip_rdna4m_opt_enabled() {
+#if defined(GGML_HIP_RDNA4M_OPT)
+    static const bool enabled = common_hip_rdna4m_env_enabled("GGML_HIP_RDNA4M_OPT", true);
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 static inline bool common_hip_rdna4m_spec_enabled() {
 #if defined(GGML_HIP_RDNA4M_OPT) && defined(GGML_HIP_RDNA4M_OPT_SPEC) && GGML_HIP_RDNA4M_OPT_SPEC
-    static const bool enabled = common_hip_rdna4m_env_enabled("GGML_HIP_RDNA4M_OPT", true) &&
+    static const bool enabled = common_hip_rdna4m_opt_enabled() &&
                                 common_hip_rdna4m_env_enabled("GGML_HIP_RDNA4M_OPT_SPEC", false);
     return enabled;
 #else

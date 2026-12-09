@@ -1531,6 +1531,54 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+
+#if defined(GGML_HIP_RDNA4M_OPT)
+            if (common_hip_rdna4m_opt_enabled() && params_base.warmup && spec_mtp &&
+                    llama_model_has_decoder(model_tgt) && !llama_model_has_encoder(model_tgt)) {
+                const int32_t n_warmup = std::min<int32_t>(64, std::min<int32_t>(n_ctx_slot(),
+                        std::min<int32_t>(llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt))));
+                if (n_warmup > 0) {
+                    SRV_TRC("warming up MTP target and draft contexts (n_tokens = %d) ...\n", n_warmup);
+
+                    std::vector<uint8_t> spec_state0;
+                    const bool has_spec_state = common_speculative_get_state(spec.get(), 0, spec_state0);
+
+                    llama_token tok_w = llama_vocab_bos(vocab);
+                    if (tok_w == LLAMA_TOKEN_NULL) {
+                        tok_w = llama_vocab_eos(vocab);
+                    }
+                    if (tok_w == LLAMA_TOKEN_NULL) {
+                        tok_w = 0;
+                    }
+
+                    const llama_tokens tmp_w(n_warmup, tok_w);
+                    common_batch wb = common_batch_get_one(ctx_tgt, tmp_w);
+                    if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, wb.get()) == 0) {
+                        llama_synchronize(ctx_tgt);
+                        common_speculative_process(spec.get(), wb);
+                    }
+
+                    if (auto * mem_tgt = llama_get_memory(ctx_tgt)) {
+                        llama_memory_clear(mem_tgt, true);
+                    }
+                    llama_synchronize(ctx_tgt);
+                    llama_perf_context_reset(ctx_tgt);
+
+                    if (ctx_dft) {
+                        if (auto * mem_dft = llama_get_memory(ctx_dft)) {
+                            llama_memory_clear(mem_dft, true);
+                        }
+                        llama_synchronize(ctx_dft);
+                        llama_perf_context_reset(ctx_dft);
+                    }
+
+                    if (has_spec_state) {
+                        common_speculative_set_state(spec.get(), 0, spec_state0);
+                    }
+                    llama_init->reset_samplers();
+                }
+            }
+#endif
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -4335,8 +4383,13 @@ private:
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
-                    // make checkpoints only for completion tasks
+                    // make checkpoints only for stateful completion tasks with prompt caching enabled
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
+#if defined(GGML_HIP_RDNA4M_OPT)
+                    if (common_hip_rdna4m_opt_enabled()) {
+                        do_checkpoint = do_checkpoint && slot.task->params.cache_prompt && !slot.task->is_stateless();
+                    }
+#endif
 
                     // make a checkpoint of the parts of the memory that cannot be rolled back.
                     // checkpoints are created only if:
