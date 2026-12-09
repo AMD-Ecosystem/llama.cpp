@@ -176,4 +176,25 @@ if (GGML_HIP_RCCL)
     target_link_libraries(ggml-hip PRIVATE ggml-base roc::rccl)
 endif()
 
+if (GGML_HIP_ROCTX)
+    find_path(GGML_ROCTX_INCLUDE_DIR
+        NAMES rocprofiler-sdk-roctx/roctx.h roctracer/roctx.h
+        HINTS "${ROCM_PATH}/include"
+    )
+    find_library(GGML_ROCTX_LIBRARY
+        NAMES rocprofiler-sdk-roctx roctx64
+        HINTS "${ROCM_PATH}/lib" "${ROCM_PATH}/lib64"
+    )
+    if (GGML_ROCTX_INCLUDE_DIR AND GGML_ROCTX_LIBRARY)
+        message(STATUS "ROCTx found: ${GGML_ROCTX_LIBRARY}")
+        target_include_directories(ggml-hip PRIVATE "${GGML_ROCTX_INCLUDE_DIR}")
+        target_link_libraries(ggml-hip PRIVATE "${GGML_ROCTX_LIBRARY}")
+    else()
+        message(STATUS "ROCTx not found; building ggml-hip without ROCTx markers")
+        target_compile_definitions(ggml-hip PRIVATE GGML_HIP_NO_ROCTX)
+    endif()
+else()
+    target_compile_definitions(ggml-hip PRIVATE GGML_HIP_NO_ROCTX)
+endif()
+
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
