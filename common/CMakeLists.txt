@@ -145,6 +145,13 @@ if (LLAMA_SUBPROCESS)
     target_compile_definitions(${TARGET} PUBLIC LLAMA_SUBPROCESS)
 endif()
 
+if (GGML_HIP AND GGML_HIP_RDNA4M_OPT AND GGML_HIP_RDNA4M_OPT_SPEC)
+    target_compile_definitions(${TARGET} PUBLIC GGML_HIP_RDNA4M_OPT GGML_HIP_RDNA4M_OPT_SPEC=1)
+    if (GGML_HIP_RDNA4M_OPT_ALL_TARGETS)
+        target_compile_definitions(${TARGET} PUBLIC GGML_HIP_RDNA4M_OPT_ALL_TARGETS)
+    endif()
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
