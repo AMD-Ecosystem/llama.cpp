@@ -202,6 +202,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
         constexpr int ntiles = J/tile_C::J;
         static_assert(I == 64, "unexpected RDNA3.5 J=128 tile height");
 
+#pragma unroll 1
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
             const int k0 = k00 + k01;
 
@@ -256,6 +257,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
     }
 #endif // defined(RDNA3_5)
 
+#if defined(AMD_WMMA_AVAILABLE)
+#pragma unroll 1
+#endif
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
         const int k0 = k00 + k01;
 
@@ -589,6 +593,9 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(AMD_WMMA_AVAILABLE)
+#pragma unroll 1
+#endif
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 
@@ -787,6 +794,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(AMD_WMMA_AVAILABLE)
+#pragma unroll 1
+#endif
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 
@@ -1055,6 +1065,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_K_q8_1_mma_rdna3
 
         const int i0 = threadIdx.y*rows_per_warp;
 
+#pragma unroll 1
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
             const int k0 = k00 + k01;
 
