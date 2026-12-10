@@ -115,7 +115,7 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     return data;
 }
 
-template <int D, int nthreads>
+template <int D, int nthreads, bool use_nonvolatile_dot>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f16(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8 , const void * GGML_CUDA_RESTRICT Q_ds_v) {
 
@@ -135,9 +135,13 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f16(
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
 #ifdef V_DOT2_F32_F16_AVAILABLE
-            // Not ggml_cuda_mad: its asm volatile keeps the compiler from issuing the next K loads before this dot product.
-            const half2 Q_k = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-            asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(sum) : "v"(tmp[k_KQ_1]), "v"(Q_k));
+            if constexpr (use_nonvolatile_dot) {
+                // Non-volatile asm lets the compiler issue the next K loads before this dot product.
+                const half2 Q_k = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
+                asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(sum) : "v"(tmp[k_KQ_1]), "v"(Q_k));
+            } else {
+                ggml_cuda_mad(sum, tmp[k_KQ_1], ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+            }
 #else
             ggml_cuda_mad(sum, __half22float2(tmp[k_KQ_1]), ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
 #endif // V_DOT2_F32_F16_AVAILABLE
@@ -948,10 +952,10 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     }
 }
 
-template <ggml_type type_K, int D, int nthreads>
+template <ggml_type type_K, int D, int nthreads, bool use_nonvolatile_dot>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
-        return vec_dot_fattn_vec_KQ_f16<D, nthreads>;
+        return vec_dot_fattn_vec_KQ_f16<D, nthreads, use_nonvolatile_dot>;
     } else if constexpr (type_K == GGML_TYPE_Q4_0) {
         return vec_dot_fattn_vec_KQ_q4_0<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q4_1) {
