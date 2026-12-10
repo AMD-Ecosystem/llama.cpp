@@ -802,9 +802,47 @@ jobs:
       run: |
         TAG="${{ matrix.tag }}"
         archive="llama-${TAG}-ubuntu-rocm-multiarch-x64"
+        # Artifact transfer dereferences symlinks; restore duplicate libraries as hardlinks.
+        python3 - <<'PY'
+        import hashlib
+        import os
+        from pathlib import Path
+        import re
+        import shutil
+
+        root = Path("artifact")
+        targets = {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153"}
+        for library in (root / "rocblas/library", root / "hipblaslt/library"):
+            if not library.is_dir():
+                continue
+            for entry in library.iterdir():
+                arches = set(re.findall(r"gfx[0-9a-f]+(?=[_.-]|$)", entry.name))
+                if arches and arches.isdisjoint(targets):
+                    if entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
+        seen = {}
+        for entry in sorted(root.glob("*.so*")):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            with entry.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").digest()
+            key = (entry.stat().st_size, digest)
+            if key in seen:
+                entry.unlink()
+                os.link(seen[key], entry)
+            else:
+                seen[key] = entry
+        PY
         # build-meta.txt is shipped inside the tarball as provenance; keep it.
         echo "Creating ${archive}.tar.gz from ./artifact"
         tar -czf "${archive}.tar.gz" -C ./artifact .
+        size=$(stat -c %s "${archive}.tar.gz")
+        if [ "$size" -ge 2147483648 ]; then
+          echo "Release archive is $size bytes; GitHub requires less than 2 GiB" >&2
+          exit 1
+        fi
         ls -la *.tar.gz
 
     - name: Publish dated release
