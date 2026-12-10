@@ -95,7 +95,8 @@ static __global__ void flash_attn_ext_vec(
     constexpr int V_rows_per_thread = (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 2*cpy_ne : 4;
     constexpr int V_cols_per_iter   = WARP_SIZE / nthreads_V;
 
-    constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ>();
+    // Indexed bias keeps the volatile dot to avoid increased register pressure on gfx908.
+    constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ, !bias_indexed>();
     constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && type_K != GGML_TYPE_F8_E4M3;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
@@ -291,6 +292,20 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
+        // Hoist mask loads and defer score processing only for non-indexed f16/bf16 K.
+        // Other K types keep the per-row code to avoid serialized V loads; indexed bias keeps its own score processing.
+        constexpr bool kq_restructure = !bias_indexed && (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16);
+        float KQ_mask[ncols];
+        if constexpr (kq_restructure) {
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                KQ_mask[j] = 0.0f;
+                if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                    KQ_mask[j] = slope*__half2float(maskh[j*ne11 + tid]);
+                }
+            }
+        }
+
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
@@ -301,21 +316,34 @@ static __global__ void flash_attn_ext_vec(
                 float sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
                 sum = warp_reduce_sum<nthreads_KQ>(sum);
 
-                if (use_logit_softcap) {
-                    sum = logit_softcap*tanhf(sum);
-                }
-
-                if constexpr (!bias_indexed) {
-                    if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                if constexpr (!kq_restructure) {
+                    if (use_logit_softcap) {
+                        sum = logit_softcap*tanhf(sum);
                     }
 
-                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                    if constexpr (!bias_indexed) {
+                        if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                            sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                        }
+
+                        KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                    }
                 }
 
                 if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
                     KQ_reg[j] = sum;
                 }
+            }
+        }
+
+        if constexpr (kq_restructure) {
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                if (use_logit_softcap) {
+                    KQ_reg[j] = logit_softcap*tanhf(KQ_reg[j]);
+                }
+                KQ_reg[j] += KQ_mask[j];
+                KQ_max_new[j] = fmaxf(KQ_max_new[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
         }
 
@@ -328,7 +356,7 @@ static __global__ void flash_attn_ext_vec(
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
 #pragma unroll
-            for (int offset = bias_indexed ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
+            for (int offset = (bias_indexed || kq_restructure) ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], ggml_cuda_shfl_xor(KQ_max_new[j], offset, WARP_SIZE));
             }
             const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
