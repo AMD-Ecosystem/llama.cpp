@@ -6,6 +6,8 @@
 #include "ggml-backend-impl.h"
 
 #include <functional>
+#include <utility>
+#include <vector>
 
 bool ggml_cuda_hipep_enabled();
 
@@ -20,5 +22,23 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
 // compiles the splits of a graph the scheduler reserves, before the first step runs one
 void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
                                 const ggml_backend_graph_optimize_params * params);
+
+// the alloc deps ggml-cuda adds while it optimizes a split: passed on to the scheduler through `scheduler`, and kept
+// for ggml_cuda_hipep_plan - the memory ggml-hip computes a left-out run in keeps them as well
+struct ggml_cuda_hipep_deps {
+    explicit ggml_cuda_hipep_deps(ggml_backend_graph_optimize_params * scheduler);
+    ggml_cuda_hipep_deps(const ggml_cuda_hipep_deps &)             = delete;
+    ggml_cuda_hipep_deps & operator=(const ggml_cuda_hipep_deps &) = delete;
+
+    ggml_backend_graph_optimize_params                   params = {};  // the scheduler's, adding through this
+    ggml_backend_graph_optimize_params *                 scheduler;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> kept;         // a tensor, and the node it is kept until
+};
+
+// before the scheduler allocates a split (reserved or not): leaves out of ggml-alloc the nodes of its compiled runs
+// whose values stay in the run - the library keeps those in memory of its own. ggml-hip computing such a run instead
+// gets them from memory of their own then (ggml_cuda_hipep_graph_compute)
+void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph,
+                          const ggml_backend_graph_optimize_params * params, const ggml_cuda_hipep_deps & deps);
 
 void ggml_cuda_hipep_free(void * state);

@@ -1945,7 +1945,8 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
-        split->graph.from_sched = sched->mark_split_outputs;
+        // under an eval callback any node can be read (the split is computed in pieces), not only the marked outputs
+        split->graph.from_sched = sched->mark_split_outputs && sched->callback_eval == NULL;
 
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
     }

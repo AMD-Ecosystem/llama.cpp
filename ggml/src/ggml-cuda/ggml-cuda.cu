@@ -5675,6 +5675,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         return;
     }
 
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_hipep_deps hipep_deps(params);
+    params = &hipep_deps.params;
+#endif
+
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
@@ -5827,6 +5832,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
 #ifdef GGML_HIP_HIPEP
     ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params);
+    ggml_cuda_hipep_plan(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params, hipep_deps);
 #endif
 
 #ifdef USE_CUDA_GRAPH
