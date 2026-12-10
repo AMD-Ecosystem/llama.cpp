@@ -32,7 +32,8 @@ on:
 #   A  gfx11 + latest nightly ROCm -> gfx11-rocm-nightly-YYYYMMDD  (nightly)
 #   C  gfx11 + pinned ROCm 10.0.0 -> gfx11-rocm-100-YYYYMMDD      (weekly)
 #
-# ROCm versions resolve against TheRock's multiarch tarball host:
+# ROCm versions resolve at nightly.repo.amd.com/rocm/core/tarball/.
+# Pinned/minor versions absent there use rocm.nightlies.amd.com/tarball-multi-arch/:
 #   latest              -> highest therock-dist-linux-multiarch-*.tar.gz overall
 #   10.0.0a20260730     -> final available TheRock build of ROCm 10.0.0, pinned
 # An explicit rocm_version input overrides the version for every variant.
@@ -147,8 +148,22 @@ jobs:
 
     - name: Download and extract multiarch ROCm directly to /opt/rocm
       run: |
-        rocm_version="${{ env.ROCM_VERSION }}"
-        base_url="https://rocm.nightlies.amd.com/tarball-multi-arch"
+        rocm_channel="${{ env.ROCM_VERSION }}"
+        rocm_version="$rocm_channel"
+        base_url="https://nightly.repo.amd.com/rocm/core/tarball"
+        legacy_url="https://rocm.nightlies.amd.com/tarball-multi-arch"
+        if [ "$rocm_version" != "latest" ] && [[ ! "$rocm_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+          # Older pinned builds remain in the legacy index.
+          code=$(curl -sIL -o /dev/null -w '%{http_code}' "$base_url/therock-dist-linux-multiarch-${rocm_version}.tar.gz") || {
+            echo "Cannot probe $base_url (HTTP $code)" >&2
+            exit 1
+          }
+          case "$code" in
+            200) ;;
+            404) base_url="$legacy_url" ;;
+            *) echo "Cannot probe $base_url (HTTP $code)" >&2; exit 1 ;;
+          esac
+        fi
 
         # Channel resolution:
         #   latest        -> highest multiarch tarball overall
@@ -168,11 +183,26 @@ jobs:
           echo "Auto-detecting multiarch ROCm version (channel: $rocm_version)"
           # The multiarch host serves an HTML index (not S3 XML); scrape the
           # multiarch tarball names, then (for a X.Y channel) keep only that line.
-          files=$(curl -s "$base_url/" \
+          index=$(curl -fsSL "$base_url/") || {
+            echo "Cannot read $base_url/" >&2
+            exit 1
+          }
+          files=$(printf '%s\n' "$index" \
             | grep -oE 'therock-dist-linux-multiarch-[0-9]+\.[0-9]+\.[0-9]+(a|rc)[0-9]+\.tar\.gz' \
             | sort -u)
           if [ -n "$version_prefix" ]; then
             files=$(printf '%s\n' "$files" | grep -F "$version_prefix" || true)
+            if [ -z "$files" ]; then
+              base_url="$legacy_url"
+              index=$(curl -fsSL "$base_url/") || {
+                echo "Cannot read $base_url/" >&2
+                exit 1
+              }
+              files=$(printf '%s\n' "$index" \
+                | grep -oE 'therock-dist-linux-multiarch-[0-9]+\.[0-9]+\.[0-9]+(a|rc)[0-9]+\.tar\.gz' \
+                | sort -u)
+              files=$(printf '%s\n' "$files" | grep -F "$version_prefix" || true)
+            fi
           fi
 
           if [ -z "$files" ]; then
@@ -237,6 +267,21 @@ jobs:
           fi
         fi
 
+        if [ "$rocm_channel" = "latest" ]; then
+          if [[ ! "$rocm_version" =~ a([0-9]{4})([0-9]{2})([0-9]{2})$ ]]; then
+            echo "Cannot determine nightly build date: $rocm_version" >&2
+            exit 1
+          fi
+          build_date="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+          build_epoch=$(date -u -d "$build_date" +%s)
+          today_epoch=$(date -u -d "$(date -u +%F)" +%s)
+          age_days=$(( (today_epoch - build_epoch) / 86400 ))
+          if [ "$age_days" -lt 0 ] || [ "$age_days" -gt 7 ]; then
+            echo "ROCm nightly $rocm_version is $age_days days old; expected 0-7 days" >&2
+            exit 1
+          fi
+        fi
+
         rocm_url="$base_url/therock-dist-linux-multiarch-${rocm_version}.tar.gz"
         echo "DETECTED_ROCM_VERSION=$rocm_version" >> $GITHUB_ENV
 
@@ -261,7 +306,8 @@ jobs:
 
         echo "Streaming multiarch ROCm from: $rocm_url (pruning .kpack + non-target arches)"
         sudo mkdir -p /opt/rocm
-        curl -sL "$rocm_url" | sudo tar --use-compress-program=gzip -xf - \
+        set -o pipefail
+        curl -fL "$rocm_url" | sudo tar --use-compress-program=gzip -xf - \
           -C /opt/rocm --strip-components=1 "${excludes[@]}"
 
         echo "Retained rocBLAS Tensile arch dirs:"
