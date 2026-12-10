@@ -12474,6 +12474,12 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 4096, n, 12288, {1, 1}, {1, 1}));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 4096, 128, 12288, {1, 1}, {1, 1}));
+
+    // above the MMQ batch limit: dequantization + hipBLAS, where the temporary operands get a padded row stride
+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1024, 512, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1024, 512, 2560, {1, 1}, {1, 1})); // packed rows with a 2 byte compute type
+    }
 }
 
 #ifdef _MSC_VER

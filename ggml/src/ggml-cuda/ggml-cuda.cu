@@ -2069,8 +2069,26 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
+    // The temporary operands are rows too: pad their stride like the one of a float weight.
+    const ggml_cuda_row_pad_params & row_pad = ggml_cuda_info().devices[ctx.device].row_pad;
+    const auto padded_stride = [&row_pad](const int64_t stride) {
+        const bool aliases = row_pad.pad > 0 && row_pad.pad % (2*sizeof(cuda_t)) == 0 && (stride*sizeof(cuda_t)) % row_pad.alias_stride == 0;
+        return aliases ? stride + (int64_t) (row_pad.pad/sizeof(cuda_t)) : stride;
+    };
+
+    const int64_t s01_padded = padded_stride(ne00);
+    const int64_t nrows0     = ne01*ne02*ne03;
+
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
+    } else if (s01_padded != ne00 && ggml_is_contiguous(src0) &&
+            ggml_cuda_can_dequantize_rows_padded(src0->type, ne00, nrows0)) {
+        ggml_cuda_dequantize_rows_padded(src0->type, src0->data, src0_alloc.alloc(s01_padded*nrows0), ne00, nrows0, s01_padded, main_stream);
+        s01 = s01_padded;
+        s02 = ne01*s01;
+        s03 = ne02*s02;
+        is_src0_cont_2 = true;
+        src0_ptr = src0_alloc.get();
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
@@ -2117,6 +2135,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             is_src1_cont_2 = true;
         }
         src1_ptr = src1_alloc.get();
+    }
+
+    // A single matrix of activations is small next to a dequantized weight, so it is padded with a copy.
+    ggml_cuda_pool_alloc<cuda_t> src1_padded(ctx.pool());
+    if (ggml_is_quantized(src0->type) && ne11 > 1 && ne12 == 1 && ne13 == 1 && padded_stride(s11) != s11) {
+        const int64_t s11_padded = padded_stride(s11);
+        src1_padded.alloc(s11_padded*ne11);
+        CUDA_CHECK(cudaMemcpy2DAsync(src1_padded.get(), s11_padded*sizeof(cuda_t), src1_ptr, s11*sizeof(cuda_t),
+                                     ne10*sizeof(cuda_t), ne11, cudaMemcpyDeviceToDevice, main_stream));
+        src1_ptr = src1_padded.get();
+        s11      = s11_padded;
     }
 
     ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());

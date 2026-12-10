@@ -16,6 +16,13 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
 
 to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type);
 
+// dequantizes nrows contiguous rows of ne0 elements to rows that are stride_dst elements apart
+bool ggml_cuda_can_dequantize_rows_padded(ggml_type type, int64_t ne0, int64_t nrows);
+
+template<typename dst_t>
+void ggml_cuda_dequantize_rows_padded(ggml_type type, const void * x, dst_t * y, int64_t ne0, int64_t nrows,
+        int64_t stride_dst, cudaStream_t stream);
+
 // TODO more general support for non-contiguous inputs
 
 template<typename T>

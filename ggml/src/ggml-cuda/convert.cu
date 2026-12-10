@@ -631,6 +631,76 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
     }
 }
 
+// dequantizes rows of blocks_per_row K-quant blocks to rows that are stride_dst elements apart
+template<typename dst_t, ggml_type type>
+static __global__ void dequantize_block_k_padded(
+        const void * __restrict__ vx, dst_t * __restrict__ yy, const int blocks_per_row, const int64_t stride_dst) {
+    const int64_t ib  = blockIdx.x;
+    const int64_t row = ib / blocks_per_row;
+    const int64_t col = ib % blocks_per_row;
+
+    dst_t * y = yy + row*stride_dst + col*QK_K;
+
+    if constexpr (type == GGML_TYPE_Q2_K) {
+        dequantize_q2_K(vx, ib, y, threadIdx.x);
+    } else if constexpr (type == GGML_TYPE_Q3_K) {
+        dequantize_q3_K(vx, ib, y, threadIdx.x);
+    } else if constexpr (type == GGML_TYPE_Q4_K) {
+        dequantize_q4_K(vx, ib, y, threadIdx.x);
+    } else if constexpr (type == GGML_TYPE_Q5_K) {
+        dequantize_q5_K(vx, ib, y, threadIdx.x);
+    } else {
+        static_assert(type == GGML_TYPE_Q6_K, "unsupported type");
+        dequantize_q6_K(vx, ib, y, threadIdx.x);
+    }
+}
+
+bool ggml_cuda_can_dequantize_rows_padded(ggml_type type, int64_t ne0, int64_t nrows) {
+    switch (type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return ne0 % QK_K == 0 && (ne0/QK_K)*nrows <= INT_MAX;
+        default:
+            return false;
+    }
+}
+
+template<typename dst_t>
+void ggml_cuda_dequantize_rows_padded(ggml_type type, const void * x, dst_t * y, int64_t ne0, int64_t nrows,
+        int64_t stride_dst, cudaStream_t stream) {
+    GGML_ASSERT(ggml_cuda_can_dequantize_rows_padded(type, ne0, nrows));
+
+    const int blocks_per_row = ne0 / QK_K;
+    const int nb             = blocks_per_row*nrows;
+
+    switch (type) {
+        case GGML_TYPE_Q2_K:
+            dequantize_block_k_padded<dst_t, GGML_TYPE_Q2_K><<<nb, 64, 0, stream>>>(x, y, blocks_per_row, stride_dst);
+            break;
+        case GGML_TYPE_Q3_K:
+            dequantize_block_k_padded<dst_t, GGML_TYPE_Q3_K><<<nb, 64, 0, stream>>>(x, y, blocks_per_row, stride_dst);
+            break;
+        case GGML_TYPE_Q4_K:
+            dequantize_block_k_padded<dst_t, GGML_TYPE_Q4_K><<<nb, 32, 0, stream>>>(x, y, blocks_per_row, stride_dst);
+            break;
+        case GGML_TYPE_Q5_K:
+            dequantize_block_k_padded<dst_t, GGML_TYPE_Q5_K><<<nb, 64, 0, stream>>>(x, y, blocks_per_row, stride_dst);
+            break;
+        case GGML_TYPE_Q6_K:
+            dequantize_block_k_padded<dst_t, GGML_TYPE_Q6_K><<<nb, 64, 0, stream>>>(x, y, blocks_per_row, stride_dst);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
+template void ggml_cuda_dequantize_rows_padded<float>(ggml_type, const void *, float *, int64_t, int64_t, int64_t, cudaStream_t);
+template void ggml_cuda_dequantize_rows_padded<half>(ggml_type, const void *, half *, int64_t, int64_t, int64_t, cudaStream_t);
+template void ggml_cuda_dequantize_rows_padded<nv_bfloat16>(ggml_type, const void *, nv_bfloat16 *, int64_t, int64_t, int64_t, cudaStream_t);
+
 to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:
