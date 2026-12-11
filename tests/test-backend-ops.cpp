@@ -10672,6 +10672,23 @@ struct test_rdna_prefill_mask_reuse : public test_rdna_prefill_attention {
     }
 };
 
+// Large finite D256 prefill scores whose 128-element half-dim partial dot products exceed FP16 max (65504).
+struct test_rdna_prefill_large_logits : public test_rdna_prefill_attention {
+    test_rdna_prefill_large_logits(int mask_kind)
+        : test_rdna_prefill_attention(256, 128, 128, 4, 1, mask_kind) {}
+    std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_LARGE_LOGITS"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_rdna_prefill_attention::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q") == 0) {
+                init_tensor_uniform(t, 256.0f, 512.0f);
+            } else if (strcmp(t->name, "k") == 0) {
+                init_tensor_uniform(t, 16.0f, 32.0f);
+            }
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -12554,6 +12571,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // Small query counts retain the existing dispatch.
     test_cases.emplace_back(new test_rdna_prefill_attention(128, 1, 128, 4, 1, 1));
+    // Large finite D256 partial scores must stay finite through FP32 score exchange.
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(0));
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(1));
+    // Otherwise eligible D128 prefill with nonconstant indexed bias must fall back to the bias-aware kernel.
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4, 256, 64, 1, 17, false, false, GGML_TYPE_F16, 0.0f, false, true, 0));
 
     std::default_random_engine rng(0);
 

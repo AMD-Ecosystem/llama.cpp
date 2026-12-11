@@ -6,7 +6,6 @@
 
 #ifdef FATTN_VISION_DEVICE
 typedef _Float16 fv_h16 __attribute__((ext_vector_type(16)));
-typedef _Float16 fv_h8  __attribute__((ext_vector_type(8)));
 typedef float    fv_f8  __attribute__((ext_vector_type(8)));
 typedef uint32_t fv_u4  __attribute__((ext_vector_type(4)));
 #endif
@@ -79,8 +78,7 @@ static __global__ void __launch_bounds__(FV_NW*32, 1) flash_attn_ext_prefill_cla
 // NS: waves per group of 16 queries. NS = 2 (D=256 prefill): each wave owns half of the head dim of Q and O.
 //     The partial S of the two waves are summed through LDS, so both compute the same softmax.
 // NG: query groups per block; NS = 2 with NG = 8 puts the S exchange buffer over the K tile to fit in LDS.
-// SXH: exchange the partial S in f16 (both waves round both halves the same way), so the buffer fits next to the K tile and one barrier per tile is saved
-template <int D, int DP, bool MASK, int NS, int NG, bool SXH>
+template <int D, int DP, bool MASK, int NS, int NG>
 static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V, float * __restrict__ dst,
         const int nq, const int nkv, const int nh, const float qscale,
@@ -101,9 +99,9 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
     constexpr int SV  = BK + 8; // Vt row stride
 
     // LDS: K tile, S exchange buffer (NS = 2), V tile
-    constexpr bool SX_OVER_K = NS == 2 && NG > 4 && !SXH;
+    constexpr bool SX_OVER_K = NS == 2 && NG > 4;
     constexpr int  KS_BYTES  = BK*SK*sizeof(_Float16);
-    constexpr int  SX_BYTES  = NS == 2 ? NT*16*(SXH ? sizeof(_Float16) : sizeof(float)) : 0;
+    constexpr int  SX_BYTES  = NS == 2 ? NT*16*sizeof(float) : 0;
     __shared__ __align__(16) char     kx[SX_OVER_K ? (KS_BYTES > SX_BYTES ? KS_BYTES : SX_BYTES) : KS_BYTES + SX_BYTES];
     __shared__ __align__(16) _Float16 Vt[DP*SV];
     _Float16 * Ks = (_Float16 *) kx;
@@ -244,20 +242,7 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
         }
 
         // NS = 2: add the partial S of the other wave of the query group
-        if constexpr (NS == 2 && SXH) {
-            _Float16 (*Sx)[32][16] = (_Float16 (*)[32][16]) (kx + KS_BYTES);
-#pragma unroll
-            for (int st = 0; st < NST; ++st) {
-                const fv_h8 own = __builtin_convertvector(s[st], fv_h8);
-                *(fv_h8 *) &Sx[wave][lane][st*8] = own;
-                s[st] = __builtin_convertvector(own, fv_f8);
-            }
-            __syncthreads();
-#pragma unroll
-            for (int st = 0; st < NST; ++st) {
-                s[st] += __builtin_convertvector(*(const fv_h8 *) &Sx[wave ^ 1][lane][st*8], fv_f8);
-            }
-        } else if constexpr (NS == 2) {
+        if constexpr (NS == 2) {
             float (*Sx)[32][16] = (float (*)[32][16]) (kx + (SX_OVER_K ? 0 : KS_BYTES));
             if constexpr (SX_OVER_K) {
                 __syncthreads();
@@ -381,7 +366,7 @@ static bool fattn_vision_common_supported(int cc, const ggml_tensor * dst) {
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * sinks = dst->src[4];
 
-    if (!GGML_CUDA_CC_IS_RDNA3_5(cc) || sinks || dst->src[5] ||
+    if (!GGML_CUDA_CC_IS_RDNA3_5(cc) || sinks || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) || dst->src[7] ||
             (ggml_prec_get_acc(dst) != GGML_PREC_UNDEFINED && ggml_prec_get_acc(dst) != GGML_PREC_F32) || K->ne[2] <= 0) {
         return false;
     }
@@ -518,8 +503,6 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const bool split = mask && Q->ne[0] == 256;
     // D256 uses 128 queries per block by default; 64 queries remain available for comparison.
     static const int split_ng = getenv("GGML_CUDA_FATTN_PREFILL_D256_NG") && atoi(getenv("GGML_CUDA_FATTN_PREFILL_D256_NG")) == 4 ? 4 : 8;
-    // opt-in (GGML_CUDA_FATTN_PREFILL_D256_SXH): f16 exchange of the partial scores, one barrier less per tile
-    static const bool split_sxh = getenv("GGML_CUDA_FATTN_PREFILL_D256_SXH") && atoi(getenv("GGML_CUDA_FATTN_PREFILL_D256_SXH")) != 0;
     const int bq  = split ? 16*split_ng : FV_BQ;
     const int bk  = split ? FS_BK : FV_BK;
     const int nqb = (nq + bq - 1)/bq;
@@ -559,31 +542,29 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
     }
     const dim3 grid = mask ? dim3(nh, nqb, Q->ne[3]) : dim3(nqb, nh, Q->ne[3]);
 
-#define FV_LAUNCH(D_, DP_, M_, NS_, NG_, SXH_) \
-    flash_attn_ext_vision<D_, DP_, M_, NS_, NG_, SXH_><<<grid, dim3(NG_*NS_*32, 1, 1), 0, stream>>>( \
+#define FV_LAUNCH(D_, DP_, M_, NS_, NG_) \
+    flash_attn_ext_vision<D_, DP_, M_, NS_, NG_><<<grid, dim3(NG_*NS_*32, 1, 1), 0, stream>>>( \
         (const char *) Q->data, (const char *) K->data, (const char *) V->data, (float *) dst->data, \
         nq, nkv, nh, qscale, Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], \
         mask ? (const char *) mask->data : nullptr, cls, nh / K->ne[2], mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0, nbm)
 
     if (split) {
         if (split_ng == 4) {
-            FV_LAUNCH(256, 256, true, 2, 4, false);
-        } else if (split_sxh) {
-            FV_LAUNCH(256, 256, true, 2, 8, true);
+            FV_LAUNCH(256, 256, true, 2, 4);
         } else {
-            FV_LAUNCH(256, 256, true, 2, 8, false);
+            FV_LAUNCH(256, 256, true, 2, 8);
         }
     } else if (mask) {
         switch (Q->ne[0]) {
-            case  64: FV_LAUNCH( 64,  64, true, 1, FV_NW, false); break;
-            case 128: FV_LAUNCH(128, 128, true, 1, FV_NW, false); break;
+            case  64: FV_LAUNCH( 64,  64, true, 1, FV_NW); break;
+            case 128: FV_LAUNCH(128, 128, true, 1, FV_NW); break;
             default: GGML_ABORT("fatal error");
         }
     } else {
         switch (Q->ne[0]) {
-            case 64: FV_LAUNCH(64, 64, false, 1, FV_NW, false); break;
-            case 72: FV_LAUNCH(72, 80, false, 1, FV_NW, false); break;
-            case 80: FV_LAUNCH(80, 80, false, 1, FV_NW, false); break;
+            case 64: FV_LAUNCH(64, 64, false, 1, FV_NW); break;
+            case 72: FV_LAUNCH(72, 80, false, 1, FV_NW); break;
+            case 80: FV_LAUNCH(80, 80, false, 1, FV_NW); break;
             default: GGML_ABORT("fatal error");
         }
     }
