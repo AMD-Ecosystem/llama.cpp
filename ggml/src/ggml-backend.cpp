@@ -1246,6 +1246,9 @@ struct ggml_backend_sched {
     // the splits' outputs are marked
     bool mark_split_outputs;
 
+    // per backend, its registry's "ggml_backend_graph_pieces": told when a split is computed in pieces
+    ggml_backend_graph_pieces_t graph_pieces[GGML_SCHED_MAX_BACKENDS];
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -1942,6 +1945,11 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         }
     }
 
+    // set anew as the backends optimize the splits
+    for (int i = 0; i < graph->n_nodes; i++) {
+        graph->nodes[i]->flags &= ~GGML_TENSOR_FLAG_SKIP_ALLOC;
+    }
+
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
@@ -2303,6 +2311,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 return ec;
             }
         } else {
+            ggml_backend_graph_pieces_t pieces = sched->graph_pieces[split_backend_id];
+            if (pieces != nullptr && !pieces(split_backend, &split->graph, true)) {
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            enum ggml_status ec = GGML_STATUS_SUCCESS;
+
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
                 struct ggml_tensor * t = split->graph.nodes[j0];
@@ -2320,9 +2334,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
 
-                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
-                    return ec;
+                    break;
                 }
 
                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
@@ -2333,6 +2347,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 j0 = j1;
+            }
+
+            if (pieces != nullptr) {
+                pieces(split_backend, &split->graph, false);
+            }
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
             }
         }
 
@@ -2418,6 +2439,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
         auto reads_split_outputs = reg ? (ggml_backend_reads_split_outputs_t)
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_reads_split_outputs") : nullptr;
         sched->mark_split_outputs |= reads_split_outputs != nullptr && reads_split_outputs();
+        sched->graph_pieces[b] = reg ? (ggml_backend_graph_pieces_t)
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_pieces") : nullptr;
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);

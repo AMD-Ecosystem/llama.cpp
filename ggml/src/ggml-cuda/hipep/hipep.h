@@ -16,8 +16,9 @@ bool ggml_cuda_hipep_reads_split_outputs();
 
 // runs `cgraph`, its compiled runs by hip-ep and the rest by `run_rest`, after `stream` has done its work
 // false: none of it is compiled, the caller runs it all; `state` is the backend's, made on first use
+// `status`: GGML_STATUS_ALLOC_FAILED when there is no memory for ggml-hip to compute a run in place of hip-ep
 bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggml_cgraph * cgraph,
-                                   const std::function<void(ggml_cgraph *)> & run_rest);
+                                   const std::function<void(ggml_cgraph *)> & run_rest, ggml_status & status);
 
 // compiles the splits of a graph the scheduler reserves, before the first step runs one
 void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
@@ -40,5 +41,9 @@ struct ggml_cuda_hipep_deps {
 // gets them from memory of their own then (ggml_cuda_hipep_graph_compute)
 void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph,
                           const ggml_backend_graph_optimize_params * params, const ggml_cuda_hipep_deps & deps);
+
+// ggml_backend_graph_pieces_t: from `begin` to the end of a split the scheduler computes in pieces, what the plan left
+// out has memory, and ggml-hip computes the pieces
+bool ggml_cuda_hipep_graph_pieces(int device, void ** state, ggml_cgraph * cgraph, bool begin);
 
 void ggml_cuda_hipep_free(void * state);
