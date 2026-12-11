@@ -6,6 +6,8 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "convert.cuh"
+#include "mmf.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -1959,6 +1961,264 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+static bool ggml_cuda_should_fuse_cublas_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+    const auto & device = ggml_cuda_info().devices[ctx.device];
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = mm->src[1];
+    if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_16BIT, true) ||
+            (w->type == GGML_TYPE_F16 && !GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_FP16, true)) ||
+            (w->type == GGML_TYPE_BF16 && !GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_BF16, true))) {
+        return false;
+    }
+    return GGML_CUDA_CC_IS_RDNA3_5(device.cc) && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && x->type == GGML_TYPE_F32 &&
+        mm->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(mm) &&
+        mm->ne[2] == 1 && mm->ne[3] == 1 && mm->ne[1] >= 32 &&
+        w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
+        w->ne[0] > 0 && w->ne[1] > 0 && w->ne[0] <= INT_MAX / w->ne[1] &&
+        x->ne[1] > 0 && x->ne[0] > 0 && x->ne[0] <= INT_MAX / x->ne[1] &&
+        mm->ne[0] > 0 && mm->ne[0] <= INT_MAX / mm->ne[1] &&
+        !ggml_get_src_scale(mm, 0) &&
+        ggml_prec_get_acc(mm) == GGML_PREC_UNDEFINED && ggml_prec_get_src(mm, 1) == GGML_PREC_UNDEFINED && ggml_get_op_params_i32(mm, 1) == 0 &&
+        getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") == nullptr &&
+        !ggml_cuda_should_use_mmvf(w, x->type, device.cc, device.warp_size, x->ne[1], false) &&
+        !ggml_cuda_should_use_mmf(w->type, device.cc, device.warp_size, w->ne, w->nb, x->ne[1], false);
+}
+
+static bool ggml_cuda_safe_elementwise_alias(const ggml_tensor * src, const ggml_tensor * dst) {
+    const uintptr_t src_begin = (uintptr_t) src->data;
+    const uintptr_t dst_begin = (uintptr_t) dst->data;
+    if ((src_begin <= dst_begin && dst_begin - src_begin >= ggml_nbytes(src)) ||
+            (dst_begin <= src_begin && src_begin - dst_begin >= ggml_nbytes(dst))) {
+        return true;
+    }
+    return src_begin == dst_begin && ggml_are_same_shape(src, dst) && ggml_is_contiguous(src);
+}
+
+static bool ggml_cuda_can_fuse_cublas_bias(const ggml_tensor * mm, const ggml_tensor * add) {
+    const ggml_tensor * bias = add->src[1];
+    if (bias) {
+        const uintptr_t b = (uintptr_t) bias->data;
+        const uintptr_t d = (uintptr_t) add->data;
+        if ((b <= d && d - b < ggml_nbytes(bias)) || (d <= b && b - d < ggml_nbytes(add))) {
+            return false;
+        }
+    }
+    return add->op == GGML_OP_ADD && add->src[0] == mm && bias && bias->type == GGML_TYPE_F32 &&
+        add->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_is_contiguous(add) &&
+        ggml_are_same_shape(mm, add) && bias->ne[0] == mm->ne[0] && ggml_nrows(bias) == 1;
+}
+
+static bool ggml_cuda_can_fuse_cublas_residual(const ggml_tensor * bias, const ggml_tensor * add) {
+    if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_RESIDUAL, true) ||
+            add->op != GGML_OP_ADD || (add->src[0] != bias && add->src[1] != bias)) {
+        return false;
+    }
+    const ggml_tensor * residual = add->src[add->src[0] == bias ? 1 : 0];
+    return residual != bias->src[0] && residual->view_src != bias->src[0] &&
+        residual->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+        ggml_are_same_shape(bias, add) && ggml_are_same_shape(residual, add) &&
+        ggml_is_contiguous(residual) && ggml_is_contiguous(add) &&
+        ggml_cuda_safe_elementwise_alias(residual, add) && ggml_cuda_safe_elementwise_alias(bias->src[1], add);
+}
+
+template <ggml_type compute_type>
+static int ggml_cuda_try_fuse_16bit_ffn(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, int norm_idx = -1) {
+    using cuda_t = std::conditional_t<compute_type == GGML_TYPE_BF16, nv_bfloat16, half>;
+    if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_FFN, true) ||
+            (norm_idx >= 0 && !GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_FFN_NORM, true))) {
+        return 0;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_CLAMP) {
+        if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_CLAMP, true)) {
+            return 0;
+        }
+        const ggml_op ops[] = { GGML_OP_CLAMP, GGML_OP_MUL_MAT, GGML_OP_CLAMP, GGML_OP_CLAMP, GGML_OP_MUL_MAT,
+                               GGML_OP_CLAMP, GGML_OP_GLU, GGML_OP_CLAMP, GGML_OP_MUL_MAT, GGML_OP_CLAMP };
+        const int output_idx = i + 9;
+        if (!ggml_can_fuse_subgraph(cgraph, i, 10, ops, &output_idx, 1)) {
+            return 0;
+        }
+        ggml_tensor * in0 = cgraph->nodes[i];
+        ggml_tensor * mm0 = cgraph->nodes[i + 1];
+        ggml_tensor * out0 = cgraph->nodes[i + 2];
+        ggml_tensor * in1 = cgraph->nodes[i + 3];
+        ggml_tensor * mm1 = cgraph->nodes[i + 4];
+        ggml_tensor * out1 = cgraph->nodes[i + 5];
+        ggml_tensor * glu = cgraph->nodes[i + 6];
+        ggml_tensor * in_down = cgraph->nodes[i + 7];
+        ggml_tensor * down = cgraph->nodes[i + 8];
+        ggml_tensor * out = cgraph->nodes[output_idx];
+        const ggml_glu_op op = ggml_get_glu_op(glu);
+        if (mm0->src[0]->type != compute_type || mm1->src[0]->type != compute_type || down->src[0]->type != compute_type ||
+                !ggml_cuda_should_fuse_cublas_16bit(ctx, mm0) || !ggml_cuda_should_fuse_cublas_16bit(ctx, mm1) ||
+                !ggml_cuda_should_fuse_cublas_16bit(ctx, down) || in0->src[0] != in1->src[0] ||
+                !ggml_is_contiguous(in0->src[0]) || in0->src[0]->type != GGML_TYPE_F32 ||
+                mm0->src[1] != in0 || out0->src[0] != mm0 || mm1->src[1] != in1 || out1->src[0] != mm1 ||
+                in_down->src[0] != glu || down->src[1] != in_down || out->src[0] != down ||
+                !ggml_are_same_shape(mm0, mm1) || !ggml_are_same_shape(mm0, glu) ||
+                !((glu->src[0] == out0 && glu->src[1] == out1) || (glu->src[0] == out1 && glu->src[1] == out0)) ||
+                (op != GGML_GLU_OP_GEGLU_QUICK && op != GGML_GLU_OP_GEGLU && op != GGML_GLU_OP_SWIGLU)) {
+            return 0;
+        }
+        for (int j : { 0, 2, 3, 5, 7, 9 }) {
+            const ggml_tensor * clamp = cgraph->nodes[i + j];
+            if (clamp->type != GGML_TYPE_F32 || !ggml_is_contiguous(clamp) || !ggml_are_same_shape(clamp, clamp->src[0])) {
+                return 0;
+            }
+        }
+        const bool shared_input = memcmp(in0->op_params, in1->op_params, 2*sizeof(float)) == 0;
+        ggml_cuda_pool_alloc<cuda_t> input0(ctx.pool(), ggml_nelements(in0));
+        ggml_cuda_pool_alloc<cuda_t> tmp0(ctx.pool(), ggml_nelements(mm0));
+        ggml_cuda_pool_alloc<cuda_t> tmp1(ctx.pool(), ggml_nelements(mm1));
+        ggml_cuda_pool_alloc<cuda_t> activated(ctx.pool(), ggml_nelements(glu));
+        ggml_cuda_pool_alloc<cuda_t> input1(ctx.pool());
+        ggml_cuda_convert_clamp_from_f32((const float *) in0->src[0]->data, input0.get(), ggml_nelements(in0),
+            ggml_get_op_params_f32(in0, 0), ggml_get_op_params_f32(in0, 1), ctx.stream());
+        if (!shared_input) {
+            input1.alloc(ggml_nelements(in1));
+            ggml_cuda_convert_clamp_from_f32((const float *) in1->src[0]->data, input1.get(), ggml_nelements(in1),
+                ggml_get_op_params_f32(in1, 0), ggml_get_op_params_f32(in1, 1), ctx.stream());
+        }
+        const ggml_cuda_cublas_16bit_fusion f0 = { input0.get(), tmp0.get() };
+        const ggml_cuda_cublas_16bit_fusion f1 = { shared_input ? input0.get() : input1.get(), tmp1.get() };
+        ggml_cuda_mul_mat_cublas_fused(ctx, mm0->src[0], in0, mm0, nullptr, nullptr, nullptr, &f0);
+        ggml_cuda_mul_mat_cublas_fused(ctx, mm1->src[0], in1, mm1, nullptr, nullptr, nullptr, &f1);
+        const bool swapped = glu->src[0] == out1;
+        const auto bounds = [](const ggml_tensor * clamp) {
+            return make_float2(ggml_get_op_params_f32(clamp, 0), ggml_get_op_params_f32(clamp, 1));
+        };
+        ggml_cuda_glu_clamp_to_16bit(swapped ? tmp1.get() : tmp0.get(), swapped ? tmp0.get() : tmp1.get(),
+            activated.get(), glu->ne[0], ggml_nrows(glu), op,
+            bounds(swapped ? out1 : out0), bounds(swapped ? out0 : out1), bounds(in_down), ctx.stream());
+        const ggml_cuda_cublas_16bit_fusion fd = { activated.get() };
+        ggml_cuda_mul_mat_cublas_fused(ctx, down->src[0], in_down, down, out, nullptr, nullptr, &fd);
+        return 9;
+    }
+    const int first = norm_idx >= 0 ? norm_idx : i;
+    const int prefix = i - first;
+    const ggml_tensor * norm = prefix ? cgraph->nodes[first] : nullptr;
+    const ggml_tensor * norm_weight = nullptr;
+    if (norm) {
+        const ggml_tensor * mul = cgraph->nodes[first + 1];
+        if (prefix != 2 || norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL ||
+                (mul->src[0] != norm && mul->src[1] != norm) || cgraph->nodes[i]->src[1] != mul) {
+            return 0;
+        }
+        norm_weight = mul->src[mul->src[0] == norm ? 1 : 0];
+        if (norm->type != GGML_TYPE_F32 || !ggml_are_same_shape(norm, mul) ||
+                norm->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm->src[0]) ||
+                norm_weight->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm_weight) ||
+                norm_weight->ne[0] != norm->ne[0] || ggml_nrows(norm_weight) != 1) {
+            return 0;
+        }
+    }
+    if (!norm && GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_FFN_ACT, true)) {
+        const ggml_op plain_ops[] = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD };
+        for (int count : { 6, 5, 4 }) {
+            const int output_idx = i + count - 1;
+            if (!ggml_can_fuse_subgraph(cgraph, i, count, plain_ops, &output_idx, 1)) {
+                continue;
+            }
+            ggml_tensor * up = cgraph->nodes[i];
+            ggml_tensor * bias = cgraph->nodes[i + 1];
+            ggml_tensor * gelu = cgraph->nodes[i + 2];
+            ggml_tensor * down = cgraph->nodes[i + 3];
+            ggml_tensor * out = count >= 5 ? cgraph->nodes[i + 4] : nullptr;
+            ggml_tensor * residual = count == 6 ? cgraph->nodes[i + 5] : nullptr;
+            if (up->src[0]->type != compute_type || down->src[0]->type != compute_type ||
+                    !ggml_cuda_should_fuse_cublas_16bit(ctx, up) || !ggml_cuda_should_fuse_cublas_16bit(ctx, down) ||
+                    !ggml_cuda_can_fuse_cublas_bias(up, bias) || gelu->src[0] != bias || down->src[1] != gelu ||
+                    ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU ||
+                    (out && !ggml_cuda_can_fuse_cublas_bias(down, out)) ||
+                    (residual && !ggml_cuda_can_fuse_cublas_residual(out, residual))) {
+                continue;
+            }
+            bool internal = false;
+            if (residual) {
+                const ggml_tensor * src = residual->src[residual->src[0] == out ? 1 : 0];
+                for (int j = i; j < output_idx; ++j) {
+                    internal = internal || src == cgraph->nodes[j] || src->view_src == cgraph->nodes[j];
+                }
+            }
+            if (internal) {
+                continue;
+            }
+            ggml_cuda_pool_alloc<cuda_t> tmp(ctx.pool(), ggml_nelements(up));
+            ggml_cuda_pool_alloc<cuda_t> activated(ctx.pool(), ggml_nelements(gelu));
+            const ggml_cuda_cublas_16bit_fusion fu = { nullptr, tmp.get() };
+            ggml_cuda_mul_mat_cublas_fused(ctx, up->src[0], up->src[1], up, nullptr, nullptr, nullptr, &fu);
+            ggml_cuda_gelu_bias_to_16bit(tmp.get(), (const float *) bias->src[1]->data,
+                activated.get(), gelu->ne[0], ggml_nrows(gelu), ctx.stream());
+            const ggml_cuda_cublas_16bit_fusion fd = { activated.get(), nullptr, out, residual };
+            ggml_cuda_mul_mat_cublas_fused(ctx, down->src[0], gelu, down, nullptr, nullptr, nullptr, &fd);
+            return count - 1;
+        }
+    }
+    const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_MUL_MAT, GGML_OP_ADD,
+                           GGML_OP_GLU, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD };
+    for (int count : { 8, 7, 6 }) {
+        const int output_idx = i + count - 1;
+        if (!ggml_can_fuse_subgraph(cgraph, first, count + prefix, ops + 2 - prefix, &output_idx, 1)) {
+            continue;
+        }
+        ggml_tensor * mm0 = cgraph->nodes[i];
+        ggml_tensor * add0 = cgraph->nodes[i + 1];
+        ggml_tensor * mm1 = cgraph->nodes[i + 2];
+        ggml_tensor * add1 = cgraph->nodes[i + 3];
+        ggml_tensor * glu = cgraph->nodes[i + 4];
+        ggml_tensor * down = cgraph->nodes[i + 5];
+        ggml_tensor * out = count >= 7 ? cgraph->nodes[i + 6] : nullptr;
+        ggml_tensor * residual = count == 8 ? cgraph->nodes[i + 7] : nullptr;
+        const ggml_glu_op op = ggml_get_glu_op(glu);
+        if (mm0->src[0]->type != compute_type || mm1->src[0]->type != compute_type || down->src[0]->type != compute_type ||
+                !ggml_cuda_should_fuse_cublas_16bit(ctx, mm0) || !ggml_cuda_should_fuse_cublas_16bit(ctx, mm1) ||
+                !ggml_cuda_should_fuse_cublas_16bit(ctx, down) || mm0->src[1] != mm1->src[1] ||
+                !ggml_cuda_can_fuse_cublas_bias(mm0, add0) || !ggml_cuda_can_fuse_cublas_bias(mm1, add1) ||
+                (out && !ggml_cuda_can_fuse_cublas_bias(down, out)) ||
+                (residual && !ggml_cuda_can_fuse_cublas_residual(out, residual)) ||
+                !ggml_are_same_shape(mm0, mm1) || !ggml_are_same_shape(glu, mm0) ||
+                (op != GGML_GLU_OP_GEGLU && op != GGML_GLU_OP_SWIGLU) || down->src[1] != glu ||
+                !((glu->src[0] == add0 && glu->src[1] == add1) || (glu->src[0] == add1 && glu->src[1] == add0))) {
+            continue;
+        }
+        if (residual) {
+            const ggml_tensor * src = residual->src[residual->src[0] == out ? 1 : 0];
+            bool internal = false;
+            for (int j = first; j < output_idx; ++j) {
+                internal = internal || src == cgraph->nodes[j] || src->view_src == cgraph->nodes[j];
+            }
+            if (internal) {
+                continue;
+            }
+        }
+        // Inputs except the final bias and residual are consumed before writing the graph buffer.
+        ggml_cuda_pool_alloc<cuda_t> input(ctx.pool(), ggml_nelements(mm0->src[1]));
+        ggml_cuda_pool_alloc<cuda_t> tmp0(ctx.pool(), ggml_nelements(mm0));
+        ggml_cuda_pool_alloc<cuda_t> tmp1(ctx.pool(), ggml_nelements(mm1));
+        ggml_cuda_pool_alloc<cuda_t> activated(ctx.pool(), ggml_nelements(glu));
+        if (norm) {
+            ggml_cuda_rms_norm_mul_to_16bit(norm->src[0], norm_weight, input.get(), ggml_get_op_params_f32(norm, 0), ctx.stream());
+        } else if constexpr (compute_type == GGML_TYPE_BF16) {
+            ggml_get_to_bf16_cuda(GGML_TYPE_F32)(mm0->src[1]->data, input.get(), ggml_nelements(mm0->src[1]), ctx.stream());
+        } else {
+            ggml_get_to_fp16_cuda(GGML_TYPE_F32)(mm0->src[1]->data, input.get(), ggml_nelements(mm0->src[1]), ctx.stream());
+        }
+        const ggml_cuda_cublas_16bit_fusion f0 = { input.get(), tmp0.get(), nullptr };
+        const ggml_cuda_cublas_16bit_fusion f1 = { input.get(), tmp1.get(), nullptr };
+        ggml_cuda_mul_mat_cublas_fused(ctx, mm0->src[0], mm0->src[1], mm0, nullptr, nullptr, nullptr, &f0);
+        ggml_cuda_mul_mat_cublas_fused(ctx, mm1->src[0], mm1->src[1], mm1, nullptr, nullptr, nullptr, &f1);
+        const bool swapped = glu->src[0] == add1;
+        ggml_cuda_glu_bias_to_16bit(swapped ? tmp1.get() : tmp0.get(), swapped ? tmp0.get() : tmp1.get(),
+            (const float *) (swapped ? add1 : add0)->src[1]->data,
+            (const float *) (swapped ? add0 : add1)->src[1]->data,
+            activated.get(), glu->ne[0], ggml_nrows(glu), op, ctx.stream());
+        const ggml_cuda_cublas_16bit_fusion fd = { activated.get(), nullptr, out, residual };
+        ggml_cuda_mul_mat_cublas_fused(ctx, down->src[0], glu, down, nullptr, nullptr, nullptr, &fd);
+        return count + prefix - 1;
+    }
+    return 0;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -1966,6 +2226,84 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes) {
+        ggml_tensor * mm = cgraph->nodes[i + 2];
+        if (mm->op == GGML_OP_MUL_MAT && ggml_cuda_should_fuse_cublas_16bit(*cuda_ctx, mm)) {
+            const int skipped = mm->src[0]->type == GGML_TYPE_BF16 ?
+                ggml_cuda_try_fuse_16bit_ffn<GGML_TYPE_BF16>(*cuda_ctx, cgraph, i + 2, i) :
+                ggml_cuda_try_fuse_16bit_ffn<GGML_TYPE_F16>(*cuda_ctx, cgraph, i + 2, i);
+            if (skipped > 0) {
+                return skipped;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_should_fuse_cublas_16bit(*cuda_ctx, node)) {
+        const int skipped = node->src[0]->type == GGML_TYPE_BF16 ?
+            ggml_cuda_try_fuse_16bit_ffn<GGML_TYPE_BF16>(*cuda_ctx, cgraph, i) :
+            ggml_cuda_try_fuse_16bit_ffn<GGML_TYPE_F16>(*cuda_ctx, cgraph, i);
+        if (skipped > 0) {
+            return skipped;
+        }
+        const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD };
+        for (int count : { 3, 2 }) {
+            const int output_idx = i + count - 1;
+            if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_BIAS, true) && ggml_can_fuse_subgraph(cgraph, i, count, ops, &output_idx, 1) &&
+                    ggml_cuda_can_fuse_cublas_bias(node, cgraph->nodes[i + 1]) &&
+                    (count == 2 || ggml_cuda_can_fuse_cublas_residual(cgraph->nodes[i + 1], cgraph->nodes[output_idx])) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, count, &output_idx, 1)) {
+                const ggml_cuda_cublas_16bit_fusion fusion = { nullptr, nullptr, cgraph->nodes[i + 1],
+                    count == 3 ? cgraph->nodes[output_idx] : nullptr };
+                ggml_cuda_mul_mat_cublas_fused(*cuda_ctx, node->src[0], node->src[1], node, nullptr, nullptr, nullptr, &fusion);
+                return count - 1;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_GLU && (ggml_get_glu_op(node) == GGML_GLU_OP_GEGLU || ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU) && node->src[1] &&
+            node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) &&
+            ggml_cuda_is_aligned(node->src[0], 16) && ggml_cuda_is_aligned(node->src[1], 16) &&
+            ggml_are_same_shape(node, node->src[0]) && ggml_are_same_shape(node, node->src[1])) {
+        const ggml_op ops[] = { GGML_OP_GLU, GGML_OP_MUL_MAT };
+        const int output_idx = i + 1;
+        if (ggml_can_fuse_subgraph(cgraph, i, 2, ops, &output_idx, 1) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &output_idx, 1)) {
+            ggml_tensor * mm = cgraph->nodes[output_idx];
+            if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_GLU_16BIT, true) && mm->src[1] == node && ggml_cuda_should_fuse_cublas_16bit(*cuda_ctx, mm)) {
+                ggml_cuda_mul_mat_cublas_fused(*cuda_ctx, mm->src[0], node, mm, nullptr, nullptr, node);
+                return 1;
+            }
+        }
+    }
+
+    if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_CLAMP, true) && node->op == GGML_OP_CLAMP && i + 1 < cgraph->n_nodes &&
+            node->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node)) {
+        ggml_tensor * mm = cgraph->nodes[i + 1];
+        if (mm->op == GGML_OP_MUL_MAT && mm->src[1] == node && ggml_cuda_should_fuse_cublas_16bit(*cuda_ctx, mm)) {
+            const int skipped = mm->src[0]->type == GGML_TYPE_BF16 ?
+                ggml_cuda_try_fuse_16bit_ffn<GGML_TYPE_BF16>(*cuda_ctx, cgraph, i) :
+                ggml_cuda_try_fuse_16bit_ffn<GGML_TYPE_F16>(*cuda_ctx, cgraph, i);
+            if (skipped > 0) {
+                return skipped;
+            }
+            const ggml_op ops[] = { GGML_OP_CLAMP, GGML_OP_MUL_MAT, GGML_OP_CLAMP };
+            for (int count : { 3, 2 }) {
+                const int output_idx = i + count - 1;
+                if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &output_idx, 1)) {
+                    continue;
+                }
+                ggml_tensor * out = cgraph->nodes[output_idx];
+                if (count == 3 && (out->src[0] != mm || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out))) {
+                    continue;
+                }
+                // BLAS consumes both inputs before the final conversion writes the output.
+                ggml_cuda_mul_mat_cublas_fused(*cuda_ctx, mm->src[0], node, mm, count == 3 ? out : nullptr, node);
+                return count - 1;
+            }
+        }
+    }
 
     // gfx11: FLASH_ATTN_EXT + RESHAPE + SET written straight into the SET destination on RDNA3.5.
     static const bool fuse_attn_set = [] { const char * env = getenv("GGML_CUDA_FUSE_ATTN_SET"); return env == nullptr || std::atoi(env) != 0; }();
@@ -2006,6 +2344,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+
+    if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_CLAMP, true) && node->op == GGML_OP_MUL_MAT && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_CLAMP }) &&
+            ggml_cuda_should_fuse_cublas_16bit(*cuda_ctx, node)) {
+        ggml_tensor * clamp = cgraph->nodes[i + 1];
+        if (clamp->src[0] == node && clamp->type == GGML_TYPE_F32 && ggml_is_contiguous(clamp)) {
+            ggml_cuda_mul_mat_cublas_fused(*cuda_ctx, node->src[0], node->src[1], node, clamp);
+            return 1;
+        }
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
