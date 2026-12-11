@@ -10621,6 +10621,74 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// Exercise all mask classes, query tails, GQA, and batch-specific masks.
+struct test_rdna_prefill_attention : public test_flash_attn_ext {
+    const int mask_kind;
+    test_rdna_prefill_attention(int d, int queries, int keys, int gqa, int batches, int mask_kind)
+        : test_flash_attn_ext(d, d, 2, {gqa, batches}, keys, queries, mask_kind >= 0, false,
+                             0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16), mask_kind(mask_kind) {}
+    std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_ATTN"; }
+    std::string vars() override { return test_flash_attn_ext::vars() + "," + VAR_TO_STR(mask_kind); }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") != 0) { continue; }
+            std::vector<ggml_fp16_t> values(ggml_nelements(t));
+            for (int64_t b = 0; b < t->ne[3]; ++b) {
+                for (int64_t q = 0; q < t->ne[1]; ++q) {
+                    for (int64_t k = 0; k < t->ne[0]; ++k) {
+                        float v = 0.0f;
+                        const int64_t past = kv - nb;
+                        if (mask_kind == 1 && k > past + q) { v = -INFINITY; }
+                        if (mask_kind == 2 && (k > past + q || k + 64 < past + q)) { v = -INFINITY; }
+                        if (mask_kind == 3) { v = (k + q + b) % 7 == 0 ? -INFINITY : -0.125f * ((k + b) % 4); }
+                        if (mask_kind == 4) { v = k < 64 ? -0.0f : -INFINITY; }
+                        values[(b*t->ne[1] + q)*t->ne[0] + k] = ggml_fp32_to_fp16(v);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(values[0]));
+        }
+    }
+};
+
+struct test_rdna_prefill_mask_reuse : public test_rdna_prefill_attention {
+    const bool computed;
+    test_rdna_prefill_mask_reuse(int d, int queries, int batches, bool computed)
+        : test_rdna_prefill_attention(d, queries, 272, 4, batches, 3), computed(computed) {}
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_MASK_REUSE"; }
+    std::string vars() override { return test_rdna_prefill_attention::vars() + "," + VAR_TO_STR(computed); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * first = test_rdna_prefill_attention::build_graph(ctx);
+        ggml_tensor * mask = first->src[3];
+        if (computed) {
+            first->src[3] = ggml_cont(ctx, mask);
+        }
+        ggml_tensor * second = ggml_flash_attn_ext(ctx, first->src[0], first->src[1], first->src[2], first->src[3],
+            1.0f/sqrtf(hsk), 0.0f, 0.0f);
+        ggml_prec_set_acc(second, GGML_PREC_F32);
+        return ggml_add(ctx, first, second);
+    }
+};
+
+// Large finite D256 prefill scores whose 128-element half-dim partial dot products exceed FP16 max (65504).
+struct test_rdna_prefill_large_logits : public test_rdna_prefill_attention {
+    test_rdna_prefill_large_logits(int mask_kind)
+        : test_rdna_prefill_attention(256, 128, 128, 4, 1, mask_kind) {}
+    std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_LARGE_LOGITS"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_rdna_prefill_attention::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q") == 0) {
+                init_tensor_uniform(t, 256.0f, 512.0f);
+            } else if (strcmp(t->name, "k") == 0) {
+                init_tensor_uniform(t, 16.0f, 32.0f);
+            }
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -12484,6 +12552,31 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    for (int d : {64, 128, 256}) {
+        for (bool computed : {false, true}) {
+            test_cases.emplace_back(new test_rdna_prefill_mask_reuse(d, 129, 1, computed));
+            test_cases.emplace_back(new test_rdna_prefill_mask_reuse(d, 64, 2, computed));
+        }
+    }
+    for (int d : {64, 128, 256}) {
+        for (int mask_kind : {0, 1, 2, 3, 4}) {
+            test_cases.emplace_back(new test_rdna_prefill_attention(d, 129, 272, 4, 1, mask_kind));
+            test_cases.emplace_back(new test_rdna_prefill_attention(d, 64, 128, 1, 2, mask_kind));
+        }
+    }
+    for (int d : {64, 72, 80}) {
+        test_cases.emplace_back(new test_rdna_prefill_attention(d, 129, 197, 1, 1, -1));
+        test_cases.emplace_back(new test_rdna_prefill_attention(d, 64, 64, 1, 2, -1));
+    }
+    // Small query counts retain the existing dispatch.
+    test_cases.emplace_back(new test_rdna_prefill_attention(128, 1, 128, 4, 1, 1));
+    // Large finite D256 partial scores must stay finite through FP32 score exchange.
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(0));
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(1));
+    // Otherwise eligible D128 prefill with nonconstant indexed bias must fall back to the bias-aware kernel.
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4, 256, 64, 1, 17, false, false, GGML_TYPE_F16, 0.0f, false, true, 0));
+
     std::default_random_engine rng(0);
 
     // unary ops
