@@ -5666,6 +5666,8 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+static void ggml_cuda_graph_optimize_concurrency(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -5831,11 +5833,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
+    ggml_cuda_graph_optimize_concurrency(cuda_ctx, cgraph);
+
 #ifdef GGML_HIP_HIPEP
+    // after the last reorder: hip-ep cuts the split into runs by the order of its nodes
     ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params);
     ggml_cuda_hipep_plan(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params, hipep_deps);
 #endif
+}
 
+static void ggml_cuda_graph_optimize_concurrency(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
