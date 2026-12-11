@@ -390,6 +390,7 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
             state1[u] *= chunk_decay;
         }
 
+#pragma unroll 1
         for (int t = 0; t < CHUNK; t++) {
             const float decayed0 = s_decay_end[t] * s_y[t][col0];
             const float decayed1 = s_decay_end[t] * s_y[t][col1];
