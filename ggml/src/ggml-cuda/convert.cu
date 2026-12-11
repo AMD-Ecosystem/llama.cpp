@@ -572,6 +572,48 @@ static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k,
     convert_unary_cuda<src_t>(vx, y, k, 1, 1, 1, k, k, k, stream);
 }
 
+// converts nrows rows of 4*ne0_4 elements that are stride_src elements apart to rows that are stride_dst elements apart
+template <typename src_t, typename dst_t>
+static __global__ void convert_rows_padded_vec4(
+        const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne0_4, const int64_t nrows,
+        const int64_t stride_src, const int64_t stride_dst) {
+    const int64_t i = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= ne0_4) {
+        return;
+    }
+
+    for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+        const cvt_vec4<src_t> xv = ((const cvt_vec4<src_t> *) ((const src_t *) vx + row*stride_src))[i];
+
+        cvt_vec4<dst_t> yv;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            yv.v[j] = ggml_cuda_cast<dst_t>(xv.v[j]);
+        }
+
+        ((cvt_vec4<dst_t> *) (y + row*stride_dst))[i] = yv;
+    }
+}
+
+bool ggml_cuda_can_convert_rows_padded(ggml_type type, const void * x, int64_t ne0, int64_t stride_src, int64_t stride_dst) {
+    return type == GGML_TYPE_F32 && ne0 % 4 == 0 && stride_src % 4 == 0 && stride_dst % 4 == 0 &&
+        (uintptr_t) x % alignof(cvt_vec4<float>) == 0;
+}
+
+template<typename dst_t>
+void ggml_cuda_convert_rows_padded(const void * x, dst_t * y, int64_t ne0, int64_t nrows,
+        int64_t stride_src, int64_t stride_dst, cudaStream_t stream) {
+    GGML_ASSERT((uintptr_t) y % alignof(cvt_vec4<dst_t>) == 0);
+    const int64_t ne0_4 = ne0/4;
+    const dim3 num_blocks((ne0_4 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE, (int)std::min(nrows, (int64_t)65535));
+    convert_rows_padded_vec4<float, dst_t><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(x, y, ne0_4, nrows, stride_src, stride_dst);
+}
+
+template void ggml_cuda_convert_rows_padded<float>(const void *, float *, int64_t, int64_t, int64_t, int64_t, cudaStream_t);
+template void ggml_cuda_convert_rows_padded<half>(const void *, half *, int64_t, int64_t, int64_t, int64_t, cudaStream_t);
+template void ggml_cuda_convert_rows_padded<nv_bfloat16>(const void *, nv_bfloat16 *, int64_t, int64_t, int64_t, int64_t, cudaStream_t);
+
 to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:

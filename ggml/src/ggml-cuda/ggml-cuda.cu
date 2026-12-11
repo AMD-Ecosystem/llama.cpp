@@ -2112,8 +2112,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_ptr = src0_alloc.get();
     }
 
+    // A single matrix of activations is converted straight into padded rows.
+    const int64_t s11_padded = padded_stride(ne10);
+
     if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
+    } else if (ggml_is_quantized(src0->type) && ne11 > 1 && ne12 == 1 && ne13 == 1 && s11_padded != ne10 &&
+            ggml_cuda_can_convert_rows_padded(src1->type, src1->data, ne10, s11, s11_padded)) {
+        ggml_cuda_convert_rows_padded(src1->data, src1_alloc.alloc(s11_padded*ne11), ne10, ne11, s11, s11_padded, main_stream);
+        s11 = s11_padded;
+        is_src1_cont_2 = true;
+        src1_ptr = src1_alloc.get();
     } else {
         src1_alloc.alloc(ggml_nelements(src1));
 
@@ -2135,17 +2144,6 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             is_src1_cont_2 = true;
         }
         src1_ptr = src1_alloc.get();
-    }
-
-    // A single matrix of activations is small next to a dequantized weight, so it is padded with a copy.
-    ggml_cuda_pool_alloc<cuda_t> src1_padded(ctx.pool());
-    if (ggml_is_quantized(src0->type) && ne11 > 1 && ne12 == 1 && ne13 == 1 && padded_stride(s11) != s11) {
-        const int64_t s11_padded = padded_stride(s11);
-        src1_padded.alloc(s11_padded*ne11);
-        CUDA_CHECK(cudaMemcpy2DAsync(src1_padded.get(), s11_padded*sizeof(cuda_t), src1_ptr, s11*sizeof(cuda_t),
-                                     ne10*sizeof(cuda_t), ne11, cudaMemcpyDeviceToDevice, main_stream));
-        src1_ptr = src1_padded.get();
-        s11      = s11_padded;
     }
 
     ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());
