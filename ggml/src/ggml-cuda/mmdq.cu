@@ -787,6 +787,11 @@ static void mul_mat_dq_launch(
         constexpr int rows_per_block = glu ? BO/2 : BO;
         const dim3 grid(nblocks_t, (nrows_x + rows_per_block - 1)/rows_per_block, 1);
         const dim3 block(32*NWT*NWO, 1, 1);
+        static const bool log_route = mmdq_env_flag("GGML_CUDA_MMDQ_LOG_ROUTE");
+        if (log_route) {
+            GGML_LOG_INFO("mmdq: type=%s glu=%d k=%d m=%d n=%d grid=(%u,%u) swizzle=%d\n",
+                ggml_type_name(type), glu, ncols_x, nrows_x, ncols_y, grid.x, grid.y, epi.swizzle);
+        }
         if constexpr (!glu) {
             if (epi.bias) {
                 mul_mat_dq<type, 0, true, BT, BO, NWT, NWO><<<grid, block, 0, stream>>>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi);
@@ -1180,25 +1185,28 @@ void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
         input_f16 = x_f16.get();
     }
 
-    ggml_cuda_pool_alloc<half> h_f16(ctx.pool(), n_ff*ne11);
-    // Compile-time activation keeps the existing SwiGLU store loop unchanged.
-    if (ggml_get_glu_op(glu) == GGML_GLU_OP_GEGLU) {
-        mul_mat_dq_switch_type<2>(w_gate->type, (const char *) w_gate->data, input_f16, nullptr, ne10, n_ff, ne11,
-            w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr, 0});
-    } else {
-        mul_mat_dq_switch_type<1>(w_gate->type, (const char *) w_gate->data, input_f16, nullptr, ne10, n_ff, ne11,
-            w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr, 0});
+    {
+        ggml_cuda_pool_alloc<half> h_f16(ctx.pool(), n_ff*ne11);
+        // Compile-time activation keeps the existing SwiGLU store loop unchanged.
+        if (ggml_get_glu_op(glu) == GGML_GLU_OP_GEGLU) {
+            mul_mat_dq_switch_type<2>(w_gate->type, (const char *) w_gate->data, input_f16, nullptr, ne10, n_ff, ne11,
+                w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr, 0});
+        } else {
+            mul_mat_dq_switch_type<1>(w_gate->type, (const char *) w_gate->data, input_f16, nullptr, ne10, n_ff, ne11,
+                w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr, 0});
+        }
+
+        mul_mat_dq_switch_type<0>(w_down->type, (const char *) w_down->data, h_f16.get(), (float *) dst->data, n_ff, w_down->ne[1], ne11,
+            w_down->nb[1], dst->nb[1]/sizeof(float), stream);
     }
 
+    // Free h_f16 before releasing shared.buf so VMM pool deallocations stay strictly LIFO.
     if (use_shared) {
         shared.remaining -= 2;
         if (shared.remaining <= 0) {
             ggml_cuda_mmdq_src1_release(ctx);
         }
     }
-
-    mul_mat_dq_switch_type<0>(w_down->type, (const char *) w_down->data, h_f16.get(), (float *) dst->data, n_ff, w_down->ne[1], ne11,
-        w_down->nb[1], dst->nb[1]/sizeof(float), stream);
 }
 
 void ggml_cuda_mul_mat_id_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {

@@ -9884,9 +9884,10 @@ struct test_ffn_swiglu : public test_case {
     const bool with_res; // add a residual to the output
     const ggml_glu_op activation;
     const bool extra_consumer;
+    const bool share_pre; // preceding standalone projection sharing cur with gate/up
 
     std::string vars() override {
-        return VARS_TO_STR8(type, type_down, n_ff, n_embd, n_tokens, with_res, activation, extra_consumer);
+        return VARS_TO_STR9(type, type_down, n_ff, n_embd, n_tokens, with_res, activation, extra_consumer, share_pre);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9896,11 +9897,12 @@ struct test_ffn_swiglu : public test_case {
 
     bool run_whole_graph() override { return true; }
 
-    test_ffn_swiglu(ggml_type type, ggml_type type_down, int64_t n_ff, int64_t n_embd, int64_t n_tokens, bool with_res = false, ggml_glu_op activation = GGML_GLU_OP_SWIGLU, bool extra_consumer = false)
-        : type(type), type_down(type_down), n_ff(n_ff), n_embd(n_embd), n_tokens(n_tokens), with_res(with_res), activation(activation), extra_consumer(extra_consumer) {}
+    test_ffn_swiglu(ggml_type type, ggml_type type_down, int64_t n_ff, int64_t n_embd, int64_t n_tokens, bool with_res = false, ggml_glu_op activation = GGML_GLU_OP_SWIGLU, bool extra_consumer = false, bool share_pre = false)
+        : type(type), type_down(type_down), n_ff(n_ff), n_embd(n_embd), n_tokens(n_tokens), with_res(with_res), activation(activation), extra_consumer(extra_consumer), share_pre(share_pre) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * pre  = share_pre ? ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, n_embd, n_embd), cur) : nullptr;
         ggml_tensor * gate = ggml_new_tensor_2d(ctx, type, n_embd, n_ff);
         ggml_tensor * up   = ggml_new_tensor_2d(ctx, type, n_embd, n_ff);
         ggml_tensor * down = ggml_new_tensor_2d(ctx, type_down, n_ff, n_embd);
@@ -9908,6 +9910,9 @@ struct test_ffn_swiglu : public test_case {
         ggml_tensor * u = ggml_mul_mat(ctx, up, cur);
         ggml_tensor * h = activation == GGML_GLU_OP_GEGLU ? ggml_geglu_split(ctx, g, u) : ggml_swiglu_split(ctx, g, u);
         ggml_tensor * out  = ggml_mul_mat(ctx, down, h);
+        if (pre) {
+            out = ggml_add(ctx, pre, out);
+        }
         if (with_res) {
             out = ggml_add(ctx, out, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens));
         }
@@ -12643,8 +12648,8 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
-    // The input exceeds 8 MiB and the final token-tile group is partial.
-    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 4352, 128, 1025));
+    // The input exceeds 8 MiB with grid=(9,2) under MMDQ cfg 0 so SWIZZLE=2 exercises 2D remapping and a partial final token-tile group.
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 4352, 256, 1025));
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (int64_t n : {65, 128, 258}) {
             for (ggml_glu_op op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
@@ -12678,6 +12683,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
             test_cases.emplace_back(new test_ffn_swiglu(type, GGML_TYPE_Q4_K, 2048, 1024, 200, true, act));
             test_cases.emplace_back(new test_ffn_swiglu(type, GGML_TYPE_Q6_K, 1280, 1024, 128, false, act, true));
+            test_cases.emplace_back(new test_ffn_swiglu(type, GGML_TYPE_Q6_K, 1280, 1024, 128, false, act, false, true));
         }
     }
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_1}) {
