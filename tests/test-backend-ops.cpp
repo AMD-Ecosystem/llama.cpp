@@ -3101,6 +3101,7 @@ struct test_rms_norm_mul_rope : public test_case {
     const bool truncate;
     const ggml_type type; // type of a, the weights are F32
     const int n_rot;
+    const bool two_axis, extra_consumer;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3117,6 +3118,9 @@ struct test_rms_norm_mul_rope : public test_case {
         if (n_rot > 0) {
             s += "," + VAR_TO_STR(n_rot);
         }
+        if (two_axis || extra_consumer) {
+            s += "," + VARS_TO_STR2(two_axis, extra_consumer);
+        }
         return s;
     }
 
@@ -3124,9 +3128,10 @@ struct test_rms_norm_mul_rope : public test_case {
                            bool set_rows = false, bool broadcast = false, int mode = GGML_ROPE_TYPE_NORMAL,
                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
                            bool yarn = false, bool truncate = true, ggml_type type = GGML_TYPE_F32,
-                           int n_rot = 0)
+                           int n_rot = 0, bool two_axis = false, bool extra_consumer = false)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
-          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot) {}
+          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot),
+          two_axis(two_axis), extra_consumer(extra_consumer) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
@@ -3177,9 +3182,19 @@ struct test_rms_norm_mul_rope : public test_case {
             } else if (yarn) {
                 a = ggml_rope_ext(ctx, a, pos, nullptr, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
             } else {
-                a = ggml_rope(ctx, a, pos, n_dims, mode);
+                a = ggml_rope(ctx, a, pos, two_axis ? ne[0]/2 : n_dims, mode);
+                if (two_axis) {
+                    ggml_tensor * first = a;
+                    ggml_tensor * pos_y = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne[2]);
+                    a = ggml_rope_set_offset(ggml_rope(ctx, a, pos_y, ne[0]/2, mode), ne[0]/2);
+                    if (extra_consumer) {
+                        a = ggml_add(ctx, a, first);
+                    }
+                }
             }
-            ggml_rope_set_truncate(a, truncate);
+            if (!two_axis) {
+                ggml_rope_set_truncate(a, truncate);
+            }
         }
 
         if (set_rows) {
@@ -10621,6 +10636,12 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+struct test_d512_wmma : public test_flash_attn_ext {
+    test_d512_wmma(int queries, int batches, bool mask)
+        : test_flash_attn_ext(512, 512, 2, {8, batches}, 512, queries, mask) {}
+    std::string op_desc(ggml_tensor *) override { return "D512_WMMA"; }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -12484,6 +12505,19 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    for (int width : {64, 128, 256}) {
+        for (bool extra : {false, true}) {
+            test_cases.emplace_back(new test_rms_norm_mul_rope({width, 4, 129, 1}, 1e-6f, false, false, true,
+                GGML_ROPE_TYPE_NEOX, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true, extra));
+        }
+    }
+    test_cases.emplace_back(new test_rms_norm_mul_rope({64, 1, 65536, 1}, 1e-6f, false, false, true,
+        GGML_ROPE_TYPE_NEOX, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true, false));
+    for (int queries : {31, 32, 64, 129}) {
+        test_cases.emplace_back(new test_d512_wmma(queries, 1, true));
+        test_cases.emplace_back(new test_d512_wmma(queries, 2, false));
+    }
     std::default_random_engine rng(0);
 
     // unary ops
