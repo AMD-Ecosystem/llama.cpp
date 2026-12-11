@@ -45,16 +45,19 @@ typedef void (* fattn_kernel_t)(
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
 
-// Tile/vec kernel grid: y = parallel blocks, z = heads x sequences; RDNA4_M swaps y and z, see launch_fattn.
+// Tile/vec kernel grid: y = parallel blocks, z = heads x sequences. On RDNA4_M y and z are swapped (heads first)
+// for decode (ne01 == 1) if the KV heads of a token are adjacent in memory (nb12 < nb11), must match launch_fattn.
+static __device__ __forceinline__ bool fattn_heads_first(const uint3 ne01, const int32_t nb11, const int32_t nb12) {
 #ifdef RDNA4_M
-static __device__ __forceinline__ uint32_t fattn_parallel_block_idx() { return blockIdx.z; }
-static __device__ __forceinline__ uint32_t fattn_parallel_blocks()    { return gridDim.z;  }
-static __device__ __forceinline__ uint32_t fattn_head_seq_idx()       { return blockIdx.y; }
+    return ne01.z == 1 && nb12 < nb11;
 #else
-static __device__ __forceinline__ uint32_t fattn_parallel_block_idx() { return blockIdx.y; }
-static __device__ __forceinline__ uint32_t fattn_parallel_blocks()    { return gridDim.y;  }
-static __device__ __forceinline__ uint32_t fattn_head_seq_idx()       { return blockIdx.z; }
+    GGML_UNUSED_VARS(ne01, nb11, nb12);
+    return false;
 #endif // RDNA4_M
+}
+static __device__ __forceinline__ uint32_t fattn_parallel_block_idx(const bool heads_first) { return heads_first ? blockIdx.z : blockIdx.y; }
+static __device__ __forceinline__ uint32_t fattn_parallel_blocks(const bool heads_first)    { return heads_first ? gridDim.z  : gridDim.y;  }
+static __device__ __forceinline__ uint32_t fattn_head_seq_idx(const bool heads_first)       { return heads_first ? blockIdx.y : blockIdx.z; }
 
 struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t K;
@@ -1288,7 +1291,8 @@ void launch_fattn(
         }
 
         // RDNA4_M: heads first so that the blocks of a wave read all heads of the same KV cache rows.
-        const bool heads_first = GGML_CUDA_CC_IS_RDNA4_M(cc);
+        // Only for decode and if the heads of a token are adjacent (KV cache layout), must match fattn_heads_first.
+        const bool heads_first = GGML_CUDA_CC_IS_RDNA4_M(cc) && Q->ne[1] == 1 && int32_t(nb12) < int32_t(nb11);
         const int  ntiles_z    = ntiles_z_gqa*K->ne[2]*Q->ne[3];
 
         blocks_num.x = ntiles_x;
