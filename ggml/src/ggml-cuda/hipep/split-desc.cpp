@@ -74,7 +74,8 @@ static void set_op(hipep_backend_tensor_desc & d, const ggml_tensor * t, const i
 
 hipep_backend_split_desc hipep_split_tensors::desc() const {
     hipep_backend_split_desc d = {};
-    d.abi          = HIPEP_BACKEND_ABI_VERSION;
+    // the library's own ABI: 6 and 7 describe splits alike
+    d.abi          = static_cast<uint32_t>(hipep_backend_abi_version());
     d.tensor_size  = sizeof(hipep_backend_tensor_desc);
     d.ggml_version = ggml_version_number();
     d.tensors      = tensors.data();

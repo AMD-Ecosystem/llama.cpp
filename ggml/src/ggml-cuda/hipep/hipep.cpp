@@ -80,7 +80,8 @@ static hipep_backend_ctx * hipep_open(int device) {
     std::lock_guard<std::mutex> lock(d.mutex);
     if (!d.opened) {
         d.opened = true;
-        if (hipep_backend_abi_version() != HIPEP_BACKEND_ABI_VERSION) {
+        // ABI 7 is 6 with runs ordered on a stream: either serves
+        if (hipep_backend_abi_version() != HIPEP_BACKEND_ABI_VERSION && hipep_backend_abi_version() != 6) {
             GGML_LOG_ERROR("%s: libhipep_backend is of ABI %d, not %d: ggml-hip runs every split\n", __func__,
                            hipep_backend_abi_version(), HIPEP_BACKEND_ABI_VERSION);
         } else {
@@ -371,8 +372,9 @@ static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, con
         }
         segments.back().end = i + 1;
     }
-    // each run waits for the stream before it, and the ggml-hip work between runs has no HIP graph: a split cut
-    // into many costs more than its compiled runs save, however much of it they take
+    // each run is ordered on the stream by events (ABI 6: waits for it on the host), and the ggml-hip work between
+    // runs has no HIP graph: a split cut into many costs more than its compiled runs save, however much of it they
+    // take
     if (hipep_opts().max_runs > 0 && segments.size() > static_cast<size_t>(hipep_opts().max_runs)) {
         segments.assign(1, hipep_make_segment(0, graph.n_nodes, false));
         return segments;
@@ -526,14 +528,17 @@ static bool hipep_run_compiled(hipep_state * s, hipep_segment & segment, void * 
     for (size_t i = 0; i < segment.data.size(); ++i) {
         segment.data[i] = segment.tensors.originals[i]->data;
     }
-    // the code runs on the library's own stream, so the caller's work on the tensors is waited for before it. It
-    // returns when it is done (ABI 6: outputs and caches written, nothing left on the device), so nothing is
-    // waited for after it
-    using clock                   = std::chrono::steady_clock;
-    const clock::time_point start = clock::now();
-    (void) hipStreamSynchronize(static_cast<hipStream_t>(stream));
-    s->wait_seconds += std::chrono::duration<double>(clock::now() - start).count();
-    if (hipep_backend_run(segment.code, segment.data.data(), nullptr) != 0) {
+    // ABI 7: the run is ordered on the stream by events, nothing waited for on the host. ABI 6: the code runs on
+    // the library's own stream, so the caller's work on the tensors is waited for before it; it returns when it is
+    // done (outputs and caches written, nothing left on the device), so nothing is waited for after it
+    const bool ordered = hipep_backend_abi_version() >= 7;
+    if (!ordered) {
+        using clock                   = std::chrono::steady_clock;
+        const clock::time_point start = clock::now();
+        (void) hipStreamSynchronize(static_cast<hipStream_t>(stream));
+        s->wait_seconds += std::chrono::duration<double>(clock::now() - start).count();
+    }
+    if (hipep_backend_run(segment.code, segment.data.data(), ordered ? stream : nullptr) != 0) {
         // the code ran and failed: never again
         why            = hipep_backend_last_error(s->sdk);
         segment.code   = nullptr;
