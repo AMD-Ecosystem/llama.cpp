@@ -2068,10 +2068,10 @@ static int ggml_cuda_try_fuse_16bit_ffn(ggml_backend_cuda_context & ctx, ggml_cg
         }
         const bool shared_input = memcmp(in0->op_params, in1->op_params, 2*sizeof(float)) == 0;
         ggml_cuda_pool_alloc<cuda_t> input0(ctx.pool(), ggml_nelements(in0));
-        ggml_cuda_pool_alloc<cuda_t> input1(ctx.pool());
         ggml_cuda_pool_alloc<cuda_t> tmp0(ctx.pool(), ggml_nelements(mm0));
         ggml_cuda_pool_alloc<cuda_t> tmp1(ctx.pool(), ggml_nelements(mm1));
         ggml_cuda_pool_alloc<cuda_t> activated(ctx.pool(), ggml_nelements(glu));
+        ggml_cuda_pool_alloc<cuda_t> input1(ctx.pool());
         ggml_cuda_convert_clamp_from_f32((const float *) in0->src[0]->data, input0.get(), ggml_nelements(in0),
             ggml_get_op_params_f32(in0, 0), ggml_get_op_params_f32(in0, 1), ctx.stream());
         if (!shared_input) {
