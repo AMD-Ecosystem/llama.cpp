@@ -1167,7 +1167,6 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
         load_tiles(x, x_gate, tile_x, offset_x + kb0_start, tile_x_i_max, stride_row_x);
-        __syncthreads();
 
         for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
             const int yk = kb0*qk/ne_block;
@@ -1207,7 +1206,6 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 ggml_cuda_mmq_store_tiles_q4_K_rdna35<type, J, fallback>(
                     tile_x, qs_cache, scales_cache, dm_cache);
             }
-            __syncthreads();
         }
     } else if constexpr (!has_fusion && type == GGML_TYPE_Q5_K && (J == 64 || J == 128)) {
         constexpr int qs_cache_size = I/nwarps;
@@ -1215,7 +1213,6 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
         load_tiles(x, x_gate, tile_x, offset_x + kb0_start, tile_x_i_max, stride_row_x);
-        __syncthreads();
 
         for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
             const int yk = kb0*qk/ne_block;
@@ -1257,14 +1254,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 ggml_cuda_mmq_store_tiles_q5_K_rdna35<type, J, fallback>(
                     tile_x, qs_cache, qh_cache, scales_cache, dm_cache);
             }
-            __syncthreads();
         }
     } else if constexpr (!has_fusion && type == GGML_TYPE_Q4_0 && (J == 64 || J == 128)) {
         constexpr int qs_cache_size = I/nwarps;
         constexpr int d_cache_size  = 4;
 
-        __syncthreads();
-        load_tiles(x, x_gate, tile_x, offset_x + kb0_start, tile_x_i_max, stride_row_x);
+        int  qs_cache[qs_cache_size];
+        half d_cache[d_cache_size];
+        if (kb0_start < kb0_stop) {
+            ggml_cuda_mmq_prefetch_tiles_q4_0_rdna35<type, J, fallback>(
+                x, offset_x + kb0_start, tile_x_i_max, stride_row_x, qs_cache, d_cache);
+        }
         __syncthreads();
 
         for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
@@ -1277,6 +1277,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
                 tile_y[l] = by0[l];
             }
+            ggml_cuda_mmq_store_tiles_q4_0_rdna35<type, J, fallback>(
+                tile_x, qs_cache, d_cache);
             __syncthreads();
             vec_dot(tile_x, tile_y, sum, 0);
 
@@ -1288,30 +1290,25 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             }
             __syncthreads();
 
-            int   qs_cache[qs_cache_size];
-            float d_cache[d_cache_size];
             const int kb0_next = kb0 + blocks_per_iter;
-            const bool have_next = kb0_next < kb0_stop;
-            if (have_next) {
+            if (kb0_next < kb0_stop) {
                 ggml_cuda_mmq_prefetch_tiles_q4_0_rdna35<type, J, fallback>(
                     x, offset_x + kb0_next, tile_x_i_max, stride_row_x, qs_cache, d_cache);
             }
 
             vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
             __syncthreads();
-
-            if (have_next) {
-                ggml_cuda_mmq_store_tiles_q4_0_rdna35<type, J, fallback>(
-                    tile_x, qs_cache, d_cache);
-            }
-            __syncthreads();
         }
     } else if constexpr (!has_fusion && type == GGML_TYPE_Q8_0 && J == 128) {
         constexpr int qs_cache_size = 2*(I/nwarps);
         constexpr int d_cache_size  = 4;
 
-        __syncthreads();
-        load_tiles(x, x_gate, tile_x, offset_x + kb0_start, tile_x_i_max, stride_row_x);
+        int  qs_cache[qs_cache_size];
+        half d_cache[d_cache_size];
+        if (kb0_start < kb0_stop) {
+            ggml_cuda_mmq_prefetch_tiles_q8_0_rdna35<type, J, fallback>(
+                x, offset_x + kb0_start, tile_x_i_max, stride_row_x, qs_cache, d_cache);
+        }
         __syncthreads();
 
         for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
@@ -1324,6 +1321,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
                 tile_y[l] = by0[l];
             }
+            ggml_cuda_mmq_store_tiles_q8_0_rdna35<type, J, fallback>(
+                tile_x, qs_cache, d_cache);
             __syncthreads();
             vec_dot(tile_x, tile_y, sum, 0);
 
@@ -1335,22 +1334,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             }
             __syncthreads();
 
-            int   qs_cache[qs_cache_size];
-            float d_cache[d_cache_size];
             const int kb0_next = kb0 + blocks_per_iter;
-            const bool have_next = kb0_next < kb0_stop;
-            if (have_next) {
+            if (kb0_next < kb0_stop) {
                 ggml_cuda_mmq_prefetch_tiles_q8_0_rdna35<type, J, fallback>(
                     x, offset_x + kb0_next, tile_x_i_max, stride_row_x, qs_cache, d_cache);
             }
 
             vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
-            __syncthreads();
-
-            if (have_next) {
-                ggml_cuda_mmq_store_tiles_q8_0_rdna35<type, J, fallback>(
-                    tile_x, qs_cache, d_cache);
-            }
             __syncthreads();
         }
     } else {
