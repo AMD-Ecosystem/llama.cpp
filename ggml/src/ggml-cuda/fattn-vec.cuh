@@ -105,8 +105,10 @@ static __global__ void flash_attn_ext_vec(
 
     const int ic0 = blockIdx.x * ncols; // Index of the Q/QKV column to work on.
 
-    const int sequence = fattn_head_seq_idx() / ne02;
-    const int head = fattn_head_seq_idx() - sequence*ne02;
+    const bool heads_first = fattn_heads_first(ne01, nb11, nb12);
+
+    const int sequence = fattn_head_seq_idx(heads_first) / ne02;
+    const int head = fattn_head_seq_idx(heads_first) - sequence*ne02;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     Q += nb03*sequence + nb02* head              + nb01*ic0;
     K += nb13*sequence + nb12*(head / gqa_ratio);
@@ -271,12 +273,12 @@ static __global__ void flash_attn_ext_vec(
     }
 
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    K     += fattn_parallel_block_idx()*nthreads * nb11;
-    V     += fattn_parallel_block_idx()*nthreads * nb21;
-    maskh += fattn_parallel_block_idx()*nthreads;
-    for (int k_VKQ_0 = fattn_parallel_block_idx()*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += fattn_parallel_blocks()*nthreads,
+    K     += fattn_parallel_block_idx(heads_first)*nthreads * nb11;
+    V     += fattn_parallel_block_idx(heads_first)*nthreads * nb21;
+    maskh += fattn_parallel_block_idx(heads_first)*nthreads;
+    for (int k_VKQ_0 = fattn_parallel_block_idx(heads_first)*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += fattn_parallel_blocks(heads_first)*nthreads,
              // Increment pointers after each loop:
-             K += fattn_parallel_blocks()*nthreads*nb11, V += fattn_parallel_blocks()*nthreads*nb21, maskh += fattn_parallel_blocks()*nthreads) {
+             K += fattn_parallel_blocks(heads_first)*nthreads*nb11, V += fattn_parallel_blocks(heads_first)*nthreads*nb21, maskh += fattn_parallel_blocks(heads_first)*nthreads) {
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -401,7 +403,7 @@ static __global__ void flash_attn_ext_vec(
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
     }
 
-    if (sinks && fattn_parallel_block_idx() == 0) {
+    if (sinks && fattn_parallel_block_idx(heads_first) == 0) {
         const float sink = ((const float *) sinks)[head];
 
 #pragma unroll
@@ -520,10 +522,10 @@ static __global__ void flash_attn_ext_vec(
                         dst_val += float(KQ[w*V_cols_per_iter*D + v*D + i0 + tid]);
                     }
                 }
-                if (fattn_parallel_blocks() == 1) {
+                if (fattn_parallel_blocks(heads_first) == 1) {
                     dst_val /= KQ_sum[j_VKQ];
                 }
-                dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*fattn_parallel_blocks() + fattn_parallel_block_idx())*D + i0 + tid] = dst_val;
+                dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*fattn_parallel_blocks(heads_first) + fattn_parallel_block_idx(heads_first))*D + i0 + tid] = dst_val;
             }
         }
 
@@ -533,8 +535,8 @@ static __global__ void flash_attn_ext_vec(
 
     }
 
-    if (fattn_parallel_blocks() != 1 && tid < ncols && (ncols == 1 || ic0 + tid < int(ne01.z))) {
-        dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*fattn_parallel_blocks() + fattn_parallel_block_idx()] = make_float2(KQ_max[tid], KQ_sum[tid]);
+    if (fattn_parallel_blocks(heads_first) != 1 && tid < ncols && (ncols == 1 || ic0 + tid < int(ne01.z))) {
+        dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*fattn_parallel_blocks(heads_first) + fattn_parallel_block_idx(heads_first)] = make_float2(KQ_max[tid], KQ_sum[tid]);
     }
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
