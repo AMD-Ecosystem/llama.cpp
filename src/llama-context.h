@@ -281,12 +281,15 @@ public:
 
     // what a reserved graph's dummy ubatch holds: tokens, rows of ctx_other's layer input device buffer as the
     // embeddings, or tokens with rows of ctx_state_src's h_nextn device buffer as their states
-    enum class reserve_input { tokens, embd_rows, state_rows };
+    enum class reserve_input { tokens, embd, embd_rows, state_rows };
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
         reserve_input input = reserve_input::tokens);
+
+    // reserve the graph of a step of n_tokens tokens at the start of an empty context
+    bool graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input = reserve_input::tokens);
 
     // reserve the graphs again, now, and say the reservation is complete (llama_reserve)
     void reserve_now();
