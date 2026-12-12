@@ -112,6 +112,8 @@ struct hipep_segment {
 
 // a split as cut before, and what told it apart
 struct hipep_memo {
+    // the scheduler's id of the split it was made for: the same id is the same graph (ggml_cgraph::uid)
+    uint64_t                   uid = 0;
     std::vector<uintptr_t>     fingerprint;
     std::vector<hipep_segment> segments;
     // the clears run before it (hipep_clears_of)
@@ -564,13 +566,17 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
     if (s->splits == 0 && !s->reserved.empty()) {
         hipep_compile_reserved(s);
     }
-    clock::time_point      start       = clock::now();
-    std::vector<uintptr_t> fingerprint = hipep_fingerprint(*cgraph);
-    hipep_memo &           memo        = s->memos[cgraph];
-    if (memo.fingerprint != fingerprint) {
-        memo.fingerprint = std::move(fingerprint);
-        memo.clears      = hipep_clears_of(*cgraph);
-        memo.segments    = hipep_segments_of(s->sdk, *cgraph, memo.clears);
+    clock::time_point start = clock::now();
+    hipep_memo &      memo  = s->memos[cgraph];
+    // a graph the scheduler made once and llama.cpp reuses keeps its id: nothing of it changed
+    if (cgraph->uid == 0 || cgraph->uid != memo.uid) {
+        std::vector<uintptr_t> fingerprint = hipep_fingerprint(*cgraph);
+        if (memo.fingerprint != fingerprint) {
+            memo.fingerprint = std::move(fingerprint);
+            memo.clears      = hipep_clears_of(*cgraph);
+            memo.segments    = hipep_segments_of(s->sdk, *cgraph, memo.clears);
+        }
+        memo.uid = cgraph->uid;
     }
     s->collect_seconds += since(start);
     if (std::none_of(memo.segments.begin(), memo.segments.end(),
