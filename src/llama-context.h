@@ -281,7 +281,7 @@ public:
 
     // what a reserved graph's dummy ubatch holds: tokens, rows of ctx_other's layer input device buffer as the
     // embeddings, or tokens with rows of ctx_state_src's h_nextn device buffer as their states
-    enum class reserve_input { tokens, embd_rows, state_rows };
+    enum class reserve_input { tokens, embd, embd_rows, state_rows };
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(

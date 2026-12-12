@@ -926,6 +926,14 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: failed to reserve the graphs of steps at the start of the context\n", __func__);
             }
         }
+        // a prompt's chunk of embeddings (a multimodal prompt's image, no logits), whose graph differs from the
+        // token steps' where the token embeddings are looked up on the device
+        // (at the start of the context too, as the token steps)
+        if (n_seqs == 1 &&
+            (!graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd) ||
+             (memory && !graph_reserve_fresh(n_tokens, 0, reserve_input::embd)))) {
+            LLAMA_LOG_WARN("%s: failed to reserve the graphs of a chunk of embeddings\n", __func__);
+        }
         if (supports_embd_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd_rows)) {
             LLAMA_LOG_WARN("%s: failed to reserve the embd row graph\n", __func__);
         }
@@ -3068,6 +3076,11 @@ ggml_cgraph * llama_context::graph_reserve(
 
     switch (input) {
         case reserve_input::tokens:
+            break;
+        case reserve_input::embd:
+            ubatch.data->embd.assign((size_t) ubatch.n_tokens*model.hparams.n_embd_inp(), 0.0f);
+            ubatch.embd  = ubatch.data->embd.data();
+            ubatch.token = nullptr;
             break;
         case reserve_input::embd_rows:
             ubatch.data->embd_row.assign(ubatch.n_tokens, 0);
