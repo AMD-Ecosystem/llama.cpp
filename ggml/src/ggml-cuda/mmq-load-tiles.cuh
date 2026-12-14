@@ -303,7 +303,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_tiles_q4_0_rdna35(
         const char * __restrict__ x, const int kbx0, const int i_max, const int stride,
         int (&qs_cache)[ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8)/
                        (ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8)/ggml_cuda_get_physical_warp_size())],
-        float (&d_cache)[4]) {
+        half (&d_cache)[4]) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
     constexpr int nwarps    = nthreads / warp_size;
@@ -347,7 +347,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q4_0_rdna35(
         int * __restrict__ x_tile,
         const int (&qs_cache)[ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8)/
                               (ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8)/ggml_cuda_get_physical_warp_size())],
-        const float (&d_cache)[4]) {
+        const half (&d_cache)[4]) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
     constexpr int nwarps      = nthreads / warp_size;
@@ -376,7 +376,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q4_0_rdna35(
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * scale_rows_per_warp) {
         const int i = i0 + threadIdx.y * scale_rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-        x_df[i*sram_stride + kbxd] = d_cache[d_idx++];
+        x_df[i*sram_stride + kbxd] = __half2float(d_cache[d_idx++]);
     }
 }
 #endif // defined(GGML_USE_HIP) && defined(RDNA3_5)
@@ -678,7 +678,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_tiles_q8_0_rdna35(
         const char * __restrict__ x, const int kbx0, const int i_max, const int stride,
         int (&qs_cache)[2 * ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8)/
                        (ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8)/ggml_cuda_get_physical_warp_size())],
-        float (&d_cache)[4]) {
+        half (&d_cache)[4]) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
     constexpr int nwarps    = nthreads / warp_size;
@@ -724,7 +724,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q8_0_rdna35(
         int * __restrict__ x_tile,
         const int (&qs_cache)[2 * ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8)/
                               (ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8)/ggml_cuda_get_physical_warp_size())],
-        const float (&d_cache)[4]) {
+        const half (&d_cache)[4]) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
     constexpr int nwarps      = nthreads / warp_size;
@@ -750,7 +750,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q8_0_rdna35(
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * scale_rows_per_warp) {
         const int i = i0 + threadIdx.y * scale_rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-        x_df[i*sram_stride + kbxd] = d_cache[d_idx++];
+        x_df[i*sram_stride + kbxd] = __half2float(d_cache[d_idx++]);
     }
 }
 #endif // defined(GGML_USE_HIP) && defined(RDNA3_5)
