@@ -3108,6 +3108,67 @@ struct test_rms_post_scale : public test_case {
     }
 };
 
+struct test_add_rms_norm_mul_ext : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const bool dual_out, inplace;
+    test_add_rms_norm_mul_ext(ggml_type type, std::array<int64_t, 4> ne, bool dual_out, bool inplace = false)
+        : type(type), ne(ne), dual_out(dual_out), inplace(inplace) {}
+    std::string vars() override { return VARS_TO_STR4(type, ne, dual_out, inplace); }
+    std::string op_desc(ggml_tensor *) override { return "ADD_RMS_NORM_MUL"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return type == GGML_TYPE_BF16 ? 1e-4 : test_case::max_nmse_err(); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        if (inplace) {
+            a = ggml_scale(ctx, a, 0.5f);
+        }
+        ggml_tensor * sum  = inplace ? ggml_add_inplace(ctx, a, b) : ggml_add(ctx, a, b);
+        ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, sum, 1e-6f), w);
+        return dual_out ? ggml_add(ctx, norm, sum) : norm;
+    }
+};
+
+struct test_rms_norm_scale_mul : public test_case {
+    const ggml_type type;
+    const int width;
+    const bool scale_first;
+    test_rms_norm_scale_mul(ggml_type type, int width, bool scale_first)
+        : type(type), width(width), scale_first(scale_first) {}
+    std::string vars() override { return VARS_TO_STR3(type, width, scale_first); }
+    std::string op_desc(ggml_tensor *) override { return "RMS_NORM_SCALE_MUL"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return type == GGML_TYPE_BF16 ? 1e-4 : test_case::max_nmse_err(); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, type, width, 19);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        ggml_tensor * n = ggml_rms_norm(ctx, x, 1e-6f);
+        if (scale_first) {
+            return ggml_mul(ctx, ggml_scale(ctx, n, 1.0f / sqrtf((float) width)), w);
+        }
+        return ggml_scale(ctx, ggml_mul(ctx, n, w), 1.0f / sqrtf((float) width));
+    }
+};
+
+struct test_add_softplus_mul_strided : public test_case {
+    const int n_heads, n_tokens;
+    test_add_softplus_mul_strided(int n_heads, int n_tokens) : n_heads(n_heads), n_tokens(n_tokens) {}
+    std::string vars() override { return VARS_TO_STR2(n_heads, n_tokens); }
+    std::string op_desc(ggml_tensor *) override { return "ADD_SOFTPLUS_MUL_STRIDED"; }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // Mirrors qwen35 ssm_beta_alpha_cat: alpha is the second half of a 2*n_heads matrix.
+        ggml_tensor * ba    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_heads * 2, n_tokens * 2);
+        ggml_tensor * alpha = ggml_view_3d(ctx, ba, n_heads, n_tokens, 2, ba->nb[1], ba->nb[1] * n_tokens,
+                                           ggml_row_size(GGML_TYPE_F32, n_heads));
+        ggml_tensor * dt    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_heads);
+        ggml_tensor * a     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_heads);
+        return ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+    }
+};
+
 // GGML_OP_RMS_NORM with optional GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW and GGML_OP_SET_ROWS
 struct test_rms_norm_mul_rope : public test_case {
     const std::array<int64_t, 4> ne;
@@ -12740,6 +12801,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_rms_post_scale(width, false, true));
     }
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        for (int width : { 64, 193, 1536, 4096 }) {
+            test_cases.emplace_back(new test_add_rms_norm_mul_ext(type, { width, 17, 1, 1 }, true,  false));
+            test_cases.emplace_back(new test_add_rms_norm_mul_ext(type, { width, 17, 1, 1 }, false, false));
+            test_cases.emplace_back(new test_add_rms_norm_mul_ext(type, { width, 17, 1, 1 }, true,  true));
+        }
+        test_cases.emplace_back(new test_add_rms_norm_mul_ext(type, { 193, 5, 3, 2 }, true, false));
+        for (int width : { 64, 193, 2816 }) {
+            test_cases.emplace_back(new test_rms_norm_scale_mul(type, width, true));
+            test_cases.emplace_back(new test_rms_norm_scale_mul(type, width, false));
+        }
+    }
+    test_cases.emplace_back(new test_add_softplus_mul_strided(32, 1));
+    test_cases.emplace_back(new test_add_softplus_mul_strided(32, 17));
+    test_cases.emplace_back(new test_add_softplus_mul_strided(37, 13));
 
     for (int d : {64, 128, 256}) {
         for (bool computed : {false, true}) {

@@ -345,9 +345,116 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, dst_t * d
 }
 
 template <float (*op)(float), typename T, typename dst_t = T>
+static __global__ void unary_gated_op_flat_kernel(const T * x, const T * g, dst_t * dst, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    float value = op(ggml_cuda_cast<float>(x[i])) * ggml_cuda_cast<float>(g[i]);
+    if constexpr (!std::is_same_v<T, dst_t>) {
+#if defined(GGML_USE_HIP)
+        asm volatile("" : "+v"(value));
+#else
+        asm volatile("" : "+f"(value));
+#endif
+    }
+    dst[i] = ggml_cuda_cast<dst_t>(value);
+}
+
+template <float (*op)(float)>
+static __global__ void unary_gated_op_vec4_f32_kernel(const float4 * x, const float4 * g, float4 * dst, const int64_t k4) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k4) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float4 vx = x[i];
+    const float4 vg = g[i];
+    dst[i] = make_float4(op(vx.x) * vg.x, op(vx.y) * vg.y, op(vx.z) * vg.z, op(vx.w) * vg.w);
+}
+
+template <float (*op)(float), typename T, typename dst_t = T>
+static __global__ void unary_gated_op_fastdiv_kernel(const T * x, const T * g, dst_t * dst, const int64_t k, const uint3 n_fd, const int64_t o0, const int64_t o1) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const uint2   dm = fast_div_modulo((uint32_t) i, n_fd);
+    const int64_t j0 = int64_t(dm.x) * o0 + dm.y;
+    const int64_t j1 = o0 == o1 ? j0 : int64_t(dm.x) * o1 + dm.y;
+    ggml_cuda_pdl_sync();
+    float value = op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]);
+    if constexpr (!std::is_same_v<T, dst_t>) {
+#if defined(GGML_USE_HIP)
+        asm volatile("" : "+v"(value));
+#else
+        asm volatile("" : "+f"(value));
+#endif
+    }
+    dst[i] = ggml_cuda_cast<dst_t>(value);
+}
+
+template <float (*op)(float)>
+static __global__ void unary_gated_op_fastdiv_vec4_f32_kernel(
+        const float4 * x, const float4 * g, float4 * dst,
+        const int64_t k4, const uint3 n4_fd, const int64_t o0_4, const int64_t o1_4) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k4) {
+        return;
+    }
+    const uint2   dm = fast_div_modulo((uint32_t) i, n4_fd);
+    const int64_t j0 = int64_t(dm.x) * o0_4 + dm.y;
+    const int64_t j1 = o0_4 == o1_4 ? j0 : int64_t(dm.x) * o1_4 + dm.y;
+    ggml_cuda_pdl_sync();
+    const float4 vx = x[j0];
+    const float4 vg = g[j1];
+    dst[i] = make_float4(op(vx.x) * vg.x, op(vx.y) * vg.y, op(vx.z) * vg.z, op(vx.w) * vg.w);
+}
+
+template <float (*op)(float), typename T, typename dst_t = T>
 static void unary_gated_cuda(const T * x, const T * g, dst_t * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+    if (o0 == n && o1 == n) {
+        if constexpr (std::is_same_v<T, float> && std::is_same_v<dst_t, float>) {
+            if (k % 4 == 0 &&
+                ((uintptr_t) x % 16) == 0 && ((uintptr_t) g % 16) == 0 && ((uintptr_t) dst % 16) == 0) {
+                const int64_t k4         = k / 4;
+                const int64_t num_blocks = (k4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+                const ggml_cuda_kernel_launch_params launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+                ggml_cuda_kernel_launch(unary_gated_op_vec4_f32_kernel<op>, launch_params,
+                    (const float4 *) x, (const float4 *) g, (float4 *) dst, k4);
+                return;
+            }
+        }
+        const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(unary_gated_op_flat_kernel<op, T, dst_t>, launch_params, x, g, dst, k);
+        return;
+    }
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<dst_t, float>) {
+        if (k % 4 == 0 && n > 0 && n % 4 == 0 && o0 % 4 == 0 && o1 % 4 == 0 &&
+            (k / 4) < ((int64_t) 1 << 31) && (n / 4) <= ((int64_t) 1 << 31) &&
+            ((uintptr_t) x % 16) == 0 && ((uintptr_t) g % 16) == 0 && ((uintptr_t) dst % 16) == 0) {
+            const int64_t k4         = k / 4;
+            const uint3   n4_fd      = init_fastdiv_values((uint64_t) (n / 4));
+            const int64_t num_blocks = (k4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+            const ggml_cuda_kernel_launch_params launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+            ggml_cuda_kernel_launch(unary_gated_op_fastdiv_vec4_f32_kernel<op>, launch_params,
+                (const float4 *) x, (const float4 *) g, (float4 *) dst, k4, n4_fd, o0 / 4, o1 / 4);
+            return;
+        }
+    }
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+    if (k < ((int64_t) 1 << 31) && n > 0 && n <= ((int64_t) 1 << 31)) {
+        const uint3 n_fd = init_fastdiv_values((uint64_t) n);
+        ggml_cuda_kernel_launch(unary_gated_op_fastdiv_kernel<op, T, dst_t>, launch_params, x, g, dst, k, n_fd, o0, o1);
+        return;
+    }
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T, dst_t>, launch_params, x, g, dst, k, n, o0, o1);
 }
 
@@ -932,8 +1039,10 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_GELU:
-            GGML_ASSERT(unary_node->type == GGML_TYPE_F32);
             ggml_cuda_op_unary_mul_impl<op_gelu>(ctx, unary_node, mul_node);
+            break;
+        case GGML_UNARY_OP_RELU:
+            ggml_cuda_op_unary_mul_impl<op_relu>(ctx, unary_node, mul_node);
             break;
         case GGML_UNARY_OP_SILU:
             ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node);
@@ -946,6 +1055,90 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
             break;
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
+    }
+}
+
+/* fused add + unary + mul (e.g. Gated Delta Net alpha gate: softplus(alpha + dt_bias) * ssm_a) */
+
+template <float (*op)(float)>
+static __global__ void add_unary_mul_flat_f32_kernel(
+        const float * a, const float * bias, const float * scale, float * dst, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    dst[i] = op(a[i] + bias[i]) * scale[i];
+}
+
+template <float (*op)(float)>
+static __global__ void add_unary_mul_bcast_f32_kernel(
+        const float * a, const float * bias, const float * scale, float * dst,
+        const int64_t k, const int64_t a_stride, const uint3 ne0_fd) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const uint2   dm    = fast_div_modulo((uint32_t) i, ne0_fd);
+    const int64_t a_idx = int64_t(dm.x) * a_stride + dm.y;
+    ggml_cuda_pdl_sync();
+    dst[i] = op(a[a_idx] + bias[dm.y]) * scale[dm.y];
+}
+
+template <float (*op)(float)>
+static void ggml_cuda_op_add_unary_mul_impl(
+        ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+    const ggml_tensor * a     = add_node->src[0];
+    const ggml_tensor * bias  = add_node->src[1];
+    const ggml_tensor * scale = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+
+    GGML_ASSERT(scale != unary_node);
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 &&
+                scale->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(a) && a->nb[0] == sizeof(float) && ggml_is_contiguous(mul_node));
+    GGML_ASSERT(ggml_are_same_shape(a, mul_node));
+    GGML_ASSERT(bias->ne[0] == a->ne[0] && scale->ne[0] == a->ne[0] &&
+                ggml_nrows(bias) == 1 && ggml_nrows(scale) == 1 &&
+                ggml_is_contiguous(bias) && ggml_is_contiguous(scale));
+
+    const int64_t k          = ggml_nelements(mul_node);
+    const int64_t ne0        = a->ne[0];
+    const int64_t a_stride   = a->nb[1] / sizeof(float);
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    cudaStream_t  stream     = ctx.stream();
+    const ggml_cuda_kernel_launch_params launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+
+    if (k == ne0) {
+        ggml_cuda_kernel_launch(add_unary_mul_flat_f32_kernel<op>, launch_params,
+            (const float *) a->data, (const float *) bias->data, (const float *) scale->data, (float *) mul_node->data, k);
+        return;
+    }
+
+    GGML_ASSERT(k < ((int64_t) 1 << 31));
+    const uint3 ne0_fd = init_fastdiv_values((uint64_t) ne0);
+    ggml_cuda_kernel_launch(add_unary_mul_bcast_f32_kernel<op>, launch_params,
+        (const float *) a->data, (const float *) bias->data, (const float *) scale->data, (float *) mul_node->data,
+        k, a_stride, ne0_fd);
+}
+
+void ggml_cuda_op_add_unary_mul(ggml_backend_cuda_context & ctx,
+                                ggml_tensor *               add_node,
+                                ggml_tensor *               unary_node,
+                                ggml_tensor *               mul_node) {
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SILU:
+            ggml_cuda_op_add_unary_mul_impl<op_silu>(ctx, add_node, unary_node, mul_node);
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            ggml_cuda_op_add_unary_mul_impl<op_sigmoid>(ctx, add_node, unary_node, mul_node);
+            break;
+        case GGML_UNARY_OP_SOFTPLUS:
+            ggml_cuda_op_add_unary_mul_impl<op_softplus>(ctx, add_node, unary_node, mul_node);
+            break;
+        default:
+            GGML_ABORT("Unsupported unary op for fused add+unary+mul");
     }
 }
 

@@ -1266,7 +1266,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL
-     && unary_ops.size() == 1 && (unary_ops.begin()[0] == GGML_UNARY_OP_SILU || unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID || unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS)) {
+     && unary_ops.size() == 1 && (unary_ops.begin()[0] == GGML_UNARY_OP_GELU || unary_ops.begin()[0] == GGML_UNARY_OP_RELU ||
+        unary_ops.begin()[0] == GGML_UNARY_OP_SILU || unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID || unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS)) {
         const ggml_tensor * unary = cgraph->nodes[node_idx];
         const ggml_tensor * mul   = cgraph->nodes[node_idx+1];
 
@@ -1274,11 +1275,15 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
+        if ((mul->src[0] == unary) == (mul->src[1] == unary)) {
+            return false;
+        }
+
         if (unary->type != GGML_TYPE_F32 && unary->type != GGML_TYPE_F16 && unary->type != GGML_TYPE_BF16) {
             return false;
         }
 
-        if (unary->type != mul->type) {
+        if (unary->src[0]->type != unary->type || unary->type != mul->type) {
             return false;
         }
 
@@ -1286,7 +1291,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (other->type != unary->type) {
             return false;
         }
-        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0]) || !ggml_are_same_shape(other, unary)) {
+        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0]) || !ggml_is_contiguous(mul) ||
+            !ggml_are_same_shape(other, unary) || !ggml_are_same_shape(mul, unary)) {
             return false;
         }
 
@@ -1356,6 +1362,301 @@ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor *
     const char * a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
     const char * b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
     return a0 < b1 && b0 < a1;
+}
+
+static bool ggml_cuda_should_fuse_cublas_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
+
+// Exact same contiguous buffer/layout preserves row/element ownership; partial overlaps do not.
+static bool ggml_cuda_safe_rowwise_alias(const ggml_tensor * src, const ggml_tensor * dst) {
+    if (!src || !dst || !src->data || !dst->data) {
+        return true;
+    }
+    if (!ggml_cuda_tensors_overlap(src, dst)) {
+        return true;
+    }
+    return src->data == dst->data && src->type == dst->type &&
+           ggml_are_same_shape(src, dst) && ggml_are_same_stride(src, dst) &&
+           ggml_is_contiguous(dst);
+}
+
+static bool ggml_cuda_crosses_concurrent_fork(
+        ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int start, int last) {
+    const auto & ce = cuda_ctx->stream_context().concurrent_events;
+    if (ce.empty()) {
+        return false;
+    }
+    for (int k = start; k < last; ++k) {
+        if (ce.find(cgraph->nodes[k]) != ce.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ggml_cuda_is_rms_norm_scalar_mul(const ggml_tensor * prev, const ggml_tensor * mul, const ggml_tensor *& scale) {
+    if ((mul->src[0] == prev) == (mul->src[1] == prev)) {
+        return false;
+    }
+    scale = (mul->src[0] == prev) ? mul->src[1] : mul->src[0];
+    return scale->type == GGML_TYPE_F32 && ggml_nelements(scale) == 1 &&
+           mul->type == prev->type && ggml_are_same_shape(prev, mul) && ggml_is_contiguous(mul);
+}
+
+// Universal pre-norm residual + RMSNorm + Mul: ADD(a, b) -> RMS_NORM -> MUL(w).
+static int ggml_cuda_try_fuse_add_rms_norm_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_ADD ||
+        cgraph->nodes[i + 1]->op != GGML_OP_RMS_NORM || cgraph->nodes[i + 2]->op != GGML_OP_MUL) {
+        return 0;
+    }
+    if (ggml_cuda_crosses_concurrent_fork(cuda_ctx, cgraph, i, i + 2)) {
+        return 0;
+    }
+    ggml_tensor * add = cgraph->nodes[i];
+    ggml_tensor * rms = cgraph->nodes[i + 1];
+    ggml_tensor * mul = cgraph->nodes[i + 2];
+
+    const bool      write_add  = (add->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || ggml_node_get_use_count(cgraph, i) > 1;
+
+    // Avoid splitting longer RMS_NORM-rooted fusions (single-use pre-add into post-norm ADD, RoPE, gated SILU, 16-bit BLAS FFN).
+    if (i + 3 < cgraph->n_nodes) {
+        const ggml_tensor * next = cgraph->nodes[i + 3];
+        if (next->op == GGML_OP_ROPE ||
+            (!write_add && next->op == GGML_OP_ADD && (next->src[0] == mul || next->src[1] == mul)) ||
+            next->op == GGML_OP_UNARY ||
+            (next->op == GGML_OP_VIEW && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 4]->op == GGML_OP_UNARY) ||
+            (next->op == GGML_OP_MUL_MAT && ggml_cuda_should_fuse_cublas_16bit(*cuda_ctx, next))) {
+            return 0;
+        }
+    }
+    const ggml_op   ops[3]     = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int       outputs[2] = { i, i + 2 };
+    const int *     out_ptr    = write_add ? outputs : &outputs[1];
+    const int       out_count  = write_add ? 2 : 1;
+
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, out_ptr, out_count)) {
+        return 0;
+    }
+    if (rms->src[0] != add || (mul->src[0] == rms) == (mul->src[1] == rms)) {
+        return 0;
+    }
+
+    const ggml_tensor * a    = add->src[0];
+    const ggml_tensor * b    = add->src[1];
+    const ggml_tensor * w    = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+    const ggml_type     type = add->type;
+
+    if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) ||
+        a->type != type || b->type != type || rms->type != type || mul->type != type || w->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (!ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) || !ggml_are_same_shape(mul, add)) {
+        return 0;
+    }
+    if (!ggml_is_contiguous_rows(a) || !ggml_is_contiguous_rows(b) || !ggml_is_contiguous_rows(w) ||
+        !ggml_is_contiguous(add) || !ggml_is_contiguous(mul)) {
+        return 0;
+    }
+    if (!ggml_cuda_safe_rowwise_alias(a, mul) || !ggml_cuda_safe_rowwise_alias(b, mul) ||
+        !ggml_cuda_safe_rowwise_alias(w, mul)) {
+        return 0;
+    }
+    if (write_add) {
+        if (ggml_cuda_tensors_overlap(add, mul) || ggml_cuda_tensors_overlap(w, add) ||
+            !ggml_cuda_safe_rowwise_alias(a, add) || !ggml_cuda_safe_rowwise_alias(b, add)) {
+            return 0;
+        }
+    }
+
+    ggml_cuda_op_add_rms_norm_mul_fused(*cuda_ctx, add, rms, mul, write_add);
+    return 2;
+}
+
+// Fused UNARY(GELU|RELU|SILU|SIGMOID|SOFTPLUS) + [optional VIEW] + MUL (F32/F16/BF16).
+static int ggml_cuda_try_fuse_unary_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * unary = cgraph->nodes[i];
+    if (unary->op != GGML_OP_UNARY) {
+        return 0;
+    }
+    const ggml_unary_op uop = ggml_get_unary_op(unary);
+    if (uop != GGML_UNARY_OP_GELU && uop != GGML_UNARY_OP_RELU && uop != GGML_UNARY_OP_SILU &&
+        uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SOFTPLUS) {
+        return 0;
+    }
+    if (unary->type != GGML_TYPE_F32 && unary->type != GGML_TYPE_F16 && unary->type != GGML_TYPE_BF16) {
+        return 0;
+    }
+
+    int mul_idx = i + 1;
+    while (mul_idx < cgraph->n_nodes &&
+           (cgraph->nodes[mul_idx]->op == GGML_OP_VIEW || cgraph->nodes[mul_idx]->op == GGML_OP_RESHAPE)) {
+        const ggml_tensor * v = cgraph->nodes[mul_idx];
+        if (v->src[0] == unary || v->view_src == unary) {
+            return 0;
+        }
+        ++mul_idx;
+    }
+    if (mul_idx >= cgraph->n_nodes || ggml_cuda_crosses_concurrent_fork(cuda_ctx, cgraph, i, mul_idx)) {
+        return 0;
+    }
+
+    const int     idxs[2] = { i, mul_idx };
+    const ggml_op ops[2]  = { GGML_OP_UNARY, GGML_OP_MUL };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 2, ops, &mul_idx, 1)) {
+        return 0;
+    }
+
+    ggml_tensor * mul = cgraph->nodes[mul_idx];
+    if ((mul->src[0] == unary) == (mul->src[1] == unary)) {
+        return 0;
+    }
+    const ggml_tensor * other = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
+    if (unary->src[0]->type != unary->type || other->type != unary->type || mul->type != unary->type) {
+        return 0;
+    }
+    if (!ggml_is_contiguous_1(unary->src[0]) || !ggml_is_contiguous_1(other) || !ggml_is_contiguous(mul) ||
+        !ggml_are_same_shape(other, unary) || !ggml_are_same_shape(mul, unary)) {
+        return 0;
+    }
+    if (!ggml_cuda_safe_rowwise_alias(unary->src[0], mul) || !ggml_cuda_safe_rowwise_alias(other, mul)) {
+        return 0;
+    }
+
+    ggml_cuda_op_unary_mul(*cuda_ctx, unary, mul);
+    return mul_idx - i;
+}
+
+// Fused ADD(a, bias) -> UNARY(SILU|SIGMOID|SOFTPLUS) -> MUL(scale) with 1D broadcast bias/scale.
+static int ggml_cuda_try_fuse_add_unary_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL })) {
+        return 0;
+    }
+    if (ggml_cuda_crosses_concurrent_fork(cuda_ctx, cgraph, i, i + 2)) {
+        return 0;
+    }
+    ggml_tensor * add   = cgraph->nodes[i];
+    ggml_tensor * unary = cgraph->nodes[i + 1];
+    ggml_tensor * mul   = cgraph->nodes[i + 2];
+
+    const ggml_unary_op uop = ggml_get_unary_op(unary);
+    if (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SOFTPLUS) {
+        return 0;
+    }
+    if (unary->src[0] != add || (mul->src[0] == unary) == (mul->src[1] == unary)) {
+        return 0;
+    }
+
+    const ggml_tensor * a     = add->src[0];
+    const ggml_tensor * bias  = add->src[1];
+    const ggml_tensor * scale = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
+
+    if (a->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+        unary->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (!ggml_is_contiguous_1(a) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(a, mul)) {
+        return 0;
+    }
+    if (bias->ne[0] != a->ne[0] || scale->ne[0] != a->ne[0] ||
+        ggml_nrows(bias) != 1 || ggml_nrows(scale) != 1 ||
+        !ggml_is_contiguous(bias) || !ggml_is_contiguous(scale)) {
+        return 0;
+    }
+    if (ggml_nelements(mul) >= ((int64_t) 1 << 31)) {
+        return 0;
+    }
+    if (!ggml_cuda_safe_rowwise_alias(a, mul) || !ggml_cuda_safe_rowwise_alias(bias, mul) ||
+        !ggml_cuda_safe_rowwise_alias(scale, mul)) {
+        return 0;
+    }
+
+    ggml_cuda_op_add_unary_mul(*cuda_ctx, add, unary, mul);
+    return 2;
+}
+
+// Extended single-norm epilogues:
+//   RMS_NORM -> MUL -> ADD -> MUL(scalar)
+//   RMS_NORM -> MUL -> MUL(scalar)
+//   RMS_NORM -> SCALE -> MUL
+//   RMS_NORM -> MUL -> SCALE
+static int ggml_cuda_try_fuse_rms_norm_epilogue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * rms = cgraph->nodes[i];
+    if (rms->op != GGML_OP_RMS_NORM) {
+        return 0;
+    }
+
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL }) &&
+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {}) &&
+        !ggml_cuda_crosses_concurrent_fork(cuda_ctx, cgraph, i, i + 3)) {
+        ggml_tensor *       mul      = cgraph->nodes[i + 1];
+        ggml_tensor *       add      = cgraph->nodes[i + 2];
+        ggml_tensor *       post_mul = cgraph->nodes[i + 3];
+        const ggml_tensor * ps       = nullptr;
+        if (ggml_cuda_is_rms_norm_scalar_mul(add, post_mul, ps)) {
+            const ggml_tensor * w   = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+            const ggml_tensor * res = (add->src[0] == mul) ? add->src[1] : add->src[0];
+            if (ggml_are_same_shape(rms, add) &&
+                ggml_cuda_safe_rowwise_alias(rms->src[0], post_mul) &&
+                ggml_cuda_safe_rowwise_alias(w, post_mul) &&
+                ggml_cuda_safe_rowwise_alias(res, post_mul) &&
+                ggml_cuda_safe_rowwise_alias(ps, post_mul)) {
+                ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, rms, mul, add, post_mul);
+                return 3;
+            }
+        }
+    }
+
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL }) &&
+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
+        !ggml_cuda_crosses_concurrent_fork(cuda_ctx, cgraph, i, i + 2)) {
+        ggml_tensor *       mul      = cgraph->nodes[i + 1];
+        ggml_tensor *       post_mul = cgraph->nodes[i + 2];
+        const ggml_tensor * ps       = nullptr;
+        if (ggml_cuda_is_rms_norm_scalar_mul(mul, post_mul, ps)) {
+            const ggml_tensor * w = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+            if (ggml_cuda_safe_rowwise_alias(rms->src[0], post_mul) &&
+                ggml_cuda_safe_rowwise_alias(w, post_mul) &&
+                ggml_cuda_safe_rowwise_alias(ps, post_mul)) {
+                ggml_cuda_op_rms_norm_fused(*cuda_ctx, rms, mul, nullptr, post_mul);
+                return 2;
+            }
+        }
+    }
+
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_MUL }) &&
+        !ggml_cuda_crosses_concurrent_fork(cuda_ctx, cgraph, i, i + 2)) {
+        ggml_tensor *   scale = cgraph->nodes[i + 1];
+        ggml_tensor *   mul   = cgraph->nodes[i + 2];
+        const ggml_type type  = rms->type;
+        if ((type == GGML_TYPE_F32 || type == GGML_TYPE_BF16) &&
+            rms->src[0]->type == type && scale->type == type && mul->type == type &&
+            scale->src[0] == rms && ggml_get_op_params_f32(scale, 1) == 0.0f &&
+            (mul->src[0] == scale) != (mul->src[1] == scale)) {
+            const ggml_tensor * w = (mul->src[0] == scale) ? mul->src[1] : mul->src[0];
+            if (w->type == GGML_TYPE_F32 && ggml_are_same_shape(rms, mul) &&
+                ggml_is_contiguous_rows(rms->src[0]) && ggml_is_contiguous_rows(w) && ggml_is_contiguous(mul) &&
+                ggml_cuda_safe_rowwise_alias(rms->src[0], mul) && ggml_cuda_safe_rowwise_alias(w, mul)) {
+                ggml_cuda_op_rms_norm_fused(*cuda_ctx, rms, mul, scale, nullptr);
+                return 2;
+            }
+        }
+    }
+
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_SCALE }) &&
+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
+        !ggml_cuda_crosses_concurrent_fork(cuda_ctx, cgraph, i, i + 2)) {
+        ggml_tensor * mul   = cgraph->nodes[i + 1];
+        ggml_tensor * scale = cgraph->nodes[i + 2];
+        if (scale->src[0] == mul && scale->type == rms->type &&
+            ggml_get_op_params_f32(scale, 1) == 0.0f && ggml_is_contiguous(scale)) {
+            const ggml_tensor * w = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+            if (ggml_cuda_safe_rowwise_alias(rms->src[0], scale) && ggml_cuda_safe_rowwise_alias(w, scale)) {
+                ggml_cuda_op_rms_norm_fused(*cuda_ctx, rms, mul, scale, nullptr);
+                return 2;
+            }
+        }
+    }
+
+    return 0;
 }
 
 // a dimension of src broadcasts to dst if it is 1 or equal
@@ -2227,66 +2528,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
-    // Exact contiguous aliases preserve element ownership; partial overlaps do not.
-    const auto safe_alias = [](const ggml_tensor * src, const ggml_tensor * dst) {
-        const uintptr_t src_addr = (uintptr_t) src->data;
-        const uintptr_t dst_addr = (uintptr_t) dst->data;
-        const bool disjoint = src_addr <= dst_addr ? dst_addr - src_addr >= ggml_nbytes(src) :
-                                                    src_addr - dst_addr >= ggml_nbytes(dst);
-        return disjoint || (src_addr == dst_addr && src->type == dst->type &&
-            ggml_are_same_shape(src, dst) && ggml_is_contiguous(src));
-    };
-    static const bool gelu_mul = []() {
-        const char * env = getenv("GGML_CUDA_FUSE_GELU_MUL");
-        return !env || atoi(env) != 0;
-    }();
-    if (gelu_mul && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_GELU &&
-            node->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
-        int next = i + 1;
-        if (next < cgraph->n_nodes && cgraph->nodes[next]->op == GGML_OP_VIEW) {
-            ++next;
-        }
-        const int nodes[] = { i, next };
-        const ggml_op ops[] = { GGML_OP_UNARY, GGML_OP_MUL };
-        if (ggml_can_fuse_subgraph_ext(cgraph, nodes, 2, ops, &next, 1)) {
-            ggml_tensor * mul = cgraph->nodes[next];
-            const ggml_tensor * other = mul->src[mul->src[0] == node ? 1 : 0];
-            if ((mul->src[0] == node) != (mul->src[1] == node) && mul->type == GGML_TYPE_F32 && other->type == GGML_TYPE_F32 &&
-                    node->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_1(node->src[0]) &&
-                    ggml_is_contiguous_1(other) && ggml_is_contiguous(mul) && ggml_are_same_shape(node, other) &&
-                    ggml_are_same_shape(node, mul) && safe_alias(node->src[0], mul) && safe_alias(other, mul)) {
-                ggml_cuda_op_unary_mul(*cuda_ctx, node, mul);
-                return next - i;
-            }
-        }
-    }
-
-    static const bool rms_post_scale = []() {
-        const char * env = getenv("GGML_CUDA_FUSE_RMS_POST_SCALE");
-        return !env || atoi(env) != 0;
-    }();
-    if (rms_post_scale && node->op == GGML_OP_RMS_NORM &&
-            GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
-        const int output = i + 3;
-        if (ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL }) &&
-                ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
-            ggml_tensor * add = cgraph->nodes[i + 2];
-            ggml_tensor * mul = cgraph->nodes[output];
-            const ggml_tensor * scale = mul->src[mul->src[0] == add ? 1 : 0];
-            const ggml_tensor * weight_node = cgraph->nodes[i + 1];
-            const ggml_tensor * weight = weight_node->src[weight_node->src[0] == node ? 1 : 0];
-            const ggml_tensor * residual = add->src[add->src[0] == weight_node ? 1 : 0];
-            if ((mul->src[0] == add) != (mul->src[1] == add) &&
-                    node->src[0]->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
-                    scale->type == GGML_TYPE_F32 && ggml_nelements(scale) == 1 &&
-                    ggml_are_same_shape(add, mul) && ggml_is_contiguous(mul) &&
-                    safe_alias(node->src[0], mul) && safe_alias(weight, mul) && safe_alias(residual, mul) && safe_alias(scale, mul)) {
-                ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], add, mul);
-                return 3;
-            }
-        }
-    }
-
     if (node->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes) {
         ggml_tensor * mm = cgraph->nodes[i + 2];
         if (mm->op == GGML_OP_MUL_MAT && ggml_cuda_should_fuse_cublas_16bit(*cuda_ctx, mm)) {
@@ -2644,6 +2885,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    if (node->op == GGML_OP_ADD) {
+        if (int n = ggml_cuda_try_fuse_add_rms_norm_mul(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_add_unary_mul(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     bool fused_mul_mat_vec = false;
     int  fused_node_count  = 0;
 
@@ -2885,6 +3135,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_rms_norm_epilogue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -2910,11 +3166,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
-        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
-        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
-        return 1;
+    if (int n = ggml_cuda_try_fuse_unary_mul(cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
