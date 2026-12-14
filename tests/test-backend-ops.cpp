@@ -3086,6 +3086,75 @@ struct test_rope_set_rows : public test_case {
     }
 };
 
+struct test_dual_rms_norm : public test_case {
+    const ggml_type type;
+    const int width;
+    const bool pre_add, post_mul, dual_out, inplace, scale2;
+    test_dual_rms_norm(ggml_type type, int width, bool pre_add, bool post_mul, bool dual_out, bool inplace = false, bool scale2 = false)
+        : type(type), width(width), pre_add(pre_add), post_mul(post_mul), dual_out(dual_out), inplace(inplace), scale2(scale2) {}
+    std::string vars() override { return VARS_TO_STR7(type, width, pre_add, post_mul, dual_out, inplace, scale2); }
+    std::string op_desc(ggml_tensor *) override { return "DUAL_RMS_NORM"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return type == GGML_TYPE_BF16 ? 2e-4 : test_case::max_nmse_err(); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, type, width, 17);
+        ggml_tensor * w1  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        ggml_tensor * w2  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, type, width, 17);
+        if (inplace) {
+            res = ggml_scale(ctx, res, 0.5f);
+        }
+        if (pre_add) {
+            ggml_tensor * x2 = ggml_new_tensor_2d(ctx, type, width, 17);
+            x = ggml_add(ctx, x, x2);
+        }
+        ggml_tensor * n1  = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w1);
+        ggml_tensor * add = inplace ? ggml_add_inplace(ctx, res, n1) : ggml_add(ctx, n1, res);
+        ggml_tensor * r   = add;
+        if (post_mul) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            r = inplace ? ggml_mul_inplace(ctx, add, s) : ggml_mul(ctx, add, s);
+        }
+        ggml_tensor * n2_raw = ggml_rms_norm(ctx, r, 1e-5f);
+        if (scale2) {
+            n2_raw = ggml_scale(ctx, n2_raw, 1.0f / sqrtf((float) width));
+        }
+        ggml_tensor * n2 = ggml_mul(ctx, n2_raw, w2);
+        return dual_out ? ggml_add(ctx, n2, r) : n2;
+    }
+};
+
+struct test_rms_norm_mul_silu : public test_case {
+    const ggml_type type;
+    const int head_dim, n_heads, n_tokens;
+    const bool strided_view, swap;
+    test_rms_norm_mul_silu(ggml_type type, int head_dim, int n_heads, int n_tokens, bool strided_view, bool swap = false)
+        : type(type), head_dim(head_dim), n_heads(n_heads), n_tokens(n_tokens), strided_view(strided_view), swap(swap) {}
+    std::string vars() override { return VARS_TO_STR6(type, head_dim, n_heads, n_tokens, strided_view, swap); }
+    std::string op_desc(ggml_tensor *) override { return "RMS_NORM_MUL_SILU"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return type == GGML_TYPE_BF16 ? 2e-4 : test_case::max_nmse_err(); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_4d(ctx, type, head_dim, n_heads, n_tokens, 2);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+        ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_tensor * gate = nullptr;
+        if (strided_view) {
+            // Mirrors qwen35 GDN z_2d: 4D view of wider fused qkvz tensor with strided dim 2.
+            const int64_t n_z    = (int64_t) head_dim * n_heads;
+            const int64_t n_qkv  = n_z * 2;
+            ggml_tensor * qkvz   = ggml_new_tensor_2d(ctx, type, n_qkv + n_z, (int64_t) n_tokens * 2);
+            ggml_tensor * z      = ggml_view_2d(ctx, qkvz, n_z, (int64_t) n_tokens * 2, qkvz->nb[1], ggml_row_size(type, n_qkv));
+            gate = ggml_view_4d(ctx, z, head_dim, n_heads, n_tokens, 2,
+                                ggml_row_size(type, head_dim), z->nb[1], z->nb[1] * n_tokens, 0);
+        } else {
+            gate = ggml_new_tensor_4d(ctx, type, head_dim, n_heads, n_tokens, 2);
+        }
+        ggml_tensor * s = ggml_silu(ctx, gate);
+        return swap ? ggml_mul(ctx, s, norm) : ggml_mul(ctx, norm, s);
+    }
+};
+
 // GGML_OP_RMS_NORM with optional GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW and GGML_OP_SET_ROWS
 struct test_rms_norm_mul_rope : public test_case {
     const std::array<int64_t, 4> ne;
@@ -12712,6 +12781,23 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        for (int width : { 64, 193, 2560, 2816 }) {
+            for (bool pre_add : { false, true }) {
+                for (bool post_mul : { false, true }) {
+                    test_cases.emplace_back(new test_dual_rms_norm(type, width, pre_add, post_mul, true,  false));
+                    test_cases.emplace_back(new test_dual_rms_norm(type, width, pre_add, post_mul, false, false));
+                }
+            }
+            test_cases.emplace_back(new test_dual_rms_norm(type, width, false, true, true, true));
+            test_cases.emplace_back(new test_dual_rms_norm(type, width, false, false, true, false, true));
+        }
+        for (int head_dim : { 64, 128, 193 }) {
+            test_cases.emplace_back(new test_rms_norm_mul_silu(type, head_dim, 4, 17, false, false));
+            test_cases.emplace_back(new test_rms_norm_mul_silu(type, head_dim, 4, 17, true,  false));
+            test_cases.emplace_back(new test_rms_norm_mul_silu(type, head_dim, 4, 17, true,  true));
+        }
+    }
 
     for (int d : {64, 128, 256}) {
         for (bool computed : {false, true}) {
