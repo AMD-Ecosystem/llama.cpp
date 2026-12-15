@@ -860,6 +860,15 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    // a step of fewer tokens than the states it keeps (a speculative step, which keeps a state per token), before the
+    // other graphs: a backend that compiles the graphs it runs compiles it for steps of any number of tokens
+    if (!cparams.training && !model.no_alloc() && cparams.n_rs_seq >= 2) {
+        const uint32_t n_step = std::min(cparams.n_rs_seq, n_tokens/n_seqs)*n_seqs;
+        if (!graph_reserve(n_step, n_seqs, n_step, mctx.get())) {
+            LLAMA_LOG_WARN("%s: failed to reserve the speculative step graph\n", __func__);
+        }
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
@@ -906,23 +915,17 @@ void llama_context::sched_reserve() {
     }
 
     // the other graphs the context runs, so that a backend that compiles the graphs it runs compiles them with the
-    // rest: a step of fewer tokens than the states it keeps (a speculative step, which keeps a state per token), and
-    // the rows speculative decoding feeds a draft (the target's layer inputs, its h_nextn rows), taken in without outputs
+    // rest: the rows speculative decoding feeds a draft (the target's layer inputs, its h_nextn rows), taken in
+    // without outputs
     if (!cparams.training && !model.no_alloc()) {
-        if (cparams.n_rs_seq >= 2) {
-            const uint32_t n_step = std::min(cparams.n_rs_seq, n_tokens/n_seqs)*n_seqs;
-            if (!graph_reserve(n_step, n_seqs, n_step, mctx.get())) {
-                LLAMA_LOG_WARN("%s: failed to reserve the speculative step graph\n", __func__);
-            }
-        }
         // the same steps at the start of the context: a graph whose structure depends on how much of the cache a
         // step attends (a sparse attention's top-k of min(blocks, budget) keeps whole rows while the blocks are
         // fewer) is another graph there than at the worst case, which a backend that compiles the graphs it runs
-        // would otherwise compile at its first run
+        // would otherwise compile at its first run (the speculative step first, as at the worst case)
         if (memory && n_seqs == 1) {
-            if (!graph_reserve_fresh(n_tokens, n_outputs_pp) || !graph_reserve_fresh(1, 1) ||
-                (cparams.n_rs_seq >= 2 &&
-                 !graph_reserve_fresh(std::min(cparams.n_rs_seq, n_tokens), std::min(cparams.n_rs_seq, n_tokens)))) {
+            if ((cparams.n_rs_seq >= 2 &&
+                 !graph_reserve_fresh(std::min(cparams.n_rs_seq, n_tokens), std::min(cparams.n_rs_seq, n_tokens))) ||
+                !graph_reserve_fresh(n_tokens, n_outputs_pp) || !graph_reserve_fresh(1, 1)) {
                 LLAMA_LOG_WARN("%s: failed to reserve the graphs of steps at the start of the context\n", __func__);
             }
         }
