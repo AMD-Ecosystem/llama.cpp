@@ -43,6 +43,16 @@
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
 
+// Cache each runtime switch once; explicit 0 restores the fallback.
+#define GGML_CUDA_OPT_ENABLED(name, default_value) \
+    ([] { \
+        static const bool enabled = [] { \
+            const char * value = std::getenv(#name); \
+            return value ? std::atoi(value) != 0 : (default_value); \
+        }(); \
+        return enabled; \
+    }())
+
 #define WARP_SIZE 32
 #define CUDART_HMAX   11070 // CUDA 11.7, min. ver. for which __hmax and __hmax2 are known to work (may be higher than needed)
 #define CUDART_HMASK  12000 // CUDA 12.0, min. ver. for half2 -> uint mask comparisons
@@ -1533,6 +1543,13 @@ struct ggml_backend_cuda_context {
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
 
+    struct {
+        const ggml_tensor * mask = nullptr;
+        int64_t key[7] = {};
+        std::vector<const ggml_tensor *> inputs;
+        std::unique_ptr<ggml_cuda_pool_alloc<uint8_t>> buf;
+    } fattn_cls;
+
     // dedicated buffer for the branches of overlapped concurrent regions (attention QKV, MoE shared
     // expert), reused across layers so their scratch never aliases tensors read across the region
     ggml_backend_buffer_t concurrent_scratch      = nullptr;
@@ -1586,6 +1603,15 @@ struct ggml_backend_cuda_context {
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+
+    // opt-in (GGML_CUDA_MMDQ_SHARE_SRC1): f16 copy of one src1 shared by the next mmdq matmuls that read it (attention Q/K/V)
+    // Declared after pools so buf is destroyed before its owning pool on teardown.
+    struct {
+        const ggml_tensor * src1 = nullptr;
+        int remaining = 0;
+        int last_idx  = -1;
+        std::unique_ptr<ggml_cuda_pool_alloc<half>> buf;
+    } mmdq_src1;
 
     static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
 
