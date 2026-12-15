@@ -642,6 +642,62 @@ static void test_reallocation() {
     }
 }
 
+// x0 -> x1 -> x2, where x1 needs memory, has GGML_TENSOR_FLAG_SKIP_ALLOC, or is a view of x0
+enum class skip_alloc_x1 { node, skip, view };
+
+static test_context_with_graph make_skip_alloc_graph(skip_alloc_x1 kind) {
+    test_context_with_graph t = make_context();
+
+    ggml_tensor * x[3];
+    x[0] = make_input_with_size(t.ctx, 16);
+    x[1] = kind == skip_alloc_x1::view ? ggml_view_1d(t.ctx, x[0], 4, 0) : ggml_scale(t.ctx, x[0], 2.0f);
+    x[2] = ggml_scale(t.ctx, x[1], 2.0f);
+    assign_names(t.ctx);
+
+    ggml_set_output(x[2]);
+    ggml_build_forward_expand(t.graph, x[2]);
+    if (kind == skip_alloc_x1::skip) {
+        x[1]->flags |= GGML_TENSOR_FLAG_SKIP_ALLOC;
+    }
+    return t;
+}
+
+// Check x1 when gallocr reuses the reservation of an earlier graph in which x1 is of another kind
+// no node -> view case: ggml-alloc asserts that a view has no memory in the reservation
+static void test_skip_alloc_reuse() {
+    const skip_alloc_x1 cases[][2] = {
+        { skip_alloc_x1::node, skip_alloc_x1::node },
+        { skip_alloc_x1::node, skip_alloc_x1::skip },
+        { skip_alloc_x1::skip, skip_alloc_x1::node },
+        { skip_alloc_x1::skip, skip_alloc_x1::skip },
+        { skip_alloc_x1::skip, skip_alloc_x1::view },
+    };
+    for (const auto & [reserved, allocated] : cases) {
+        for (bool reserve_again : { false, true }) {
+            dummy_backend           backend = dummy_backend_init(SIZE_MAX);
+            test_context_with_graph r       = make_skip_alloc_graph(reserved);
+            test_context_with_graph a       = make_skip_alloc_graph(allocated);
+
+            ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+            GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), r.graph));
+            if (reserve_again) {
+                GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), a.graph));
+            }
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), a.graph));
+
+            ggml_tensor * x0 = a.graph->leafs[0];
+            ggml_tensor * x1 = a.graph->nodes[0];
+            ggml_tensor * x2 = a.graph->nodes[1];
+            GGML_ASSERT(x0->data != nullptr && x2->data != nullptr);
+            switch (allocated) {
+                case skip_alloc_x1::node: GGML_ASSERT(x1->data != nullptr); break;
+                case skip_alloc_x1::skip: GGML_ASSERT(x1->data == nullptr && x1->buffer == nullptr); break;
+                case skip_alloc_x1::view: GGML_ASSERT(x1->data == x0->data); break;
+            }
+        }
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -1120,6 +1176,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_skip_alloc_reuse", test_skip_alloc_reuse);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
