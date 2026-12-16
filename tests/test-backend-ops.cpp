@@ -12907,8 +12907,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_ROPE_TYPE_NEOX, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true, false));
     for (int queries : {31, 32, 64, 129}) {
         test_cases.emplace_back(new test_d512_wmma(queries, 1, true));
-        test_cases.emplace_back(new test_d512_wmma(queries, 2, false));
+        test_cases.emplace_back(new test_d512_wmma(queries, 2, true));
     }
+    // Unmasked D512 must fall back cleanly instead of selecting WMMA.
+    test_cases.emplace_back(new test_d512_wmma(129, 2, false));
 
     // The input exceeds 8 MiB with grid=(9,2) under MMDQ cfg 0 so SWIZZLE=2 exercises 2D remapping and a partial final token-tile group.
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 4352, 256, 1025));
