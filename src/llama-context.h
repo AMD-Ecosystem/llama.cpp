@@ -290,6 +290,7 @@ public:
 
     // reserve the graph of a step of n_tokens tokens at the start of an empty context
     bool graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input = reserve_input::tokens);
+    bool graph_reserve_fresh_steps(uint32_t n_tokens, uint32_t n_outputs, reserve_input input = reserve_input::tokens);
 
     // reserve the graphs again, now, and say the reservation is complete (llama_reserve)
     void reserve_now();
