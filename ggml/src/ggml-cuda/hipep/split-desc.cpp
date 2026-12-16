@@ -175,8 +175,9 @@ struct collector {
             return -1;
         }
         // from outside: a view of an outside tensor stays a view of what it
-        // views (a cache read through a window), anything else is a leaf
-        if (t->view_src != nullptr && t->op != GGML_OP_NONE) {
+        // views (a cache read through a window, or ggml_view_tensor's alias of
+        // it, whose op is NONE), anything else is a leaf
+        if (t->view_src != nullptr) {
             return collect(t, false, false);
         }
         return push(t, leaf_of(t));
