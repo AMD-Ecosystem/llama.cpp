@@ -936,6 +936,14 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+static bool ggml_cuda_fattn_prefill_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_CUDA_FATTN_PREFILL");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     static const bool fattn_vision = []() {
@@ -946,11 +954,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_flash_attn_ext_vision(ctx, dst);
         return;
     }
-    static const bool fattn_prefill = []() {
-        const char * env = getenv("GGML_CUDA_FATTN_PREFILL");
-        return env != nullptr && atoi(env) != 0;
-    }();
-    if (fattn_prefill && ggml_cuda_flash_attn_ext_prefill_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+    if (ggml_cuda_fattn_prefill_enabled() && ggml_cuda_flash_attn_ext_prefill_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
         ggml_cuda_flash_attn_ext_prefill(ctx, dst);
         return;
     }
@@ -970,5 +974,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    if (ggml_cuda_fattn_prefill_enabled() &&
+            ggml_cuda_flash_attn_ext_prefill_supported(ggml_cuda_info().devices[device].cc, dst)) {
+        return true;
+    }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }

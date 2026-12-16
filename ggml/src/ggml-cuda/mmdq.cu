@@ -101,7 +101,11 @@ template <> struct mmdq_raw<GGML_TYPE_Q4_0> {
 
 template <> struct mmdq_raw<GGML_TYPE_F32> {
     static constexpr int threads_per_row = 2;
+#if (defined(GGML_USE_HIP) && defined(RDNA3))
+    mmdq_u32x4_t w[8]; // 32 values per thread, native vector avoids clang 24 scratch allocas
+#else
     uint4 w[8]; // 32 values per thread
+#endif
 };
 
 template <> struct mmdq_raw<GGML_TYPE_IQ4_NL> {
@@ -177,7 +181,11 @@ static __device__ __forceinline__ void mmdq_load(mmdq_raw<GGML_TYPE_Q5_0> & raw,
 }
 
 static __device__ __forceinline__ void mmdq_load(mmdq_raw<GGML_TYPE_F32> & raw, const char * row, const int ib, const int kq, const int h) {
+#if (defined(GGML_USE_HIP) && defined(RDNA3))
+    const mmdq_u32x4_t * w = (const mmdq_u32x4_t *) (row + sizeof(float)*(ib*QK_K + kq + 32*h));
+#else
     const uint4 * w = (const uint4 *) (row + sizeof(float)*(ib*QK_K + kq + 32*h));
+#endif
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         raw.w[i] = w[i];
@@ -1107,9 +1115,12 @@ static void mul_mat_dq_switch(
             cfg = 4;
         } else {
             // glu: nrows_x is the number of gate rows, the block works on as many up rows
-            // GGML_CUDA_MMDQ_WIDE: 128x256 tiles for every dense shape from 512 tokens
-            static const bool wide = mmdq_env_flag("GGML_CUDA_MMDQ_WIDE");
-            cfg = (wide && ncols_y >= 512) || (type == GGML_TYPE_Q4_K && (glu ? 2 : 1)*nrows_x >= 16384) ? 6 : 0;
+            // GGML_CUDA_MMDQ_WIDE: 1 = selective 128x256 tiles for Q4_K/Q4_0/F32/IQ4 from 512 tokens
+            // (avoids Q6_K/Q5_K regression on Qwen3.5-9B); 2 = all dense types from 512 tokens
+            static const int wide = mmdq_env_int("GGML_CUDA_MMDQ_WIDE", 0);
+            const bool wide_type = wide >= 2 || (wide == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_F32 ||
+                    type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS));
+            cfg = (wide_type && ncols_y >= 512) || (type == GGML_TYPE_Q4_K && (glu ? 2 : 1)*nrows_x >= 16384) ? 6 : 0;
         }
     }
 #define MMDQ_CASE(id, BT, BO, NWT, NWO) case id: mul_mat_dq_launch<type, has_ids, glu, BT, BO, NWT, NWO>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, ids, epi, stream); break
