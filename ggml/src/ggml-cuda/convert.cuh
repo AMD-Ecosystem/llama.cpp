@@ -23,6 +23,20 @@ void ggml_cuda_convert_clamp_from_f32(const float * x, T * y, int64_t k, float m
 template <typename T>
 void ggml_cuda_convert_bias_to_f32(const T * x, const float * bias, float * y, int64_t ncols, int64_t nrows, cudaStream_t stream, const float * residual = nullptr);
 
+// dequantizes nrows contiguous rows of ne0 elements to rows that are stride_dst elements apart
+bool ggml_cuda_can_dequantize_rows_padded(ggml_type type, int64_t ne0, int64_t nrows);
+
+template<typename dst_t>
+void ggml_cuda_dequantize_rows_padded(ggml_type type, const void * x, dst_t * y, int64_t ne0, int64_t nrows,
+        int64_t stride_dst, cudaStream_t stream);
+
+// converts nrows rows of ne0 F32 elements, stride_src elements apart, to rows that are stride_dst elements apart
+bool ggml_cuda_can_convert_rows_padded(ggml_type type, const void * x, int64_t ne0, int64_t stride_src, int64_t stride_dst);
+
+template<typename dst_t>
+void ggml_cuda_convert_rows_padded(const void * x, dst_t * y, int64_t ne0, int64_t nrows,
+        int64_t stride_src, int64_t stride_dst, cudaStream_t stream);
+
 // TODO more general support for non-contiguous inputs
 
 template<typename T>
