@@ -12905,7 +12905,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mmq(1536, 258, GGML_TYPE_Q4_K, true));
 
 
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
         for (int n : {1, 31, 64, 128, 513, 600}) {
             test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, n));
         }
@@ -12913,7 +12913,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 600, true, true));
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 128, false, false, true));
     }
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0}) {
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
         for (ggml_glu_op act : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
             for (int n : {31, 64, 128, 513}) {
                 test_cases.emplace_back(new test_ffn_swiglu(type, GGML_TYPE_Q6_K, 1280, 1024, n, false, act));
