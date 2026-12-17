@@ -10998,8 +10998,8 @@ struct test_rdna_prefill_mask_reuse : public test_rdna_prefill_attention {
 
 // Large finite D256 prefill scores whose 128-element half-dim partial dot products exceed FP16 max (65504).
 struct test_rdna_prefill_large_logits : public test_rdna_prefill_attention {
-    test_rdna_prefill_large_logits(int mask_kind)
-        : test_rdna_prefill_attention(256, 128, 128, 4, 1, mask_kind) {}
+    test_rdna_prefill_large_logits(int mask_kind, int d = 256)
+        : test_rdna_prefill_attention(d, 128, 128, 4, 1, mask_kind) {}
     std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_LARGE_LOGITS"; }
     void initialize_tensors(ggml_context * ctx) override {
         test_rdna_prefill_attention::initialize_tensors(ctx);
@@ -12905,7 +12905,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mmq(1536, 258, GGML_TYPE_Q4_K, true));
 
 
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
         for (int n : {1, 31, 64, 128, 513, 600}) {
             test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, n));
         }
@@ -12913,6 +12913,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 600, true, true));
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 128, false, false, true));
     }
+    // Few-row (Gemma-4 PLE / Qwen3.5 alpha-beta) and wide-tile (ncols_y >= 512) MMDQ shapes.
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,  2560,  256, 128));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,  2560,  256, 513));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,   256, 2560, 513));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 2560, 2560, 513));
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0}) {
         for (ggml_glu_op act : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
             for (int n : {31, 64, 128, 513}) {
@@ -12928,13 +12933,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_ffn_swiglu(type, GGML_TYPE_Q4_K, 16, 4, 512, 2048, 200));
     }
 
-    for (int d : {64, 128, 256}) {
+    for (int d : {64, 128, 256, 512}) {
         for (bool computed : {false, true}) {
             test_cases.emplace_back(new test_rdna_prefill_mask_reuse(d, 129, 1, computed));
             test_cases.emplace_back(new test_rdna_prefill_mask_reuse(d, 64, 2, computed));
         }
     }
-    for (int d : {64, 128, 256}) {
+    for (int d : {64, 128, 256, 512}) {
         for (int mask_kind : {0, 1, 2, 3, 4}) {
             test_cases.emplace_back(new test_rdna_prefill_attention(d, 129, 272, 4, 1, mask_kind));
             test_cases.emplace_back(new test_rdna_prefill_attention(d, 64, 128, 1, 2, mask_kind));
@@ -12946,9 +12951,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // Small query counts retain the existing dispatch.
     test_cases.emplace_back(new test_rdna_prefill_attention(128, 1, 128, 4, 1, 1));
-    // Large finite D256 partial scores must stay finite through FP32 score exchange.
-    test_cases.emplace_back(new test_rdna_prefill_large_logits(0));
-    test_cases.emplace_back(new test_rdna_prefill_large_logits(1));
+    // Large finite D256/D512 partial scores must stay finite through FP32 score exchange.
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(0, 256));
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(1, 256));
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(0, 512));
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(1, 512));
     // Otherwise eligible D128 prefill with nonconstant indexed bias must fall back to the bias-aware kernel.
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4, 256, 64, 1, 17, false, false, GGML_TYPE_F16, 0.0f, false, true, 0));
 

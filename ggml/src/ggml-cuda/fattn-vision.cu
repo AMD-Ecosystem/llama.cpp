@@ -75,8 +75,8 @@ static __global__ void __launch_bounds__(FV_NW*32, 1) flash_attn_ext_prefill_cla
 // Each wave computes S^T = K*Q^T and O^T += V^T*P^T for 16 queries, so one lane owns one query column.
 // K/V tiles go through registers to LDS (V transposed); the next tile is loaded while the current one is used.
 // MASK: f16 mask + GQA (prefill); tiles are classified by flash_attn_ext_prefill_classify, -inf tiles are skipped.
-// NS: waves per group of 16 queries. NS = 2 (D=256 prefill): each wave owns half of the head dim of Q and O.
-//     The partial S of the two waves are summed through LDS, so both compute the same softmax.
+// NS: waves per group of 16 queries. NS = D/128 (D=256/512 prefill): each wave owns 128 of the head dim of Q and O.
+//     The partial S of the waves are summed through LDS in a fixed order, so all compute the same softmax.
 // NG: query groups per block; NS = 2 with NG = 8 puts the S exchange buffer over the K tile to fit in LDS.
 template <int D, int DP, bool MASK, int NS, int NG>
 static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
@@ -88,7 +88,7 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
         const char * __restrict__ mask, const uint8_t * __restrict__ cls, const int gqa,
         const int64_t nbm1, const int64_t nbm3, const int nbm) {
 #ifdef FATTN_VISION_DEVICE
-    constexpr int BK  = NS == 2 ? FS_BK : FV_BK;
+    constexpr int BK  = NS == 4 ? FS_BK/2 : NS == 2 ? FS_BK : FV_BK;
     constexpr int NST = BK/16;  // WMMA steps over the keys of a tile
     constexpr int DW  = DP/NS;  // head dim owned by one wave
     constexpr int NCH = D/8;    // 16 byte chunks per K/V row
@@ -98,10 +98,10 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
     constexpr int SK  = DP + 8; // Ks row stride
     constexpr int SV  = BK + 8; // Vt row stride
 
-    // LDS: K tile, S exchange buffer (NS = 2), V tile
+    // LDS: K tile, S exchange buffer (NS > 1), V tile
     constexpr bool SX_OVER_K = NS == 2 && NG > 4;
     constexpr int  KS_BYTES  = BK*SK*sizeof(_Float16);
-    constexpr int  SX_BYTES  = NS == 2 ? NT*16*sizeof(float) : 0;
+    constexpr int  SX_BYTES  = NS > 1 ? NT*NST*8*sizeof(float) : 0;
     __shared__ __align__(16) char     kx[SX_OVER_K ? (KS_BYTES > SX_BYTES ? KS_BYTES : SX_BYTES) : KS_BYTES + SX_BYTES];
     __shared__ __align__(16) _Float16 Vt[DP*SV];
     _Float16 * Ks = (_Float16 *) kx;
@@ -241,9 +241,10 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
             }
         }
 
-        // NS = 2: add the partial S of the other wave of the query group
-        if constexpr (NS == 2) {
-            float (*Sx)[32][16] = (float (*)[32][16]) (kx + (SX_OVER_K ? 0 : KS_BYTES));
+        // NS > 1: sum partial S across the NS waves of the query group in a fixed order (FP32)
+        if constexpr (NS > 1) {
+            const int wg = wave - hd; // first wave of the query group
+            float (*Sx)[32][NST*8] = (float (*)[32][NST*8]) (kx + (SX_OVER_K ? 0 : KS_BYTES));
             if constexpr (SX_OVER_K) {
                 __syncthreads();
             }
@@ -254,7 +255,11 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
             __syncthreads();
 #pragma unroll
             for (int st = 0; st < NST; ++st) {
-                s[st] += *(const fv_f8 *) &Sx[wave ^ 1][lane][st*8];
+                s[st] = *(const fv_f8 *) &Sx[wg][lane][st*8];
+#pragma unroll
+                for (int o = 1; o < NS; ++o) {
+                    s[st] += *(const fv_f8 *) &Sx[wg + o][lane][st*8];
+                }
             }
         }
 
@@ -300,13 +305,16 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
         m_new = fmaxf(m_new, __shfl_xor(m_new, 16, 32));
         // a query column with only -inf so far keeps o = l = 0
         const float m_exp = MASK && m_new == -INFINITY ? 0.0f : m_new;
-        const float alpha = __builtin_amdgcn_exp2f(m - m_exp);
-        m = m_new;
-        l *= alpha;
+        // skipped by the whole wave once the running maxima have settled
+        if (m_new > m) {
+            const float alpha = __builtin_amdgcn_exp2f(m - m_exp);
+            l *= alpha;
 #pragma unroll
-        for (int dt = 0; dt < NKD; ++dt) {
-            o[dt] *= alpha;
+            for (int dt = 0; dt < NKD; ++dt) {
+                o[dt] *= alpha;
+            }
         }
+        m = m_new;
 
         // P^T as WMMA B operand: both half-waves need all 16 keys of the query column, keys 2*v + hl come from this lane
 #pragma unroll
@@ -413,7 +421,9 @@ bool ggml_cuda_flash_attn_ext_prefill_supported(int cc, const ggml_tensor * dst)
             (uintptr_t) mask->data % 16 != 0 || mask->nb[1] % 16 != 0 || (mask->ne[3] > 1 && mask->nb[3] % 16 != 0)) {
         return false;
     }
-    return (D == 64 || D == 128 || D == 256) && Q->ne[2] % K->ne[2] == 0 && fattn_vision_common_supported(cc, dst);
+    // D=512 with four waves per query group; default on when prefill attention is enabled (GGML_CUDA_FATTN_PREFILL_D512=0 to disable)
+    const bool d512 = GGML_CUDA_OPT_ENABLED(GGML_CUDA_FATTN_PREFILL_D512, true);
+    return (D == 64 || D == 128 || D == 256 || (D == 512 && d512)) && Q->ne[2] % K->ne[2] == 0 && fattn_vision_common_supported(cc, dst);
 }
 
 #ifndef GGML_CUDA_FATTN_PREFILL_MASK_CACHE
@@ -466,9 +476,10 @@ void ggml_cuda_flash_attn_ext_prefill_prepare(ggml_backend_cuda_context & ctx, c
             }
             cache.inputs.push_back(mask);
         }
-        // D256 can use 64 query rows per tile; reserve for that smaller tile too.
+        // D256/D512 can use 64 query rows per tile, and D512 uses FS_BK/2 keys per tile.
         const size_t nq = (node->src[0]->ne[1] + 63)/64;
-        const size_t nk = (node->src[1]->ne[1] + FS_BK - 1)/FS_BK;
+        const size_t bk = node->src[0]->ne[0] == 512 ? FS_BK/2 : FS_BK;
+        const size_t nk = (node->src[1]->ne[1] + bk - 1)/bk;
         const size_t nb = mask->ne[3];
         GGML_ASSERT(nk > 0 && nb > 0 && nq <= SIZE_MAX/nk && nq*nk <= SIZE_MAX/nb);
         size = std::max(size, nq*nk*nb);
@@ -499,12 +510,13 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const int nq  = Q->ne[1];
     const int nkv = K->ne[1];
     const int nh  = Q->ne[2];
-    // D256 prefill: two waves share the head dim of a query group
-    const bool split = mask && Q->ne[0] == 256;
+    // D256/D512 prefill: D/128 waves share the head dim of a query group
+    const bool d512  = mask && Q->ne[0] == 512;
+    const bool split = mask && (Q->ne[0] == 256 || d512);
     // D256 uses 128 queries per block by default; 64 queries remain available for comparison.
     static const int split_ng = getenv("GGML_CUDA_FATTN_PREFILL_D256_NG") && atoi(getenv("GGML_CUDA_FATTN_PREFILL_D256_NG")) == 4 ? 4 : 8;
-    const int bq  = split ? 16*split_ng : FV_BQ;
-    const int bk  = split ? FS_BK : FV_BK;
+    const int bq  = d512 ? 64 : split ? 16*split_ng : FV_BQ;
+    const int bk  = d512 ? FS_BK/2 : split ? FS_BK : FV_BK;
     const int nqb = (nq + bq - 1)/bq;
     const int ntk = (nkv + bk - 1)/bk;
     const int nbm = mask ? mask->ne[3] : 0;
@@ -530,7 +542,9 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
 #define FV_CLASSIFY(BQ_, BK_) \
         flash_attn_ext_prefill_classify<BQ_, BK_><<<dim3(ntk, nqb, nbm), dim3(FV_NW*32, 1, 1), 0, stream>>>( \
             (const char *) mask->data, cls, nq, nkv, mask->nb[1], mask->nb[3])
-        if (!split) {
+        if (d512) {
+            FV_CLASSIFY(64, FS_BK/2);
+        } else if (!split) {
             FV_CLASSIFY(FV_BQ, FV_BK);
         } else if (split_ng == 8) {
             FV_CLASSIFY(128, FS_BK);
@@ -548,7 +562,9 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
         nq, nkv, nh, qscale, Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], \
         mask ? (const char *) mask->data : nullptr, cls, nh / K->ne[2], mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0, nbm)
 
-    if (split) {
+    if (d512) {
+        FV_LAUNCH(512, 512, true, 4, 4);
+    } else if (split) {
         if (split_ng == 4) {
             FV_LAUNCH(256, 256, true, 2, 4);
         } else {
