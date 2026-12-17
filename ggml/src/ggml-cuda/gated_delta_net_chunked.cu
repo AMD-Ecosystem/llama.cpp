@@ -421,7 +421,7 @@ gdn_chunked_f32_cu(GDN_CHUNKED_PARAMS) {
     gdn_chunked_body(GDN_CHUNKED_ARGS);
 }
 
-// Split-FP16 WMMA variant (opt-in, GGML_CUDA_GDN_WMMA): the same chunked recurrence using
+// Split-FP16 WMMA variant (default on on RDNA3.5, GGML_CUDA_GDN_WMMA=0 to disable): the same chunked recurrence using
 // RDNA3.5 fp16 WMMA with fp32 accumulation, splitting each operand into hi + 2^-10 * lo so every
 // matmul preserves ~22-bit mantissa accuracy (A_hi*B_hi + 2^-10*(A_hi*B_lo + A_lo*B_hi)) and
 // scaling register tiles (S, Y, v_new) by an exact per-wave power of two to avoid fp16 overflow
@@ -1006,7 +1006,7 @@ void ggml_cuda_gdn_chunked(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_
 #if defined(GGML_USE_HIP)
     static const bool wmma_enabled = []() {
         const char * env = getenv("GGML_CUDA_GDN_WMMA");
-        return env != nullptr && std::atoi(env) != 0;
+        return env == nullptr || std::atoi(env) != 0;
     }();
     if (wmma_enabled && GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc)) {
         const int nsm     = ggml_cuda_info().devices[ctx.device].nsm;
