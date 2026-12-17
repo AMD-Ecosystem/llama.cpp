@@ -431,10 +431,7 @@ void ggml_cuda_flash_attn_ext_prefill_prepare(ggml_backend_cuda_context & ctx, c
         const char * env = getenv("GGML_CUDA_FATTN_PREFILL_MASK_CACHE");
         return !env || atoi(env) != 0;
     }();
-    static const bool prefill = []() {
-        const char * env = getenv("GGML_CUDA_FATTN_PREFILL");
-        return env && atoi(env) != 0;
-    }();
+    const bool prefill = GGML_CUDA_OPT_ENABLED(GGML_CUDA_FATTN_PREFILL, true);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!enabled || !prefill || !GGML_CUDA_CC_IS_RDNA3_5(cc) || ctx.curr_stream_no != 0) {
         return;

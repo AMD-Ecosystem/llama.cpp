@@ -72,9 +72,15 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           int64_t       n_embd,
                                           int64_t       n_tokens,
                                           int           n_expert_used,
+                                          int           cc,
                                           cudaStream_t  stream) {
-    // opt-in: one kernel per common expert count, the generic kernel is latency bound with large n_tokens
-    static const bool use_x4 = getenv("GGML_CUDA_MOE_REDUCE_X4") != nullptr && atoi(getenv("GGML_CUDA_MOE_REDUCE_X4")) != 0;
+    // Default on for RDNA3.5 (GGML_CUDA_MOE_REDUCE_X4=0 to disable, =1 to force on other GPUs):
+    // one kernel per common expert count; the generic kernel is latency bound with large n_tokens.
+    static const int env_x4 = []() {
+        const char * env = getenv("GGML_CUDA_MOE_REDUCE_X4");
+        return env != nullptr ? (atoi(env) != 0 ? 1 : 0) : -1;
+    }();
+    const bool use_x4 = env_x4 >= 0 ? (env_x4 != 0) : GGML_CUDA_CC_IS_RDNA3_5(cc);
     if (use_x4 && n_embd % 4 == 0 && (n_expert_used == 8 || n_expert_used == 4) &&
             (uintptr_t) experts % 16 == 0 && (uintptr_t) dst % 16 == 0) {
         constexpr int threads = 128;
@@ -115,6 +121,7 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     launch_moe_weighted_reduction((const float *) experts->data,
                                   expert_scale ? (const float *) expert_scale->data : nullptr,
                                   (const float *) weights->data,
-                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used,
+                                  ggml_cuda_info().devices[ctx.device].cc, stream);
     CUDA_CHECK(cudaGetLastError());
 }

@@ -946,10 +946,7 @@ static void rms_norm_mul_rope_cuda(
         }
     };
 
-    static const bool norm_rope_warp = []() {
-        const char * env = getenv("GGML_CUDA_NORM_ROPE_WARP");
-        return env != nullptr && atoi(env) != 0;
-    }();
+    const bool norm_rope_warp = GGML_CUDA_OPT_ENABLED(GGML_CUDA_NORM_ROPE_WARP, true);
 
     // Keep the wider launch and compile out multi-axis indexing for single-token NEOX.
     if (norm_rope_warp && ncols <= 256 && GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
