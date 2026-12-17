@@ -2460,10 +2460,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    static const bool mmdq_fuse_bias = []() {
-        const char * env = getenv("GGML_CUDA_MMDQ_FUSE_BIAS");
-        return env != nullptr && atoi(env) != 0;
-    }();
+    const bool mmdq_fuse_bias = GGML_CUDA_OPT_ENABLED(GGML_CUDA_MMDQ_FUSE_BIAS, true);
     if (!scaled_mm && mmdq_fuse_bias && node->op == GGML_OP_MUL_MAT &&
             ggml_cuda_should_use_mmdq(node->src[0], node->src[1], node, ggml_cuda_info().devices[cuda_ctx->device].cc) &&
             ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
