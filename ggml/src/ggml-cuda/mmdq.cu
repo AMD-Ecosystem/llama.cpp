@@ -772,8 +772,8 @@ static int mmdq_env_int(const char * name, const int def) {
     return env != nullptr ? atoi(env) : def;
 }
 
-static bool mmdq_env_flag(const char * name) {
-    return mmdq_env_int(name, 0) != 0;
+static bool mmdq_env_flag(const char * name, const bool def = false) {
+    return mmdq_env_int(name, def ? 1 : 0) != 0;
 }
 
 static int mmdq_swizzle_cfg() {
@@ -853,9 +853,9 @@ static void mul_mat_dq_switch(
             cfg = 4;
         } else {
             // glu: nrows_x is the number of gate rows, the block works on as many up rows
-            // GGML_CUDA_MMDQ_WIDE: 1 = selective 128x256 tiles for Q4_K/Q4_0/F32 from 512 tokens
+            // GGML_CUDA_MMDQ_WIDE: default 1 (0 = disable); 1 = selective 128x256 tiles for Q4_K/Q4_0/F32 from 512 tokens
             // (avoids Q6_K/Q5_K regression on Qwen3.5-9B); 2 = all dense types from 512 tokens
-            static const int wide = mmdq_env_int("GGML_CUDA_MMDQ_WIDE", 0);
+            static const int wide = mmdq_env_int("GGML_CUDA_MMDQ_WIDE", 1);
             const bool wide_type = wide >= 2 || (wide == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_F32));
             cfg = (wide_type && ncols_y >= 512) || (type == GGML_TYPE_Q4_K && (glu ? 2 : 1)*nrows_x >= 16384) ? 6 : 0;
         }
@@ -945,7 +945,7 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
         return false;
     }
     static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0");
-    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32");
+    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32", true);
     const bool is_q8_0 = src0->type == GGML_TYPE_Q8_0;
     const bool is_q5_0 = src0->type == GGML_TYPE_Q5_0;
     const bool is_f32  = src0->type == GGML_TYPE_F32;
@@ -957,8 +957,8 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     if ((is_q8_0 || is_q5_0 || is_f32) && src0->ne[0] % 64 != 0) {
         return false;
     }
-    // opt-in (GGML_CUDA_MMDQ_FEW_ROWS=N): allow matmuls with up to N output rows from 64 tokens
-    static const int few_rows = mmdq_env_int("GGML_CUDA_MMDQ_FEW_ROWS", 0);
+    // GGML_CUDA_MMDQ_FEW_ROWS=N (default 256, 0 to disable): allow matmuls with up to N output rows from 64 tokens
+    static const int few_rows = mmdq_env_int("GGML_CUDA_MMDQ_FEW_ROWS", 256);
     if (few_rows > 0 && src0->ne[1] <= few_rows && src1->ne[1] >= 64) {
         return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
     }

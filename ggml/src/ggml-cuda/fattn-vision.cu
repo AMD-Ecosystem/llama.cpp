@@ -421,8 +421,8 @@ bool ggml_cuda_flash_attn_ext_prefill_supported(int cc, const ggml_tensor * dst)
             (uintptr_t) mask->data % 16 != 0 || mask->nb[1] % 16 != 0 || (mask->ne[3] > 1 && mask->nb[3] % 16 != 0)) {
         return false;
     }
-    // opt-in (GGML_CUDA_FATTN_PREFILL_D512): D=512 with four waves per query group
-    static const bool d512 = getenv("GGML_CUDA_FATTN_PREFILL_D512") && atoi(getenv("GGML_CUDA_FATTN_PREFILL_D512")) != 0;
+    // D=512 with four waves per query group; default on when prefill attention is enabled (GGML_CUDA_FATTN_PREFILL_D512=0 to disable)
+    const bool d512 = GGML_CUDA_OPT_ENABLED(GGML_CUDA_FATTN_PREFILL_D512, true);
     return (D == 64 || D == 128 || D == 256 || (D == 512 && d512)) && Q->ne[2] % K->ne[2] == 0 && fattn_vision_common_supported(cc, dst);
 }
 
