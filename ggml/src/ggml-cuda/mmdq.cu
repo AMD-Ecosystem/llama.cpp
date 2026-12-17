@@ -792,8 +792,8 @@ static int mmdq_env_int(const char * name, const int def) {
     return env != nullptr ? atoi(env) : def;
 }
 
-static bool mmdq_env_flag(const char * name) {
-    return mmdq_env_int(name, 0) != 0;
+static bool mmdq_env_flag(const char * name, const bool def = false) {
+    return mmdq_env_int(name, def ? 1 : 0) != 0;
 }
 
 static int mmdq_swizzle_cfg() {
@@ -962,9 +962,9 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc) || ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1])) {
         return false;
     }
-    static const bool q5_K           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_K");
+    static const bool q5_K           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_K", true);
     static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0");
-    static const bool q4_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q4_0");
+    static const bool q4_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q4_0", true);
     const bool is_q8_0 = src0->type == GGML_TYPE_Q8_0;
     const bool is_q5_0 = src0->type == GGML_TYPE_Q5_0;
     const bool is_q4_0 = src0->type == GGML_TYPE_Q4_0;
