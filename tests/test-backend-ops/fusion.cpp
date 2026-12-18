@@ -3999,54 +3999,6 @@ struct test_l2_norm_batch : public test_case {
 #endif
 
 // ---- gfx11 fork tests ----
-struct mmq_test_shape {
-    int64_t m;
-    int64_t n;
-    int64_t k;
-};
-
-static constexpr ggml_type rdna35_mmq_types[] = {
-    GGML_TYPE_Q1_0,
-    GGML_TYPE_Q4_0,
-    GGML_TYPE_Q4_1,
-    GGML_TYPE_Q5_0,
-    GGML_TYPE_Q5_1,
-    GGML_TYPE_Q8_0,
-    GGML_TYPE_Q2_K,
-    GGML_TYPE_Q3_K,
-    GGML_TYPE_Q4_K,
-    GGML_TYPE_Q5_K,
-    GGML_TYPE_Q6_K,
-    GGML_TYPE_IQ1_S,
-    GGML_TYPE_IQ2_XXS,
-    GGML_TYPE_IQ2_XS,
-    GGML_TYPE_IQ2_S,
-    GGML_TYPE_IQ3_XXS,
-    GGML_TYPE_IQ3_S,
-    GGML_TYPE_IQ4_XS,
-    GGML_TYPE_IQ4_NL,
-    GGML_TYPE_MXFP4,
-    GGML_TYPE_NVFP4,
-    GGML_TYPE_Q4_0_ROCMFP4,
-    GGML_TYPE_Q4_0_ROCMFP4_FAST,
-};
-
-static constexpr mmq_test_shape rdna35_mmq_shapes[] = {
-    { 4096,   1,  4096 },
-    { 4096,   4,  4096 },
-    { 1024, 128,  4096 },
-    { 4096, 128,  4096 },
-    { 8192, 128,  4096 },
-    {12288, 128,  4096 },
-    { 4096,   1, 14336 },
-    { 4096,   2, 14336 },
-    { 4096,   3, 14336 },
-    { 4096,   4, 14336 },
-    { 4096,   5, 14336 },
-    { 4096,   8, 14336 },
-    { 4096, 512, 14336 },
-};
-
 // RDNA3.5 MMQ production shapes (gfx1151). Shared by eval (correctness) and perf suites.
 static void add_q8_0_decode_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (const auto & shape : {std::pair<int, int>{960, 1280}, {12288, 4096}, {6144, 8192}}) {
@@ -4055,50 +4007,11 @@ static void add_q8_0_decode_cases_fusion(std::vector<std::unique_ptr<test_case>>
 }
 
 static void add_rdna35_mmq_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
-    for (const ggml_type type : rdna35_mmq_types) {
-        for (const mmq_test_shape & shape : rdna35_mmq_shapes) {
-        }
-    }
-
-
-    static constexpr mmq_test_shape q4_0_decode_model_shapes[] = {
-        {17408, 1,  5120},
-        { 5120, 1, 17408},
-        {12288, 1,  4096},
-    };
-    for (const mmq_test_shape & shape : q4_0_decode_model_shapes) {
-    }
     for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, glu_op, 1, 17408, 5120,
             false, 1, 1, false, false, true, false, {1, 1}));
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, glu_op, 1, 12288, 4096,
             false, 1, 1, false, false, true, false, {1, 1}));
-    }
-
-    // Array is {m=N (out rows), n=1, k=K (contraction)}.
-    static constexpr mmq_test_shape q4k_decode_model_shapes[] = {
-        { 21504, 1,   5376},
-        { 15360, 1,   3840},
-        {  4096, 1,   4096},
-        {  5120, 1,  17408},
-        {  3584, 1,  18944},
-        { 10240, 1,   5120},
-        {248320, 1,   5120},
-        {  6144, 1,   5120},
-        { 10240, 1,   2560},
-        {  3584, 1,   3584},
-        {  5376, 1,  21504},
-        {  4096, 1,  12288},
-        {  2048, 1,   2048},
-        {  3840, 1,  15360},
-        { 12288, 1,   5120},
-        {  8192, 1,   5376},
-        {  5376, 1,   8192},
-        {  4096, 1,  11008},
-        {248320, 1,   4096},
-        {  4096, 1,  14336},
-    };
-    for (const mmq_test_shape & s : q4k_decode_model_shapes) {
     }
 
     // test_mul_mat_fusion arg order is (m=tokens, n=N out-feature, k=K) — OPPOSITE to
@@ -4125,17 +4038,7 @@ static void add_rdna35_mmq_cases_fusion(std::vector<std::unique_ptr<test_case>> 
     // b=false because each expert consumes its OWN intermediate vector (per-expert activation), unlike gate/up broadcast.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 1, 2048, 768, true, 128, 8, false, false, false, false, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, 1, 2048, 768, true, 128, 8, false, false, false, false, {1, 1}));
-
-    for (int64_t gate_n : {8, 16, 64}) {
-    }
-    for (int64_t n : {22, 32}) {
-    }
-
-    // above the MMQ batch limit: dequantization + hipBLAS, where the temporary operands get a padded row stride
-    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q6_K}) {
-    }
 }
-
 
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // gfx11 fork cases
@@ -4147,69 +4050,6 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_rms_norm_mul_rope({64, 1, 65536, 1}, 1e-6f, false, false, true,
         GGML_ROPE_TYPE_NEOX, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, "contiguous", GGML_OP_NONE, GGML_TYPE_COUNT, false, true, false));
-    for (int queries : {31, 32, 64, 129}) {
-    }
-    // Unmasked D512 must fall back cleanly instead of selecting WMMA.
-
-    // The input exceeds 8 MiB with grid=(9,2) under MMDQ cfg 0 so SWIZZLE=2 exercises 2D remapping and a partial final token-tile group.
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
-        for (int64_t n : {65, 128, 258}) {
-            for (ggml_glu_op op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
-            }
-        }
-    }
-    for (int64_t k : {512, 768, 1536, 6144}) {
-        for (int64_t n : {65, 128, 258}) {
-        }
-    }
-
-
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
-        for (int n : {1, 31, 64, 128, 513, 600}) {
-        }
-    }
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0}) {
-        for (ggml_glu_op act : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
-            for (int n : {31, 64, 128, 513}) {
-            }
-        }
-    }
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_1}) {
-    }
-
-    for (int d : {64, 128, 256}) {
-        for (bool computed : {false, true}) {
-        }
-    }
-    for (int d : {64, 128, 256}) {
-        for (int mask_kind : {0, 1, 2, 3, 4}) {
-        }
-    }
-    for (int d : {64, 72, 80}) {
-    }
-    // Small query counts retain the existing dispatch.
-    // Large finite D256 partial scores must stay finite through FP32 score exchange.
-    // Otherwise eligible D128 prefill with nonconstant indexed bias must fall back to the bias-aware kernel.
-
-    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
-        for (int64_t n : { 1, 31, 32, 64, 257 }) {
-        }
-        for (int64_t n : { 1, 31, 32, 65, 257 }) {
-        }
-        for (int extra : { 0, 1, 2 }) {
-        }
-        for (int64_t rows : {31, 32, 65}) {
-        }
-        for (ggml_glu_op op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
-        }
-    }
-
-    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
-        for (int64_t n : { 31, 32, 65 }) {
-        }
-        for (int64_t width : { 511, 1152, 1280 }) {
-        }
-    }
 
 
     add_q8_0_decode_cases_fusion(test_cases);

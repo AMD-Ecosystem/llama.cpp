@@ -366,7 +366,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
-    auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+    // build_conv_state() returns the channels-major layout [channels, time, n_seqs] on this branch
+    auto * mixed = ggml_silu(ctx0, ggml_ssm_conv_channels_major(ctx0, conv, l.ssm_conv1d));
 
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,

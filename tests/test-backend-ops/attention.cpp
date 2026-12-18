@@ -1343,10 +1343,6 @@ struct test_flash_attn_ext_set : public test_flash_attn_ext {
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // gfx11 fork cases
-    for (int width : {64, 128, 256}) {
-        for (bool extra : {false, true}) {
-        }
-    }
     for (int queries : {31, 32, 64, 129}) {
         test_cases.emplace_back(new test_d512_wmma(queries, 1, true));
         test_cases.emplace_back(new test_d512_wmma(queries, 2, true));
@@ -1354,31 +1350,6 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // Unmasked D512 must fall back cleanly instead of selecting WMMA.
     test_cases.emplace_back(new test_d512_wmma(129, 2, false));
 
-    // The input exceeds 8 MiB with grid=(9,2) under MMDQ cfg 0 so SWIZZLE=2 exercises 2D remapping and a partial final token-tile group.
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
-        for (int64_t n : {65, 128, 258}) {
-            for (ggml_glu_op op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
-            }
-        }
-    }
-    for (int64_t k : {512, 768, 1536, 6144}) {
-        for (int64_t n : {65, 128, 258}) {
-        }
-    }
-
-
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
-        for (int n : {1, 31, 64, 128, 513, 600}) {
-        }
-    }
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0}) {
-        for (ggml_glu_op act : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
-            for (int n : {31, 64, 128, 513}) {
-            }
-        }
-    }
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_1}) {
-    }
 
     for (int d : {64, 128, 256}) {
         for (bool computed : {false, true}) {
@@ -1403,27 +1374,6 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_rdna_prefill_large_logits(1));
     // Otherwise eligible D128 prefill with nonconstant indexed bias must fall back to the bias-aware kernel.
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4, 256, 64, 1, 17, false, false, GGML_TYPE_F16, 0.0f, false, true, 0));
-
-    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
-        for (int64_t n : { 1, 31, 32, 64, 257 }) {
-        }
-        for (int64_t n : { 1, 31, 32, 65, 257 }) {
-        }
-        for (int extra : { 0, 1, 2 }) {
-        }
-        for (int64_t rows : {31, 32, 65}) {
-        }
-        for (ggml_glu_op op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
-        }
-    }
-
-    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
-        for (int64_t n : { 31, 32, 65 }) {
-        }
-        for (int64_t width : { 511, 1152, 1280 }) {
-        }
-    }
-
 
 
     std::default_random_engine rng(0);

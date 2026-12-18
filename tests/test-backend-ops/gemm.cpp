@@ -1327,8 +1327,6 @@ static constexpr mmq_test_shape rdna35_mmq_shapes[] = {
 
 // RDNA3.5 MMQ production shapes (gfx1151). Shared by eval (correctness) and perf suites.
 static void add_q8_0_decode_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
-    for (const auto & shape : {std::pair<int, int>{960, 1280}, {12288, 4096}, {6144, 8192}}) {
-    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, 1, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, 1, 12288, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 151936, 1, 4096, {1, 1}, {1, 1}));
@@ -1353,8 +1351,6 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
     };
     for (const mmq_test_shape & shape : q4_0_decode_model_shapes) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, shape.m, shape.n, shape.k, {1, 1}, {1, 1}));
-    }
-    for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
     }
 
     // Array is {m=N (out rows), n=1, k=K (contraction)}.
@@ -1427,14 +1423,6 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // gfx11 fork cases
-    for (int width : {64, 128, 256}) {
-        for (bool extra : {false, true}) {
-        }
-    }
-    for (int queries : {31, 32, 64, 129}) {
-    }
-    // Unmasked D512 must fall back cleanly instead of selecting WMMA.
-
     // The input exceeds 8 MiB with grid=(9,2) under MMDQ cfg 0 so SWIZZLE=2 exercises 2D remapping and a partial final token-tile group.
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 4352, 256, 1025));
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
@@ -1478,19 +1466,6 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_moe_ffn_swiglu(type, GGML_TYPE_Q4_K, 16, 4, 512, 2048, 200));
     }
 
-    for (int d : {64, 128, 256}) {
-        for (bool computed : {false, true}) {
-        }
-    }
-    for (int d : {64, 128, 256}) {
-        for (int mask_kind : {0, 1, 2, 3, 4}) {
-        }
-    }
-    for (int d : {64, 72, 80}) {
-    }
-    // Small query counts retain the existing dispatch.
-    // Large finite D256 partial scores must stay finite through FP32 score exchange.
-    // Otherwise eligible D128 prefill with nonconstant indexed bias must fall back to the bias-aware kernel.
 
     for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         for (int64_t n : { 1, 31, 32, 64, 257 }) {

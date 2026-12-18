@@ -42,10 +42,12 @@ RE_LOWER        = re.compile(r"lower oplower=(\d+) roots=(\d+)/(\d+) mm_out=(\d+
 RE_GRAPH_COMP   = re.compile(r"graph-compute n_nodes (\d+)")
 RE_PROFILE_OP   = re.compile(r"profile-op .*usec (\d+) cycles (\d+) start (\d+)")
 
+# gfx11: clover_moe, qwen35, qwen35moe and qwen3next are not listed. On this branch they use the
+# channels-major SSM_CONV layout, which the Hexagon backend does not implement (it runs on the CPU).
 ZERO_REJECT_ARCHS = [
     "afmoe", "arcee", "arctic", "baichuan", "bailingmoe", "bailingmoe2",
     "bailingmoe3", "beam", "bienenelfe1", "bitnet", "bloom", "chatglm",
-    "clover_moe", "codeshell", "cogvlm", "cohere2", "cohere2moe",
+    "codeshell", "cogvlm", "cohere2", "cohere2moe",
     "cohere_asr_v2", "command-r", "dbrx", "deci", "deepseek", "deepseek32",
     "domynedge", "dots1", "dots3note", "dream", "ergo", "ernie4_5",
     "ernie4_5-moe", "exaone", "exaone-moe", "exaone4", "falcon", "falcon-h1",
@@ -62,8 +64,8 @@ ZERO_REJECT_ARCHS = [
     "nanbeige", "nemotron", "nemotron_h", "nemotron_h_moe", "olmo", "olmo2",
     "olmoe", "openelm", "orion", "paddleocr", "pangu-embedded", "phi2",
     "phi3", "phimoe", "plamo", "plamo2", "plamo3", "pockettts", "qwen",
-    "qwen2", "qwen2moe", "qwen2vl", "qwen3", "qwen35", "qwen35moe",
-    "qwen3moe", "qwen3next", "qwen3tts", "qwen3vl", "qwen3vlmoe", "refact",
+    "qwen2", "qwen2moe", "qwen2vl", "qwen3",
+    "qwen3moe", "qwen3tts", "qwen3vl", "qwen3vlmoe", "refact",
     "ricursive", "rnd1", "seed_oss", "sensenova_u1", "smallthinker",
     "smollm3", "spark2_5", "stablelm", "starcoder", "starcoder2", "step35",
     "t5", "talkie", "xing4_0", "xverse",
@@ -274,7 +276,7 @@ def suite_ops_fusion(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
     op_filter = "RMS_NORM_MUL|NORM_MUL_ADD|ADD_RMS_NORM|MUL_MAT_ADD|MUL_MAT_ID_FUSION|UNARY_SCALE|ADD_UNARY_MUL|FUSION"
     cmd = [ops_bin, "test", "-b", "HTP0", "-o", op_filter]
 
-    rc, out = run_cmd(cmd, env_overrides={"GGML_HEXAGON_VERBOSE": "1"}, timeout=300)
+    rc, out = run_cmd(cmd, env_overrides={"GGML_HEXAGON_VERBOSE": "1"}, timeout=900)  # gfx11: the fork adds fusion cases, 300 s is not enough
     err = check_no_crash(rc, out, allow_rc1=True)
     if err:
         return False, f"test-backend-ops fusion run failed: {err}\n{out[-2000:]}"
