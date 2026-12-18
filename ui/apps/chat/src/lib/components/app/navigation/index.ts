@@ -182,8 +182,17 @@ export { default as SidebarNavigationSelectionBar } from './SidebarNavigation/Si
 export { default as SidebarNavigationConversationList } from './SidebarNavigation/SidebarNavigationConversationList.svelte';
 export { default as SidebarNavigationActions } from './SidebarNavigation/SidebarNavigationActions.svelte';
 
-/** The sidebar's footer: Models and Settings in a group inset in the sidebar. */
-export { default as SidebarNavigationFooter } from './SidebarNavigation/SidebarNavigationFooter.svelte';
+/**
+ * **SidebarNavigationHeader** - The sidebar's logo row: the logo, which toggles the sidebar on
+ * desktop and peeks it while collapsed, and a phone's search key across from it.
+ */
+export { default as SidebarNavigationHeader } from './SidebarNavigation/SidebarNavigationHeader.svelte';
+
+/**
+ * **SidebarNavigationTitlebarToggle** - The sidebar toggle beside the window buttons when the
+ * title bar is given to the page, shown on hover near them or always (Chrome).
+ */
+export { default as SidebarNavigationTitlebarToggle } from './SidebarNavigation/SidebarNavigationTitlebarToggle.svelte';
 
 /**
  * **ConversationActions** - The actions a conversation's menus offer

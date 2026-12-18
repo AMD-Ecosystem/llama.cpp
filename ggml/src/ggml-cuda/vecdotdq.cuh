@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-gfx11.cuh"
 
 #include <cstdint>
 
