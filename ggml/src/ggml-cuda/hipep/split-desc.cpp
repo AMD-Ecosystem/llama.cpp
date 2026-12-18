@@ -110,15 +110,21 @@ hipep_split_nodes hipep_split_nodes_of(const ggml_cgraph & split) {
     // the end, output or not: mtmd reads its last node), and the last write into memory the graph does not compute
     // (a cache's rows; an earlier write is in it) - whatever ggml-alloc left alive, which would move with the sizes
     if (split.from_sched) {
-        // the memory the computed nodes read
+        // the memory the computed nodes read, and the nodes any node reads
         std::unordered_set<const ggml_tensor *> read;
+        std::unordered_set<const ggml_tensor *> srcs;
         for (const ggml_tensor * n : nodes) {
             for (const ggml_tensor * src : n->src) {
-                if (src != nullptr && !is_view(n->op)) {
+                if (src == nullptr) {
+                    continue;
+                }
+                srcs.insert(src);
+                if (!is_view(n->op)) {
                     read.insert(src->view_src != nullptr ? src->view_src : src);
                 }
             }
         }
+        std::unordered_map<const ggml_tensor *, size_t> index;
         std::unordered_map<const ggml_tensor *, size_t> last_write;
         for (size_t i = 0; i < nodes.size(); ++i) {
             const ggml_tensor * n    = nodes[i];
@@ -126,6 +132,7 @@ hipep_split_nodes hipep_split_nodes_of(const ggml_cgraph & split) {
             while (root != nullptr && root->view_src != nullptr) {
                 root = root->view_src;
             }
+            index[n] = i;
             if (!is_view(n->op) && root != nullptr && root->op == GGML_OP_NONE) {
                 last_write[root] = i;
             }
@@ -135,6 +142,19 @@ hipep_split_nodes hipep_split_nodes_of(const ggml_cgraph & split) {
         }
         for (const auto & [root, i] : last_write) {
             result.exported[i] = true;
+        }
+        // a view nothing reads is kept to the end as well, and its data is in what it views
+        for (const ggml_tensor * n : nodes) {
+            if (!is_view(n->op) || n->view_src == nullptr || srcs.count(n) != 0) {
+                continue;
+            }
+            const ggml_tensor * root = n->view_src;
+            while (root->view_src != nullptr) {
+                root = root->view_src;
+            }
+            if (auto found = index.find(root); found != index.end()) {
+                result.exported[found->second] = true;
+            }
         }
         return result;
     }

@@ -1490,6 +1490,13 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     }
 }
 
+// the backends set GGML_TENSOR_FLAG_SKIP_ALLOC as they optimize the splits, for the allocation that follows
+static void ggml_backend_sched_clear_skip_alloc(struct ggml_cgraph * graph) {
+    for (int i = 0; i < graph->n_nodes; i++) {
+        graph->nodes[i]->flags &= ~GGML_TENSOR_FLAG_SKIP_ALLOC;
+    }
+}
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool split_only,
                                                 bool reserve = false) {
@@ -1946,9 +1953,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
     }
 
     // set anew as the backends optimize the splits
-    for (int i = 0; i < graph->n_nodes; i++) {
-        graph->nodes[i]->flags &= ~GGML_TENSOR_FLAG_SKIP_ALLOC;
-    }
+    ggml_backend_sched_clear_skip_alloc(graph);
 
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
@@ -2528,9 +2533,13 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 
     ggml_backend_sched_synchronize(sched);
 
-    ggml_backend_sched_split_graph(sched, measure_graph);
+    // the backends plan the memory as for ggml_backend_sched_reserve, but do not prepare to compute the graph
+    ggml_backend_sched_split_graph_impl(sched, measure_graph, /*split_only =*/ false);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+
+    // the flags are for this size only: a later allocation of the graph sets them again
+    ggml_backend_sched_clear_skip_alloc(measure_graph);
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
@@ -2541,7 +2550,12 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     ggml_backend_sched_split_graph_impl(sched, measure_graph, /*split_only =*/ false, /*reserve =*/ true);
 
-    if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+    const bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+
+    // the flags are for this reservation only: a later allocation of the graph sets them again
+    ggml_backend_sched_clear_skip_alloc(measure_graph);
+
+    if (!reserved) {
         return false;
     }
 

@@ -5673,7 +5673,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     if (params != nullptr && params->prepare) {
 #ifdef GGML_HIP_HIPEP
-        ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params);
+        ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, params);
 #endif
         return;
     }
@@ -5837,8 +5837,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
 #ifdef GGML_HIP_HIPEP
     // after the last reorder: hip-ep cuts the split into runs by the order of its nodes
-    ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params);
-    ggml_cuda_hipep_plan(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params, hipep_deps);
+    ggml_cuda_hipep_plan(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params, hipep_deps, !disable_fusion);
 #endif
 }
 
