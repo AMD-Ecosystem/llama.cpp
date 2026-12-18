@@ -78,6 +78,11 @@ if (GGML_HIP_HIPEP)
     find_package(hipep_backend REQUIRED)
     list(APPEND GGML_HEADERS_ROCM ../ggml-cuda/hipep/hipep.h ../ggml-cuda/hipep/split-desc.h)
     set(GGML_SOURCES_ROCM_HIPEP ../ggml-cuda/hipep/hipep.cpp ../ggml-cuda/hipep/split-desc.cpp)
+    set(hipep_q40_DIR "${hipep_backend_DIR}/../hipep_q40")
+    find_package(hipep_q40 QUIET CONFIG NO_DEFAULT_PATH)
+    if(hipep_backend_Q40_SEPARATED OR TARGET hipep_q40::hipep_q40)
+        list(APPEND GGML_SOURCES_ROCM_HIPEP ../ggml-cuda/hipep/q40-bridge.cpp)
+    endif()
 endif()
 
 ggml_add_backend_library(ggml-hip
@@ -89,6 +94,12 @@ ggml_add_backend_library(ggml-hip
 if (GGML_HIP_HIPEP)
     add_compile_definitions(GGML_HIP_HIPEP)
     target_link_libraries(ggml-hip PRIVATE hipep_backend::hipep_backend)
+    if(hipep_backend_Q40_SEPARATED OR TARGET hipep_q40::hipep_q40)
+        target_compile_definitions(ggml-hip PRIVATE GGML_HIP_HIPEP_Q40)
+        if(TARGET hipep_q40::hipep_q40)
+            target_link_libraries(ggml-hip PRIVATE hipep_q40::hipep_q40)
+        endif()
+    endif()
 endif()
 
 # TODO: do not use CUDA definitions for HIP

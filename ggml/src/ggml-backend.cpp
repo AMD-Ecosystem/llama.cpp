@@ -1720,6 +1720,21 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         GGML_ASSERT(*cur_backend_id != -1);
     }
 
+    // Audit original sources with final assignments BEFORE scheduler copies
+    // replace node->src. Cross-backend packed-weight readers must stay RAW.
+    if (!split_only && !reserve) {
+        typedef bool (*q40_certify_t)(ggml_backend_t,ggml_cgraph *,ggml_backend_t const *);
+        std::vector<ggml_backend_t> assignments;
+        for(int i=0;i<sched->n_backends;++i) {
+            auto dev=ggml_backend_get_device(sched->backends[i]);
+            auto reg=dev?ggml_backend_dev_backend_reg(dev):nullptr;
+            auto certify=reg?reinterpret_cast<q40_certify_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_q40_certify_graph")):nullptr;
+            if(certify){
+                if(assignments.empty())for(int j=0;j<graph->n_nodes;++j)assignments.push_back(sched->backends[tensor_backend_id(graph->nodes[j])]);
+                if(!certify(sched->backends[i],graph,assignments.data()))GGML_ABORT("Q4_0 whole reader certification failed before splitting");
+            }
+        }
+    }
     // pass 5: split graph, find tensors that need to be copied
     {
         int i_split = 0;
@@ -2563,6 +2578,22 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
+    // Full reader audit before any split runs; no split-local certification.
+    typedef bool (*q40_certify_t)(ggml_backend_t,ggml_cgraph *,ggml_backend_t const *);
+    std::vector<ggml_backend_t> assignments;
+    for(int i=0;i<sched->n_backends;++i) {
+        auto dev=ggml_backend_get_device(sched->backends[i]);
+        auto reg=dev?ggml_backend_dev_backend_reg(dev):nullptr;
+        auto certify=reg?reinterpret_cast<q40_certify_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_q40_certify_graph")):nullptr;
+        if(certify){
+            if(assignments.empty())for(int j=0;j<graph->n_nodes;++j){
+                int id=sched->hv_tensor_backend_ids[ggml_hash_find(&sched->hash_set,graph->nodes[j])];
+                if(id<0 || id>=sched->n_backends)return GGML_STATUS_FAILED;
+                assignments.push_back(sched->backends[id]);
+            }
+            if(!certify(sched->backends[i],graph,assignments.data()))return GGML_STATUS_FAILED;
+        }
+    }
     return ggml_backend_sched_compute_splits(sched);
 }
 

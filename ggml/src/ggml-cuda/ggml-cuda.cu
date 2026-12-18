@@ -79,6 +79,7 @@
 
 #ifdef GGML_HIP_HIPEP
 #include "ggml-cuda/hipep/hipep.h"
+#include "ggml-cuda/hipep/q40-bridge.h"
 #endif
 
 #include <algorithm>
@@ -1042,6 +1043,9 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_buffer_close(buffer);
+#endif
     delete ctx;
 }
 
@@ -1077,6 +1081,10 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 }
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_write(tensor, offset, size);
+#endif
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1085,6 +1093,10 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_write(tensor, offset, size);
+#endif
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1093,6 +1105,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_read(tensor);
+#endif
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1102,6 +1118,10 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_write(tensor, offset, n_copies == 1 ? size : 0);
+#endif
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1112,6 +1132,10 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_read(tensor);
+#endif
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1121,6 +1145,10 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+#ifdef GGML_HIP_HIPEP
+    for (size_t i=0;i<n_tensors;++i) if(sizes[i]) ggml_cuda_q40_raw_write(tensors[i], offsets[i], sizes[i]);
+#endif
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1146,6 +1174,10 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+#ifdef GGML_HIP_HIPEP
+    for (size_t i=0;i<n_tensors;++i) if(sizes[i]) ggml_cuda_q40_raw_read(tensors[i]);
+#endif
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1171,6 +1203,11 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_read(src);
+    ggml_cuda_q40_raw_write(dst, 0, ggml_nbytes(dst));
+#endif
+
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -1196,6 +1233,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
+#ifdef GGML_HIP_HIPEP
+    for(size_t i=0;i<n_tensors;++i) {ggml_cuda_q40_raw_read(srcs[i]);ggml_cuda_q40_raw_write(dsts[i],0,ggml_nbytes(dsts[i]));}
+#endif
+
     ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     for (size_t i = 0; i < n_tensors; i++) {
@@ -1244,6 +1285,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_clear(buffer);
+#endif
+
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1300,7 +1345,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
 
-    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+    auto * buffer = ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+#ifdef GGML_HIP_HIPEP
+    if (buffer) ggml_cuda_q40_buffer_open(buft_ctx->device, buffer);
+#endif
+    return buffer;
 }
 
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -2818,6 +2867,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+#ifdef GGML_HIP_HIPEP
+    for(auto * src:dst->src) if(src) ggml_cuda_q40_raw_read(src);
+#endif
+
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -3201,6 +3254,10 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
 }
 
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_write(tensor, offset, size);
+#endif
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -3210,6 +3267,10 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_read(tensor);
+#endif
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -3220,6 +3281,10 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_write(tensor, offset, n_copies == 1 ? size : 0);
+#endif
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -3231,6 +3296,10 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_read(tensor);
+#endif
+
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -3241,6 +3310,11 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 }
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_q40_raw_read(src);
+    ggml_cuda_q40_raw_write(dst, 0, ggml_nbytes(dst));
+#endif
+
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
@@ -5575,6 +5649,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         cuda_ctx->stream_context().concurrent_events.clear();
         ggml_cuda_graph_evaluate_and_capture(cuda_ctx, rest, false, false, nullptr);
     };
+    const auto run_remaining = [&](ggml_cgraph * rest) {
+        if (!ggml_cuda_hipep_graph_compute(cuda_ctx->device, cuda_ctx->stream(), &cuda_ctx->hipep, rest, run_rest)) {
+            run_rest(rest);
+        }
+    };
+    if (ggml_cuda_hipep_enabled() && ggml_cuda_q40_graph(cuda_ctx->device, cuda_ctx->stream(), cgraph, run_remaining)) {
+        return GGML_STATUS_SUCCESS;
+    }
     if (ggml_cuda_hipep_graph_compute(cuda_ctx->device, cuda_ctx->stream(), &cuda_ctx->hipep, cgraph, run_rest)) {
         return GGML_STATUS_SUCCESS;
     }
@@ -7033,6 +7115,14 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#ifdef GGML_HIP_HIPEP_Q40
+static bool ggml_backend_cuda_q40_certify(ggml_backend_t backend,ggml_cgraph * whole,ggml_backend_t const * assignments) {
+    auto * ctx=static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    return ggml_cuda_q40_certify(ctx->device,backend,whole,assignments,[](){CUDA_CHECK(cudaDeviceSynchronize());});
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -7059,6 +7149,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_get_features;
     }
 #ifdef GGML_HIP_HIPEP
+#ifdef GGML_HIP_HIPEP_Q40
+    if (strcmp(name, "ggml_backend_q40_certify_graph") == 0 && ggml_cuda_hipep_enabled()) {
+        return reinterpret_cast<void *>(ggml_backend_cuda_q40_certify);
+    }
+#endif
     if (strcmp(name, "ggml_backend_reads_split_outputs") == 0 && ggml_cuda_hipep_enabled()) {
         return (void *)(ggml_backend_reads_split_outputs_t) ggml_cuda_hipep_reads_split_outputs;
     }
