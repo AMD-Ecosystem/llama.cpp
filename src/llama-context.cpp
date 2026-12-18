@@ -925,7 +925,7 @@ void llama_context::sched_reserve() {
         if (memory && n_seqs == 1) {
             if ((cparams.n_rs_seq >= 2 &&
                  !graph_reserve_fresh(std::min(cparams.n_rs_seq, n_tokens), std::min(cparams.n_rs_seq, n_tokens))) ||
-                !graph_reserve_fresh(n_tokens, n_outputs_pp) || !graph_reserve_fresh(1, 1)) {
+                !graph_reserve_fresh_steps(n_tokens, n_outputs_pp) || !graph_reserve_fresh(1, 1)) {
                 LLAMA_LOG_WARN("%s: failed to reserve the graphs of steps at the start of the context\n", __func__);
             }
         }
@@ -934,7 +934,7 @@ void llama_context::sched_reserve() {
         // (at the start of the context too, as the token steps)
         if (n_seqs == 1 &&
             (!graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd) ||
-             (memory && !graph_reserve_fresh(n_tokens, 0, reserve_input::embd)))) {
+             (memory && !graph_reserve_fresh_steps(n_tokens, 0, reserve_input::embd)))) {
             LLAMA_LOG_WARN("%s: failed to reserve the graphs of a chunk of embeddings\n", __func__);
         }
         if (supports_embd_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd_rows)) {
@@ -3126,6 +3126,25 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     return gf;
+}
+
+// the step of n_tokens at the start of the context, then steps of half as many down to two: which structure a step
+// at the start of the context has can depend on its size (a sparse attention's top-k of min(blocks, budget) keeps
+// whole rows while the blocks are fewer), so the shorter steps may have a structure the step of n_tokens has not. a
+// backend that compiles the graphs it runs compiles each structure from the first, largest step of it reserved -
+// with the step's token count variable -, where otherwise only the one-token step (whose extents of one are compiled
+// as numbers) would have it and a prompt's first step would compile it again at run time
+bool llama_context::graph_reserve_fresh_steps(uint32_t n_tokens, uint32_t n_outputs, reserve_input input) {
+    if (!graph_reserve_fresh(n_tokens, n_outputs, input)) {
+        return false;
+    }
+    // the shorter steps are best effort: one that cannot be reserved is compiled at its first run, as before
+    for (uint32_t n = std::min(n_tokens, cparams.n_ubatch) / 2; n >= 2; n /= 2) {
+        if (!graph_reserve_fresh(n, std::min(n, n_outputs), input)) {
+            LLAMA_LOG_WARN("%s: failed to reserve the step of %u tokens at the start of the context\n", __func__, n);
+        }
+    }
+    return true;
 }
 
 bool llama_context::graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input) {
