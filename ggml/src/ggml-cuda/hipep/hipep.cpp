@@ -556,6 +556,48 @@ void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph,
             bytes += ggml_nbytes(node);
         }
     }
+    // ggml-cuda fuses a chain of nodes, each read only by the next (ggml_can_fuse), as each node is in place of the one
+    // before. a left out node breaks this when ggml-hip computes its run: what the chain reads, a view as the view, is kept
+    // to the chain's last node in the compute buffer. other fusions check their memory (ggml_cuda_check_fusion_memory_ranges)
+    // a chain is found from the ops (ggml_op_can_inplace after its first node), not the shapes: a graph of the same topology must keep the same, as ggml-alloc reuses its reservation
+    const auto in_buffer = [&](const ggml_tensor * t) {
+        const ggml_tensor * root = root_of(t);
+        return root->data == nullptr && root->buffer == nullptr && left.count(root) == 0;
+    };
+    const auto chained = [&](int i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        const ggml_tensor * prev = cgraph->nodes[i - 1];
+        return (node->src[0] == prev || node->src[1] == prev) && ggml_op_can_inplace(node->op) && ggml_node_has_n_uses(cgraph, i - 1, 1);
+    };
+    for (int begin = 0, end = 0; begin < cgraph->n_nodes; begin = end) {
+        end = begin + 1;
+        while (end < cgraph->n_nodes && chained(end)) {
+            ++end;
+        }
+        if (end - begin < 2) {
+            continue;
+        }
+        int first = -1;
+        int last  = -1;
+        for (int i = begin; i < end; ++i) {
+            if (left.count(root_of(cgraph->nodes[i])) != 0) {
+                first = first < 0 ? i : first;
+            } else if (first >= 0 && in_buffer(cgraph->nodes[i])) {
+                last = i;
+            }
+        }
+        if (last < 0) {
+            continue;
+        }
+        std::unordered_set<const ggml_tensor *> seen;
+        for (int i = begin; i < last; ++i) {
+            for (ggml_tensor * src : cgraph->nodes[i]->src) {
+                if (src != nullptr && in_buffer(src) && seen.insert(src).second) {
+                    deps.scheduler->add_alloc_dep(deps.scheduler->user_data, src, cgraph->nodes[last]);
+                }
+            }
+        }
+    }
     // their views: no memory either, as what they view has none (ggml-alloc does not place a view)
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
