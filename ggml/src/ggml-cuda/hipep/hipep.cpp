@@ -445,10 +445,8 @@ static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, con
 // a probe of where a fused op goes - never runs either: its splits are not kept
 static void hipep_compile_reserved(hipep_state * s);
 
-void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
-                                const ggml_backend_graph_optimize_params * params) {
-    if (!hipep_opts().enabled || !hipep_opts().precompile || params == nullptr || params->split_only ||
-        !(params->reserve || params->prepare)) {
+void ggml_cuda_hipep_precompile(int device, void ** state, const ggml_backend_graph_optimize_params * params) {
+    if (!hipep_opts().enabled || !hipep_opts().precompile || params == nullptr || !params->prepare) {
         return;
     }
     hipep_state * s = hipep_state_of(device, state);
@@ -459,11 +457,16 @@ void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
         s->reserved.clear();
         s->reservation = params->reservation;
     }
-    if (params->prepare) {
-        hipep_compile_reserved(s);
-        return;
+    hipep_compile_reserved(s);
+}
+
+// the compiled runs of a split the scheduler reserves, kept for ggml_cuda_hipep_precompile
+static void hipep_keep_reserved(hipep_state * s, uint64_t reservation, const std::vector<hipep_segment> & segments) {
+    if (reservation != s->reservation) {
+        s->reserved.clear();
+        s->reservation = reservation;
     }
-    for (const hipep_segment & segment : hipep_segments_of(s->sdk, *cgraph, hipep_clears_of(*cgraph))) {
+    for (const hipep_segment & segment : segments) {
         if (!segment.compiled || segment.failed) {
             continue;
         }
@@ -501,14 +504,27 @@ ggml_cuda_hipep_deps::ggml_cuda_hipep_deps(ggml_backend_graph_optimize_params * 
 // and writes what the run hands on (hipep_backend_run). each such run is added to the scheduler (add_alloc_run): ggml-alloc
 // places only what it hands on. whether the run's code is ready does not matter: ggml-hip computing the run gives the
 // other nodes memory then (hipep_back)
-void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph, const ggml_cuda_hipep_deps & deps) {
+void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph, const ggml_cuda_hipep_deps & deps,
+                          bool fusion) {
     const ggml_backend_graph_optimize_params * params = deps.scheduler;
-    if (!hipep_opts().enabled || !hipep_opts().reserve_less || params == nullptr || params->add_alloc_run == nullptr ||
-        params->prepare) {
+    if (!hipep_opts().enabled || params == nullptr || params->prepare) {
+        return;
+    }
+    const bool keep = hipep_opts().precompile && params->reserve && !params->split_only;
+    const bool plan = hipep_opts().reserve_less && params->add_alloc_run != nullptr;
+    if (!keep && !plan) {
+        return;
+    }
+    hipep_state *              s = hipep_state_of(device, state);
+    std::vector<hipep_segment> segments;
+    if (keep && s->sdk != nullptr) {
+        segments = hipep_segments_of(s->sdk, *cgraph, hipep_clears_of(*cgraph));
+        hipep_keep_reserved(s, params->reservation, segments);
+    }
+    if (!plan) {
         return;
     }
     // a graph only split is not computed, and what was planned for this split before is not anymore
-    hipep_state *                s        = hipep_state_of(device, state);
     hipep_planned &              planned  = s->plans[cgraph];
     std::vector<ggml_tensor *> & unbacked = planned.unbacked;
     unbacked.clear();
@@ -517,7 +533,9 @@ void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph, const
     if (params->split_only || s->sdk == nullptr || cgraph->n_nodes == 0 || !cgraph->from_sched) {
         return;
     }
-    const std::vector<hipep_segment> segments = hipep_segments_of(s->sdk, *cgraph, hipep_clears_of(*cgraph));
+    if (!keep) {
+        segments = hipep_segments_of(s->sdk, *cgraph, hipep_clears_of(*cgraph));
+    }
     const auto root_of = [](const ggml_tensor * t) { return t->view_src != nullptr ? t->view_src : t; };
 
     // the memory read outside the run that computes it: an output or what it views, and what a compiled run hands on
@@ -575,6 +593,23 @@ void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph, const
         };
         params->add_alloc_run(params->user_data, &run);
     }
+    if (params->reserve && hipep_opts().log) {
+        fprintf(stderr, "ggml-hip/hip-ep: device %d: %zu values of compiled runs left out of the compute buffer (%.1f MiB of tensors)\n",
+                s->device, left.size(), bytes / (1024.0 * 1024.0));
+    }
+    if (left.empty()) {
+        return;
+    }
+    // their views: no memory either, as what they view has none (ggml-alloc does not place a view)
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->view_src != nullptr && left.count(node->view_src) != 0) {
+            unbacked.push_back(node);
+        }
+    }
+    if (!fusion) {
+        return;
+    }
     // ggml-cuda fuses a chain of nodes, each read only by the next (ggml_can_fuse), as each node is in place of the one
     // before. a left out node breaks this when ggml-hip computes its run: what the chain reads, a view as the view, is kept
     // to the chain's last node in the compute buffer. other fusions check their memory (ggml_cuda_check_fusion_memory_ranges)
@@ -616,17 +651,6 @@ void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph, const
                 }
             }
         }
-    }
-    // their views: no memory either, as what they view has none (ggml-alloc does not place a view)
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_tensor * node = cgraph->nodes[i];
-        if (node->view_src != nullptr && left.count(node->view_src) != 0) {
-            unbacked.push_back(node);
-        }
-    }
-    if (params->reserve && hipep_opts().log) {
-        fprintf(stderr, "ggml-hip/hip-ep: device %d: %zu values of compiled runs left out of the compute buffer (%.1f MiB of tensors)\n",
-                s->device, left.size(), bytes / (1024.0 * 1024.0));
     }
 }
 

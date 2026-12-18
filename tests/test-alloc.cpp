@@ -812,6 +812,48 @@ static void test_graph_optimize_alloc_run() {
     GGML_ASSERT(x[1]->data != nullptr && x[2]->data != nullptr);
 }
 
+// a run keeps x1 when the graph is allocated, not when it is only split
+static void test_backend_graph_optimize_run_alloc(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    GGML_ASSERT(graph->n_nodes == 3);
+    if (!params->split_only) {
+        ggml_tensor * outputs[1] = { graph->nodes[1] };
+        const ggml_backend_alloc_run run = { graph->nodes[0], graph->nodes[1], outputs, 1 };
+        params->add_alloc_run(params->user_data, &run);
+    }
+}
+
+// Check that the scheduler sizes a graph as it reserves it
+static void test_sched_reserve_size_alloc_run() {
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[4];
+    x[0] = make_input_with_size(ctx, 16);
+    x[1] = ggml_concat(ctx, x[0], x[0], 0);
+    x[2] = ggml_sum(ctx, x[1]);
+    x[3] = ggml_scale(ctx, x[2], 2.0f);
+
+    ggml_set_output(x[3]);
+    ggml_build_forward_expand(graph, x[3]);
+
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->backend.iface.graph_optimize = test_backend_graph_optimize_run_alloc;
+
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 8, false, true));
+
+    size_t size = 0;
+    ggml_backend_sched_reserve_size(sched.get(), graph, &size);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+    GGML_ASSERT(size == ggml_backend_sched_get_buffer_size(sched.get(), backend_ptr));
+
+    // without the backend, x1 gets memory
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(buft));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    check_all_allocated(graph);
+    GGML_ASSERT(size < ggml_gallocr_get_buffer_size(galloc.get(), 0));
+}
+
 // Check that the size reported by ggml_backend_alloc_ctx_tensors_from_buft_size
 // matches the actual size of the buffer allocated for the ctx tensors
 static ggml_backend_buffer_ptr check_size_matches(ggml_backend_buffer_type_t buft, ggml_context * ctx) {
@@ -1259,6 +1301,7 @@ int main() {
     run("test_run_owned_src_order", test_run_owned_src_order);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_alloc_run", test_graph_optimize_alloc_run);
+    run("test_sched_reserve_size_alloc_run", test_sched_reserve_size_alloc_run);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

@@ -2574,7 +2574,8 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 
     ggml_backend_sched_synchronize(sched);
 
-    ggml_backend_sched_split_graph(sched, measure_graph);
+    // the backends plan the memory as for ggml_backend_sched_reserve, but do not prepare to compute the graph
+    ggml_backend_sched_split_graph_impl(sched, measure_graph, /*split_only =*/ false);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
 }
