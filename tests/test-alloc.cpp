@@ -642,6 +642,106 @@ static void test_reallocation() {
     }
 }
 
+// x0 -> x1 -> x2, where x1 needs memory, is kept by a run (ggml_cgraph::run_owned), or is a view of x0
+enum class run_owned_x1 { node, owned, view };
+
+static test_context_with_graph make_run_owned_graph(run_owned_x1 kind) {
+    static const uint8_t x1_owned[2] = { 1, 0 };
+    test_context_with_graph t = make_context();
+
+    ggml_tensor * x[3];
+    x[0] = make_input_with_size(t.ctx, 16);
+    x[1] = kind == run_owned_x1::view ? ggml_view_1d(t.ctx, x[0], 4, 0) : ggml_scale(t.ctx, x[0], 2.0f);
+    x[2] = ggml_scale(t.ctx, x[1], 2.0f);
+    assign_names(t.ctx);
+
+    ggml_set_output(x[2]);
+    ggml_build_forward_expand(t.graph, x[2]);
+    if (kind == run_owned_x1::owned) {
+        t.graph->run_owned = x1_owned;
+    }
+    return t;
+}
+
+// Check x1 when gallocr reuses the reservation of an earlier graph in which x1 is of another kind
+// no node -> view case: ggml-alloc asserts that a view has no memory in the reservation
+static void test_run_owned_reuse() {
+    const run_owned_x1 cases[][2] = {
+        { run_owned_x1::node,  run_owned_x1::node  },
+        { run_owned_x1::node,  run_owned_x1::owned },
+        { run_owned_x1::owned, run_owned_x1::node  },
+        { run_owned_x1::owned, run_owned_x1::owned },
+        { run_owned_x1::owned, run_owned_x1::view  },
+        { run_owned_x1::view,  run_owned_x1::node  },
+        { run_owned_x1::view,  run_owned_x1::owned },
+        { run_owned_x1::view,  run_owned_x1::view  },
+    };
+    for (const auto & [reserved, allocated] : cases) {
+        for (bool reserve_again : { false, true }) {
+            dummy_backend           backend = dummy_backend_init(SIZE_MAX);
+            test_context_with_graph r       = make_run_owned_graph(reserved);
+            test_context_with_graph a       = make_run_owned_graph(allocated);
+
+            ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+            GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), r.graph));
+            if (reserve_again) {
+                GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), a.graph));
+            }
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), a.graph));
+
+            ggml_tensor * x0 = a.graph->leafs[0];
+            ggml_tensor * x1 = a.graph->nodes[0];
+            ggml_tensor * x2 = a.graph->nodes[1];
+            GGML_ASSERT(x0->data != nullptr && x2->data != nullptr);
+            switch (allocated) {
+                case run_owned_x1::node:  GGML_ASSERT(x1->data != nullptr); break;
+                case run_owned_x1::owned: GGML_ASSERT(x1->data == nullptr && x1->buffer == nullptr); break;
+                case run_owned_x1::view:  GGML_ASSERT(x1->data == x0->data); break;
+            }
+        }
+    }
+}
+
+// x0, x1 -> x2 = scale(x0) -> x3 = add(x2, x1), or add(x1, x2) with the srcs swapped
+static test_context_with_graph make_run_owned_add_graph(bool swap, bool owned) {
+    static const uint8_t x2_owned[2] = { 1, 0 };
+    test_context_with_graph t = make_context();
+
+    ggml_tensor * x[4];
+    x[0] = make_input_with_size(t.ctx, 16);
+    x[1] = make_input_with_size(t.ctx, 16);
+    x[2] = ggml_scale(t.ctx, x[0], 2.0f);
+    x[3] = swap ? ggml_add(t.ctx, x[1], x[2]) : ggml_add(t.ctx, x[2], x[1]);
+    assign_names(t.ctx);
+
+    ggml_set_output(x[3]);
+    ggml_build_forward_expand(t.graph, x[2]);
+    ggml_build_forward_expand(t.graph, x[3]);
+    if (owned) {
+        t.graph->run_owned = x2_owned;
+    }
+    return t;
+}
+
+// Check that x2 gets no memory when a run keeps it and gallocr reuses the reservation of a graph in which x3 reads its srcs in another order
+static void test_run_owned_src_order() {
+    for (bool reserved_owned : { false, true }) {
+        dummy_backend           backend = dummy_backend_init(SIZE_MAX);
+        test_context_with_graph r       = make_run_owned_add_graph(false, reserved_owned);
+        test_context_with_graph a       = make_run_owned_add_graph(true, true);
+
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+        GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), r.graph));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), a.graph));
+
+        ggml_tensor * x1 = a.graph->leafs[1];
+        ggml_tensor * x2 = a.graph->nodes[0];
+        ggml_tensor * x3 = a.graph->nodes[1];
+        GGML_ASSERT(x1->data != nullptr && x3->data != nullptr);
+        GGML_ASSERT(x2->data == nullptr && x2->buffer == nullptr);
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -675,6 +775,41 @@ static bool graph_reuses_allocation(bool add_alloc_dep) {
 static void test_graph_optimize_alloc_dep() {
     GGML_ASSERT(graph_reuses_allocation(false));
     GGML_ASSERT(!graph_reuses_allocation(true));
+}
+
+static void test_backend_graph_optimize_run(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    GGML_ASSERT(graph->n_nodes == 3);
+    ggml_tensor * outputs[1] = { graph->nodes[2] };
+    const ggml_backend_alloc_run run = { graph->nodes[0], graph->nodes[2], outputs, 1 };
+    params->add_alloc_run(params->user_data, &run);
+}
+
+// Check that the nodes a run keeps get no memory, and get memory when the next split has no run
+static void test_graph_optimize_alloc_run() {
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[4];
+    x[0] = make_input_with_size(ctx, 16);
+    x[1] = ggml_scale(ctx, x[0], 2.0f);
+    x[2] = ggml_scale(ctx, x[1], 2.0f);
+    x[3] = ggml_scale(ctx, x[2], 2.0f);
+
+    ggml_set_output(x[3]);
+    ggml_build_forward_expand(graph, x[3]);
+
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->backend.iface.graph_optimize = test_backend_graph_optimize_run;
+
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 8, false, true));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    GGML_ASSERT(x[1]->data == nullptr && x[2]->data == nullptr && x[3]->data != nullptr);
+
+    backend.context->backend.iface.graph_optimize = nullptr;
+    ggml_backend_sched_reset(sched.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    GGML_ASSERT(x[1]->data != nullptr && x[2]->data != nullptr);
 }
 
 // Check that the size reported by ggml_backend_alloc_ctx_tensors_from_buft_size
@@ -1120,7 +1255,10 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_run_owned_reuse", test_run_owned_reuse);
+    run("test_run_owned_src_order", test_run_owned_src_order);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+    run("test_graph_optimize_alloc_run", test_graph_optimize_alloc_run);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
