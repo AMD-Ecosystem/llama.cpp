@@ -290,8 +290,9 @@ static __device__ __forceinline__ mmq_q8_1_values quantize_mmq_q8_1_values(const
 
 template <mmq_q8_1_ds_layout ds_layout>
 static __device__ __forceinline__ void store_mmq_q8_1_values(block_q8_1_mmq * y, int iqs, const mmq_q8_1_values v) {
-    // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
-    ggml_cuda_memcpy_1<4>(y->qs + iqs, &v.q);
+    // Write back the 4 int8 values as one struct. Through ggml_cuda_memcpy_1<4> rms_norm_mmq_q8_1 needs
+    // one more VGPR on gfx908 and loses a wave of occupancy.
+    *(mmq_i8x4 *) (y->qs + iqs) = v.q;
     if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
             y->d2s6[2 + iqs/16] = v.sum;
@@ -747,14 +748,7 @@ static __global__ void rms_norm_mmq_q8_1(const float * x, const float * weight, 
         float4 xi = make_float4(scale*v.x*w.x, scale*v.y*w.y, scale*v.z*w.z, scale*v.w*w.w);
         xi = mmq_round_f32_input(xi);
         const auto values = quantize_mmq_q8_1_values<MMQ_Q8_1_DS_LAYOUT_DS4>(xi);
-        // Same store as store_mmq_q8_1_values<MMQ_Q8_1_DS_LAYOUT_DS4>, with the 4 values assigned as one struct:
-        // through ggml_cuda_memcpy_1 this kernel needs one more VGPR on gfx908 and loses a wave of occupancy.
-        block_q8_1_mmq * yb = y + int64_t(col/QK8_1_MMQ)*nrows + row;
-        const int iqs = col % QK8_1_MMQ;
-        *(mmq_i8x4 *) (yb->qs + iqs) = values.q;
-        if (iqs % 32 == 0) {
-            yb->ds4[iqs/32] = make_half2(values.d, values.sum);
-        }
+        store_mmq_q8_1_values<MMQ_Q8_1_DS_LAYOUT_DS4>(y + int64_t(col/QK8_1_MMQ)*nrows + row, col % QK8_1_MMQ, values);
     }
 }
 
