@@ -459,6 +459,7 @@ struct hash_node {
     int buffer_id;
     struct buffer_address addr;
     bool allocated;
+    bool run_owned; // ggml_cgraph::run_owned
 };
 
 struct tensor_alloc {
@@ -590,7 +591,20 @@ static bool ggml_gallocr_is_own(ggml_gallocr_t galloc, struct ggml_tensor * t) {
 static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor * t) {
     return t->data != NULL // tensor data already set externally
         || t->buffer // tensor on external buffer (but not yet allocated)
+        || ggml_gallocr_hash_get(galloc, t)->run_owned // tensor needs no memory from galloc
         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
+}
+
+// marks in the hash table the nodes a run of `graph` keeps: a src is looked up by the tensor, it can be at another index in the graph reserved last
+static void ggml_gallocr_hash_runs(ggml_gallocr_t galloc, const struct ggml_cgraph * graph) {
+    for (int i = 0; graph->run_owned != NULL && i < graph->n_nodes; i++) {
+        ggml_gallocr_hash_get(galloc, graph->nodes[i])->run_owned = graph->run_owned[i];
+    }
+}
+
+// a run of `graph` keeps `t` in memory of its own: it needs no memory from galloc (ggml_gallocr_hash_runs)
+static bool ggml_gallocr_run_owned(ggml_gallocr_t galloc, const struct ggml_cgraph * graph, struct ggml_tensor * t) {
+    return graph->run_owned != NULL && ggml_gallocr_hash_get(galloc, t)->run_owned;
 }
 
 // free the extra space at the end if the new tensor is smaller
@@ -716,6 +730,9 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     // clear hash tables
     ggml_hash_set_reset(&galloc->hash_set);
     memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
+
+    // a node a run keeps gets no memory, its srcs are freed after their last reader as before
+    ggml_gallocr_hash_runs(galloc, graph);
 
     // allocate leafs
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
@@ -854,7 +871,7 @@ static bool ggml_gallocr_reserve_n_impl(
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
-        if (node->view_src || node->data) {
+        if (node->view_src || node->data || ggml_gallocr_hash_get(galloc, node)->run_owned) {
             node_alloc->dst.buffer_id = -1;
             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
             node_alloc->dst.size_max = 0;
@@ -866,7 +883,7 @@ static bool ggml_gallocr_reserve_n_impl(
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
-            if (!src || src->view_src || src->data) {
+            if (!src || src->view_src || src->data || ggml_gallocr_hash_get(galloc, src)->run_owned) {
                 node_alloc->src[j].buffer_id = -1;
                 node_alloc->src[j].addr = GGML_BUFFER_ADDRESS_INVALID;
                 node_alloc->src[j].size_max = 0;
@@ -1018,11 +1035,18 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         return true;
     }
 
+    // the hash table is used only while a graph is reserved: here it has what the runs of this graph keep, also for ggml_gallocr_alloc_graph
+    if (graph->run_owned != NULL) {
+        ggml_hash_set_reset(&galloc->hash_set);
+        memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
+        ggml_gallocr_hash_runs(galloc, graph);
+    }
+
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
 
-        if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
+        if (!ggml_gallocr_run_owned(galloc, graph, node) && !ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
@@ -1031,7 +1055,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
-            if (src == NULL) {
+            if (src == NULL || ggml_gallocr_run_owned(galloc, graph, src)) {
                 continue;
             }
             if (!ggml_gallocr_node_needs_realloc(galloc, src, &node_alloc->src[j])) {
@@ -1083,12 +1107,14 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
-            if (src == NULL) {
+            if (src == NULL || ggml_gallocr_run_owned(galloc, graph, src)) {
                 continue;
             }
             ggml_gallocr_init_tensor(galloc, src, &node_alloc->src[j]);
         }
-        ggml_gallocr_init_tensor(galloc, node, &node_alloc->dst);
+        if (!ggml_gallocr_run_owned(galloc, graph, node)) {
+            ggml_gallocr_init_tensor(galloc, node, &node_alloc->dst);
+        }
     }
 
     return true;

@@ -7482,6 +7482,7 @@ struct ggml_cgraph * ggml_new_graph_custom(struct ggml_context * ctx, size_t siz
         /*.order        =*/ GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT,
         /*.uid          =*/ 0,
         /*.from_sched   =*/ false,
+        /*.run_owned    =*/ NULL,
     };
 
     ggml_hash_set_reset(&cgraph->visited_hash_set);
@@ -7511,6 +7512,7 @@ struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph0, int i0, int i1)
         /*.order            =*/ cgraph0->order,
         /*.uid              =*/ 0,
         /*.from_sched       =*/ false,
+        /*.run_owned        =*/ NULL,
     };
 
     return cgraph;

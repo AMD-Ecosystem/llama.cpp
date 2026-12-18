@@ -5575,8 +5575,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         cuda_ctx->stream_context().concurrent_events.clear();
         ggml_cuda_graph_evaluate_and_capture(cuda_ctx, rest, false, false, nullptr);
     };
-    if (ggml_cuda_hipep_graph_compute(cuda_ctx->device, cuda_ctx->stream(), &cuda_ctx->hipep, cgraph, run_rest)) {
-        return GGML_STATUS_SUCCESS;
+    enum ggml_status status = GGML_STATUS_SUCCESS;
+    if (ggml_cuda_hipep_graph_compute(cuda_ctx->device, cuda_ctx->stream(), &cuda_ctx->hipep, cgraph, run_rest, status)) {
+        return status;
     }
 #endif
 
@@ -5665,15 +5666,22 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+static void ggml_cuda_graph_optimize_concurrency(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     if (params != nullptr && params->prepare) {
 #ifdef GGML_HIP_HIPEP
-        ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params);
+        ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, params);
 #endif
         return;
     }
+
+#ifdef GGML_HIP_HIPEP
+    ggml_cuda_hipep_deps hipep_deps(params);
+    params = &hipep_deps.params;
+#endif
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
@@ -5825,10 +5833,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-#ifdef GGML_HIP_HIPEP
-    ggml_cuda_hipep_precompile(cuda_ctx->device, &cuda_ctx->hipep, cgraph, params);
-#endif
+    ggml_cuda_graph_optimize_concurrency(cuda_ctx, cgraph);
 
+#ifdef GGML_HIP_HIPEP
+    // after the last reorder: hip-ep cuts the split into runs by the order of its nodes
+    ggml_cuda_hipep_plan(cuda_ctx->device, &cuda_ctx->hipep, cgraph, hipep_deps, !disable_fusion);
+#endif
+}
+
+static void ggml_cuda_graph_optimize_concurrency(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
@@ -7033,6 +7046,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#ifdef GGML_HIP_HIPEP
+static bool ggml_backend_cuda_graph_pieces(ggml_backend_t backend, ggml_cgraph * cgraph, bool begin) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    return ggml_cuda_hipep_graph_pieces(cuda_ctx->device, &cuda_ctx->hipep, cgraph, begin);
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -7061,6 +7081,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #ifdef GGML_HIP_HIPEP
     if (strcmp(name, "ggml_backend_reads_split_outputs") == 0 && ggml_cuda_hipep_enabled()) {
         return (void *)(ggml_backend_reads_split_outputs_t) ggml_cuda_hipep_reads_split_outputs;
+    }
+    if (strcmp(name, "ggml_backend_graph_pieces") == 0 && ggml_cuda_hipep_enabled()) {
+        return (void *)(ggml_backend_graph_pieces_t) ggml_backend_cuda_graph_pieces;
     }
 #endif
     return nullptr;

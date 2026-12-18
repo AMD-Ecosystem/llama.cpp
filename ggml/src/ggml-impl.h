@@ -367,6 +367,10 @@ struct ggml_cgraph {
     // a split the scheduler made with its outputs marked (GGML_TENSOR_FLAG_SPLIT_OUTPUT): a backend of the
     // scheduler reads them
     bool from_sched;
+
+    // per node, 1 when a run of its backend keeps it in memory of its own (ggml_backend_alloc_run): ggml-alloc gives it no memory
+    // set by ggml_backend_sched on the graph it allocates, NULL in other graphs
+    const uint8_t * run_owned;
 };
 
 // returns a slice of cgraph with nodes [i0, i1)

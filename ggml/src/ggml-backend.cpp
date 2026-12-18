@@ -1211,6 +1211,7 @@ struct ggml_backend_sched {
 
     // copy of the graph with modified inputs
     struct ggml_cgraph graph;
+    uint8_t * graph_run_owned; // [graph.size] graph.run_owned, when a backend adds a run
 
     // graph splits
     struct ggml_backend_sched_split * splits;
@@ -1245,6 +1246,9 @@ struct ggml_backend_sched {
     // a backend reads GGML_TENSOR_FLAG_SPLIT_OUTPUT (its registry's "ggml_backend_reads_split_outputs" says so):
     // the splits' outputs are marked
     bool mark_split_outputs;
+
+    // per backend, its registry's "ggml_backend_graph_pieces": told when a split is computed in pieces
+    ggml_backend_graph_pieces_t graph_pieces[GGML_SCHED_MAX_BACKENDS];
 
     int debug;
 
@@ -1889,20 +1893,34 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         sched->prev_leaf_backend_ids = tmp;
     }
 
-    // optimize the split graphs and collect the allocation dependencies added by the backends
+    // optimize the split graphs and collect the allocation dependencies and the runs added by the backends
     // this needs to happen before we make graph_copy, so they are in sync
     // TODO: this may create many small allocations in the scheduler, restructure to use a flat array
-    std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> alloc_deps;
+    struct alloc_run {
+        ggml_tensor * first;
+        ggml_tensor * last;
+        std::vector<const ggml_tensor *> outputs;
+    };
+    struct alloc_info {
+        std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> deps;
+        std::vector<alloc_run> runs;
 
-    struct ggml_backend_graph_optimize_params opt_params = {
-        /* .add_alloc_dep = */ [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
-            auto & deps = *(std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> *) user_data;
+        void add_dep(ggml_tensor * tensor, ggml_tensor * until) {
             std::vector<ggml_tensor *> & keep = deps[until];
             if (std::find(keep.begin(), keep.end(), tensor) == keep.end()) {
                 keep.push_back(tensor);
             }
+        }
+    } alloc;
+
+    struct ggml_backend_graph_optimize_params opt_params = {
+        /* .add_alloc_dep = */ [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
+            ((alloc_info *) user_data)->add_dep(tensor, until);
         },
-        /* .user_data     = */ &alloc_deps,
+        /* .add_alloc_run = */ [](void * user_data, const ggml_backend_alloc_run * run) {
+            ((alloc_info *) user_data)->runs.push_back({ run->first, run->last, { run->outputs, run->outputs + run->n_outputs } });
+        },
+        /* .user_data     = */ &alloc,
         /* .split_only    = */ split_only,
         /* .reservation   = */ sched->reservation,
         /* .reserve       = */ reserve,
@@ -1945,14 +1963,15 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
-        split->graph.from_sched = sched->mark_split_outputs;
+        // under an eval callback any node can be read (the split is computed in pieces), not only the marked outputs
+        split->graph.from_sched = sched->mark_split_outputs && sched->callback_eval == NULL;
 
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
     }
 
     // each dep is added to graph_copy as a GGML_OP_NONE node with the kept tensors as srcs
     int n_dep_nodes = 0;
-    for (const auto & it : alloc_deps) {
+    for (const auto & it : alloc.deps) {
         n_dep_nodes += (it.second.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC;
     }
 
@@ -1970,8 +1989,10 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         sched->graph.size = graph_size;
         sched->graph.nodes = (ggml_tensor **) realloc(sched->graph.nodes, graph_size * sizeof(struct ggml_tensor *));
         sched->graph.leafs = (ggml_tensor **) realloc(sched->graph.leafs, graph_size * sizeof(struct ggml_tensor *));
+        sched->graph_run_owned = (uint8_t *) realloc(sched->graph_run_owned, graph_size * sizeof(uint8_t));
         GGML_ASSERT(sched->graph.nodes != NULL);
         GGML_ASSERT(sched->graph.leafs != NULL);
+        GGML_ASSERT(sched->graph_run_owned != NULL);
     }
     sched->graph.n_nodes = 0;
     sched->graph.n_leafs = 0;
@@ -2007,13 +2028,13 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
             sched->node_backend_ids[graph_copy->n_nodes] = tensor_backend_id(graph->nodes[j]);
             graph_copy->nodes[graph_copy->n_nodes++] = graph->nodes[j];
 
-            if (alloc_deps.empty()) {
+            if (alloc.deps.empty()) {
                 continue;
             }
 
             // add a dependency node so that the kept tensors are not freed before this node is computed
-            auto it = alloc_deps.find(graph->nodes[j]);
-            if (it != alloc_deps.end()) {
+            auto it = alloc.deps.find(graph->nodes[j]);
+            if (it != alloc.deps.end()) {
                 const std::vector<ggml_tensor *> & keep = it->second;
                 for (size_t k = 0; k < keep.size(); k += GGML_MAX_SRC) {
                     struct ggml_tensor * dep = ggml_view_tensor(sched->ctx, keep[k]);
@@ -2031,6 +2052,38 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
 
     // a mismatch means a backend added a dep with an `until` tensor that is not a node of the optimized graph
     GGML_ASSERT(n_dep_nodes_added == n_dep_nodes);
+
+    // what the runs keep: the nodes of their ranges that are not views or outputs (dep nodes are views)
+    // runs and their outputs come in node order (add_alloc_run)
+    graph_copy->run_owned = nullptr;
+    if (!alloc.runs.empty()) {
+        uint8_t * run_owned = sched->graph_run_owned;
+        memset(run_owned, 0, graph_copy->n_nodes * sizeof(uint8_t));
+        const alloc_run * run = nullptr;
+        size_t n_runs    = 0;
+        size_t n_outputs = 0;
+        for (int i = 0; i < graph_copy->n_nodes; i++) {
+            const ggml_tensor * node = graph_copy->nodes[i];
+            if (run == nullptr && n_runs < alloc.runs.size() && node == alloc.runs[n_runs].first) {
+                run = &alloc.runs[n_runs++];
+                n_outputs = 0;
+            }
+            if (run == nullptr) {
+                continue;
+            }
+            if (n_outputs < run->outputs.size() && node == run->outputs[n_outputs]) {
+                n_outputs++;
+            } else if (node->view_src == nullptr) {
+                run_owned[i] = 1;
+            }
+            if (node == run->last) {
+                GGML_ASSERT(n_outputs == run->outputs.size() && "run outputs not in node order");
+                run = nullptr;
+            }
+        }
+        GGML_ASSERT(run == nullptr && n_runs == alloc.runs.size() && "runs overlap or not in node order");
+        graph_copy->run_owned = run_owned;
+    }
 
     if (sched->n_copies > 1) {
         // add input copies as leafs so that they are allocated first
@@ -2302,6 +2355,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 return ec;
             }
         } else {
+            ggml_backend_graph_pieces_t pieces = sched->graph_pieces[split_backend_id];
+            if (pieces != nullptr && !pieces(split_backend, &split->graph, true)) {
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            enum ggml_status ec = GGML_STATUS_SUCCESS;
+
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
                 struct ggml_tensor * t = split->graph.nodes[j0];
@@ -2319,9 +2378,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
 
-                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
-                    return ec;
+                    break;
                 }
 
                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
@@ -2332,6 +2391,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 j0 = j1;
+            }
+
+            if (pieces != nullptr) {
+                pieces(split_backend, &split->graph, false);
+            }
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
             }
         }
 
@@ -2417,6 +2483,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
         auto reads_split_outputs = reg ? (ggml_backend_reads_split_outputs_t)
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_reads_split_outputs") : nullptr;
         sched->mark_split_outputs |= reads_split_outputs != nullptr && reads_split_outputs();
+        sched->graph_pieces[b] = reg ? (ggml_backend_graph_pieces_t)
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_pieces") : nullptr;
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
@@ -2455,6 +2523,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
+    free(sched->graph_run_owned);
     free(sched);
 }
 
@@ -2484,6 +2553,7 @@ void ggml_backend_sched_end_reservation(ggml_backend_sched_t sched) {
     struct ggml_cgraph none = {};
     struct ggml_backend_graph_optimize_params params = {
         /* .add_alloc_dep = */ nullptr,
+        /* .add_alloc_run = */ nullptr,
         /* .user_data     = */ nullptr,
         /* .split_only    = */ false,
         /* .reservation   = */ sched->reservation,
@@ -2504,7 +2574,8 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 
     ggml_backend_sched_synchronize(sched);
 
-    ggml_backend_sched_split_graph(sched, measure_graph);
+    // the backends plan the memory as for ggml_backend_sched_reserve, but do not prepare to compute the graph
+    ggml_backend_sched_split_graph_impl(sched, measure_graph, /*split_only =*/ false);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
 }
