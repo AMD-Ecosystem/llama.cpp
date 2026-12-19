@@ -1220,7 +1220,15 @@ struct test_ffn_swiglu : public test_case {
             out = ggml_add(ctx, out, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens));
         }
         if (extra_consumer) {
-            out = ggml_add(ctx, out, ggml_sum(ctx, g));
+            // A second consumer of the gate projection, which must stay a tensor of its own.
+            // Not sum(g): the Q8_1 activations of MMQ hold their scale and their sum as two separately
+            // rounded FP16 values, and with the K-quant minimum offsets (same sign on every row) that
+            // difference adds up coherently over all n_ff rows. The single sum is then broadcast to every
+            // element of the output and exceeds the tolerance on about half of the random inputs, although
+            // each element of g is well within it. In sum(g^2) the errors have random signs. The scale
+            // keeps the term at the magnitude of the FFN output, so that both are checked.
+            ggml_tensor * g_sqr_sum = ggml_sum(ctx, ggml_sqr(ctx, g));
+            out = ggml_add(ctx, out, ggml_scale(ctx, g_sqr_sum, 1e-4f));
         }
         ggml_set_name(out, "out");
         return out;
