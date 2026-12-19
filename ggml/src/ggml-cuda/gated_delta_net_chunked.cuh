@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-gfx11.cuh"
 #include "ggml.h"
 
 // Chunked (WY / UT transform) gated delta net. Handles the scalar-gate case only; callers must

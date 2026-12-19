@@ -1136,7 +1136,8 @@ static void ggml_cuda_mul_mat_id_dq_glu(ggml_backend_cuda_context & ctx, const g
     const int si1  = ids->nb[1] / ggml_element_size(ids);
     const int sis1 = x->nb[2] / x->nb[1];
     ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-        n_experts, n_tokens, n_expert_used, x->ne[1], tile_width, si1, sis1, /*write_inverse =*/ false, stream);
+        n_experts, n_tokens, n_expert_used, x->ne[1], tile_width, si1, sis1, /*write_inverse =*/ false,
+        down->data, down->ne[0], down->nb[1]/ggml_type_size(down->type), down->nb[2]/ggml_type_size(down->type), down->type, stream);
     CUDA_CHECK(cudaGetLastError());
 
     ggml_cuda_pool_alloc<half> x_f16(ctx.pool(), ggml_nelements(x));
@@ -1226,7 +1227,8 @@ void ggml_cuda_mul_mat_id_dq(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int si1  = ids->nb[1] / ggml_element_size(ids);
     const int sis1 = nb12 / nb11;
     ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-        ne02, ne12, n_expert_used, ne11, tile_width, si1, sis1, /*write_inverse =*/ false, stream);
+        ne02, ne12, n_expert_used, ne11, tile_width, si1, sis1, /*write_inverse =*/ false,
+        dst->data, ne0, nb1/ggml_type_size(dst->type), nb2/ggml_type_size(dst->type), dst->type, stream);
     CUDA_CHECK(cudaGetLastError());
 
     // src1 is converted once, the kernel reads its rows through ids_src1

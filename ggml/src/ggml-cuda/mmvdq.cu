@@ -121,6 +121,13 @@ static __global__ void mul_mat_vec_dq(
     const int channel   = blockIdx.y;
     const int expert    = ids ? ids[channel] : 0;
     const int channel_y = nchannels_y > 1 ? channel % nchannels_y : 0;
+    if (expert < 0) {
+        // a negative id skips the expert, its rows of the result are zero (as in mmvq)
+        if (threadIdx.x == 0) {
+            dst[channel * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
     const typename Traits::geom g = Traits::setup(threadIdx.x);
     const block_t * xu = (const block_t *) vx + expert * stride_channel_x;
     const float * yc = y + (int64_t) channel_y * stride_channel_y;
