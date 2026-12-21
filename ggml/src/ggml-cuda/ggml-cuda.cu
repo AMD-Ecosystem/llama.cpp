@@ -516,6 +516,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
     }
 
+#ifdef GGML_HIP_HIPEP
+    // as the devices are found, before a model loads: hip-ep's runtime compiles meanwhile
+    ggml_cuda_hipep_prepare();
+#endif
+
     return info;
 }
 

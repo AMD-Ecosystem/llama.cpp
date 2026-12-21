@@ -9,6 +9,10 @@
 
 bool ggml_cuda_hipep_enabled();
 
+// starts compiling what every split's code links against (libhipep_backend's runtime), on a thread of the library's,
+// so that it is done while the model loads rather than when the first code is wanted
+void ggml_cuda_hipep_prepare();
+
 // ggml_backend_reads_split_outputs_t: the scheduler marks what each split hands on
 bool ggml_cuda_hipep_reads_split_outputs();
 
