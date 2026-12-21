@@ -161,6 +161,19 @@ static hipep_state * hipep_state_of(int device, void ** state) {
     return static_cast<hipep_state *>(*state);
 }
 
+void ggml_cuda_hipep_prepare() {
+    if (!hipep_opts().enabled) {
+        return;
+    }
+    // a library of another ABI is not called at all (hipep_open says so)
+    if (hipep_backend_abi_version() != HIPEP_BACKEND_ABI_VERSION && hipep_backend_abi_version() != 6) {
+        return;
+    }
+#ifdef HIPEP_BACKEND_HAS_PREPARE
+    hipep_backend_prepare();
+#endif
+}
+
 bool ggml_cuda_hipep_enabled() {
     return hipep_opts().enabled;
 }
