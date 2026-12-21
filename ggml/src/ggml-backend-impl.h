@@ -117,6 +117,17 @@ extern "C" {
     // Backend (stream)
     //
 
+    // nodes of a graph that a backend computes as one run, in memory of its own (add_alloc_run)
+    struct ggml_backend_alloc_run {
+        // the nodes of the graph from `first` to `last`
+        struct ggml_tensor * first;
+        struct ggml_tensor * last;
+        // the nodes of the range (not views) that need memory of the graph, in node order: all that is read outside the run (not checked), and what it does not compute
+        // ggml-alloc does not place the other nodes of the range and their views
+        struct ggml_tensor ** outputs;
+        int n_outputs;
+    };
+
     // passed to graph_optimize so the backend can add allocation dependencies:
     // if the backend executes parts of the graph out of order (e.g. on concurrent streams),
     // it must keep the affected tensors allocated until a node where execution is known to have joined
@@ -124,6 +135,8 @@ extern "C" {
         // keep `tensor` allocated at least until `until` (a node of the same graph) has been computed
         // can be called multiple times for the same tensor: the longest lifetime applies
         void (*add_alloc_dep)(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until);
+        // the backend computes the range of `run` as one: ggml-alloc places only its outputs. ranges do not overlap and come in node order
+        void (*add_alloc_run)(void * user_data, const struct ggml_backend_alloc_run * run);
         void * user_data;
         // the graph is only split - which backend takes what, as a probe of a fused op's support asks -, and will
         // not be allocated or computed
@@ -139,6 +152,12 @@ extern "C" {
     // whether the backends of a registry read GGML_TENSOR_FLAG_SPLIT_OUTPUT, which the scheduler then sets
     // (ggml_backend_reg_get_proc_address(reg, "ggml_backend_reads_split_outputs"))
     typedef bool (*ggml_backend_reads_split_outputs_t)(void);
+
+    // the scheduler computes a split in pieces, for an eval callback (ggml_backend_reg_get_proc_address(reg,
+    // "ggml_backend_graph_pieces")): `begin` before the first piece, then not after the last. from begin to the end,
+    // what the runs of the split keep in memory of their own (add_alloc_run) has memory - a piece reads what an
+    // earlier one computed, the callback any node. false at begin: there is no memory for it
+    typedef bool (*ggml_backend_graph_pieces_t)(ggml_backend_t backend, struct ggml_cgraph * cgraph, bool begin);
 
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);
