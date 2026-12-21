@@ -176,6 +176,10 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
 void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
     support_info_graph info;
 
+    // the graphs reserved below are the encoder's: a backend that prepares code for reserved graphs does so at
+    // ggml_backend_sched_end_reservation, while the model loads, not when the first image is encoded
+    ggml_backend_sched_begin_reservation(backends.sched.get());
+
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
         // try to enable flash attention to see if it's supported
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
@@ -208,6 +212,8 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
     }
 
     is_allocated = true; // mark buffers as allocated
+
+    ggml_backend_sched_end_reservation(backends.sched.get());
 
     LOG_INF("%s: flash attention is %s\n", __func__,
         (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) ? "enabled" : "disabled");
