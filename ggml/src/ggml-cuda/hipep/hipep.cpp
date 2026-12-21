@@ -6,10 +6,12 @@
 // HIPEP_BACKEND_PRECOMPILE=0 compiles each split when it first runs, not the reserved graphs' at the first step;
 // GGML_HIP_HIPEP_MIN_COVERAGE (0.9) and GGML_HIP_HIPEP_MAX_RUNS (8; 0: any) leave a split ggml-hip runs whole when
 // the library takes less of its nodes, or would cut it into more runs.
+// GGML_HIP_HIPEP_RESERVE_LESS=0 has ggml-alloc place the values that stay inside a compiled run too (ggml_cuda_hipep_plan).
 // the library's own: HIPEP_BACKEND_CACHE, HIPEP_BACKEND_OPS, HIPEP_BACKEND_COMPILE=0.
 
 #include "hipep.h"
 
+#include "ggml-alloc.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "split-desc.h"
@@ -53,6 +55,8 @@ struct hipep_options {
     float min_coverage = hipep_env_float("GGML_HIP_HIPEP_MIN_COVERAGE", 0.9f);
     // the most runs a split is cut into (0: any number)
     int   max_runs     = static_cast<int>(hipep_env_float("GGML_HIP_HIPEP_MAX_RUNS", 8.0f));
+    // ggml-alloc leaves out the values that stay inside a compiled run
+    bool  reserve_less = hipep_env("GGML_HIP_HIPEP_RESERVE_LESS", true);
 };
 
 static const hipep_options & hipep_opts() {
@@ -132,6 +136,13 @@ struct hipep_reserved {
     std::vector<std::string> names;
 };
 
+// a split graph as ggml_cuda_hipep_plan planned it last: what it left out (GGML_TENSOR_FLAG_SKIP_ALLOC) and their
+// views, and ggml-cuda's alloc deps of it
+struct hipep_planned {
+    std::vector<ggml_tensor *>                           unbacked;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> kept;
+};
+
 // a ggml-hip backend's
 struct hipep_state {
     int                 device = 0;
@@ -142,6 +153,15 @@ struct hipep_state {
     uint64_t                    reservation = 0;
 
     std::unordered_map<const ggml_cgraph *, hipep_memo> memos;
+
+    // per split graph, as last planned: its nodes ggml-alloc left out. ggml-hip computes them, when it computes a
+    // run hip-ep compiles, in memory `backing` places - taken when it first does, given back when every split graph
+    // has run without it since (`idle` graphs)
+    std::unordered_map<const ggml_cgraph *, hipep_planned> plans;
+    ggml_gallocr_t                                          backing = nullptr;
+    size_t                                                  idle    = 0;
+    // what has memory of `backing` while the scheduler computes a split in pieces (ggml_cuda_hipep_graph_pieces)
+    std::vector<ggml_tensor *>                              held;
 
     int64_t splits = 0, compiled = 0, fallback = 0;
     double  wait_seconds = 0, run_seconds = 0, fallback_seconds = 0, collect_seconds = 0;
@@ -199,6 +219,9 @@ void ggml_cuda_hipep_free(void * state) {
             fprintf(stderr, "ggml-hip/hip-ep profile: %7lld runs %8.3f s %8.1f us/run  %s\n", (long long) p.runs,
                     p.seconds, 1e6 * p.seconds / std::max<int64_t>(p.runs, 1), what.c_str());
         }
+    }
+    if (s->backing != nullptr) {
+        ggml_gallocr_free(s->backing);
     }
     {
         hipep_device &              d = hipep_device_of(s->device);
@@ -434,10 +457,8 @@ static std::vector<hipep_segment> hipep_segments_of(hipep_backend_ctx * sdk, con
 // a probe of where a fused op goes - never runs either: its splits are not kept
 static void hipep_compile_reserved(hipep_state * s);
 
-void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
-                                const ggml_backend_graph_optimize_params * params) {
-    if (!hipep_opts().enabled || !hipep_opts().precompile || params == nullptr || params->split_only ||
-        !(params->reserve || params->prepare)) {
+void ggml_cuda_hipep_precompile(int device, void ** state, const ggml_backend_graph_optimize_params * params) {
+    if (!hipep_opts().enabled || !hipep_opts().precompile || params == nullptr || !params->prepare) {
         return;
     }
     hipep_state * s = hipep_state_of(device, state);
@@ -448,11 +469,16 @@ void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
         s->reserved.clear();
         s->reservation = params->reservation;
     }
-    if (params->prepare) {
-        hipep_compile_reserved(s);
-        return;
+    hipep_compile_reserved(s);
+}
+
+// the compiled runs of a split the scheduler reserves, kept for ggml_cuda_hipep_precompile
+static void hipep_keep_reserved(hipep_state * s, uint64_t reservation, const std::vector<hipep_segment> & segments) {
+    if (reservation != s->reservation) {
+        s->reserved.clear();
+        s->reservation = reservation;
     }
-    for (const hipep_segment & segment : hipep_segments_of(s->sdk, *cgraph, hipep_clears_of(*cgraph))) {
+    for (const hipep_segment & segment : segments) {
         if (!segment.compiled || segment.failed) {
             continue;
         }
@@ -466,6 +492,274 @@ void ggml_cuda_hipep_precompile(int device, void ** state, ggml_cgraph * cgraph,
             reserved.tensors.tensors[i].name = reserved.names[i].c_str();
         }
         s->reserved.push_back(std::move(reserved));
+    }
+}
+
+ggml_cuda_hipep_deps::ggml_cuda_hipep_deps(ggml_backend_graph_optimize_params * scheduler) : scheduler(scheduler) {
+    if (scheduler == nullptr) {
+        return;
+    }
+    params               = *scheduler;
+    params.user_data     = this;
+    params.add_alloc_dep = [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
+        auto * deps = static_cast<ggml_cuda_hipep_deps *>(user_data);
+        deps->kept.emplace_back(tensor, until);
+        if (deps->scheduler->add_alloc_dep != nullptr) {
+            deps->scheduler->add_alloc_dep(deps->scheduler->user_data, tensor, until);
+        }
+    };
+}
+
+// a node of a compiled run whose value nothing outside the run reads - not a later run or split, not the graph's
+// outputs, not through a view - is the library's to keep: it computes the run in its own memory, reads the run's inputs
+// and writes what the run hands on (hipep_backend_run). such a node is marked GGML_TENSOR_FLAG_SKIP_ALLOC: ggml-alloc
+// gives it no memory, nor its views. whether the run's code is ready does not matter: ggml-hip computing the run gives
+// them memory then (hipep_back)
+void ggml_cuda_hipep_plan(int device, void ** state, ggml_cgraph * cgraph,
+                          const ggml_backend_graph_optimize_params * params, const ggml_cuda_hipep_deps & deps,
+                          bool fusion) {
+    const bool keep = hipep_opts().precompile && params->reserve && !params->split_only;
+    const bool plan = hipep_opts().reserve_less && deps.scheduler != nullptr;
+    if (!hipep_opts().enabled || params->prepare || (!keep && !plan)) {
+        return;
+    }
+    hipep_state *              s = hipep_state_of(device, state);
+    std::vector<hipep_segment> segments;
+    if (keep && s->sdk != nullptr) {
+        segments = hipep_segments_of(s->sdk, *cgraph, hipep_clears_of(*cgraph));
+        hipep_keep_reserved(s, params->reservation, segments);
+    }
+    if (!plan) {
+        return;
+    }
+    // a graph only split is not computed, and what was planned for this split before is not anymore
+    hipep_planned &              planned  = s->plans[cgraph];
+    std::vector<ggml_tensor *> & unbacked = planned.unbacked;
+    unbacked.clear();
+    planned.kept = deps.kept;
+    // what later splits read is marked only under a scheduler that marks it
+    if (params->split_only || s->sdk == nullptr || cgraph->n_nodes == 0 || !cgraph->from_sched) {
+        return;
+    }
+    if (!keep) {
+        segments = hipep_segments_of(s->sdk, *cgraph, hipep_clears_of(*cgraph));
+    }
+    const auto root_of = [](const ggml_tensor * t) { return t->view_src != nullptr ? t->view_src : t; };
+
+    // the memory read outside the run that computes it: an output or what it views, and what a compiled run hands on
+    // (hipep_segments_of: a compiled run hands on all that a later run or split reads)
+    std::unordered_set<const ggml_tensor *> escapes;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if ((node->flags & (GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_SPLIT_OUTPUT)) != 0) {
+            escapes.insert(root_of(node));
+        }
+    }
+    for (const hipep_segment & segment : segments) {
+        for (size_t k = 0; segment.compiled && k < segment.split.nodes.size(); ++k) {
+            if (segment.split.exported[k]) {
+                escapes.insert(root_of(segment.split.nodes[k]));
+            }
+        }
+    }
+
+    // what the graph is handed or hands on, whoever computes it
+    const int32_t handed = GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_PARAM |
+                           GGML_TENSOR_FLAG_LOSS | GGML_TENSOR_FLAG_SPLIT_OUTPUT;
+    size_t        bytes  = 0;
+    std::unordered_set<const ggml_tensor *> left;
+    for (const hipep_segment & segment : segments) {
+        if (!segment.compiled || segment.failed) {
+            continue;
+        }
+        const std::unordered_set<const ggml_tensor *> computed(segment.split.nodes.begin(), segment.split.nodes.end());
+        for (int i = segment.begin; i < segment.end; ++i) {
+            ggml_tensor * node = cgraph->nodes[i];
+            if (node->view_src != nullptr || node->data != nullptr || node->buffer != nullptr ||
+                (node->flags & handed) != 0 || computed.count(node) == 0 || escapes.count(node) != 0) {
+                continue;
+            }
+            node->flags |= GGML_TENSOR_FLAG_SKIP_ALLOC;
+            unbacked.push_back(node);
+            left.insert(node);
+            bytes += ggml_nbytes(node);
+        }
+    }
+    if (params->reserve && hipep_opts().log) {
+        fprintf(stderr, "ggml-hip/hip-ep: device %d: %zu values of compiled runs left out of the compute buffer (%.1f MiB of tensors)\n",
+                s->device, left.size(), bytes / (1024.0 * 1024.0));
+    }
+    if (left.empty()) {
+        return;
+    }
+    // their views: no memory either, as what they view has none (ggml-alloc does not place a view)
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->view_src != nullptr && left.count(node->view_src) != 0) {
+            unbacked.push_back(node);
+        }
+    }
+    if (!fusion) {
+        return;
+    }
+    // ggml-cuda fuses a chain of nodes, each read only by the next (ggml_can_fuse), as each node is in place of the one
+    // before. a left out node breaks this when ggml-hip computes its run: what the chain reads, a view as the view, is kept
+    // to the chain's last node in the compute buffer. other fusions check their memory (ggml_cuda_check_fusion_memory_ranges)
+    // a chain is found from the ops (ggml_op_can_inplace after its first node), not the shapes: a graph of the same topology must keep the same, as ggml-alloc reuses its reservation
+    const auto in_buffer = [&](const ggml_tensor * t) {
+        const ggml_tensor * root = root_of(t);
+        return root->data == nullptr && root->buffer == nullptr && left.count(root) == 0;
+    };
+    const auto chained = [&](int i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        const ggml_tensor * prev = cgraph->nodes[i - 1];
+        return (node->src[0] == prev || node->src[1] == prev) && ggml_op_can_inplace(node->op) && ggml_node_has_n_uses(cgraph, i - 1, 1);
+    };
+    for (int begin = 0, end = 0; begin < cgraph->n_nodes; begin = end) {
+        end = begin + 1;
+        while (end < cgraph->n_nodes && chained(end)) {
+            ++end;
+        }
+        if (end - begin < 2) {
+            continue;
+        }
+        int first = -1;
+        int last  = -1;
+        for (int i = begin; i < end; ++i) {
+            if (left.count(root_of(cgraph->nodes[i])) != 0) {
+                first = first < 0 ? i : first;
+            } else if (first >= 0 && in_buffer(cgraph->nodes[i])) {
+                last = i;
+            }
+        }
+        if (last < 0) {
+            continue;
+        }
+        std::unordered_set<const ggml_tensor *> seen;
+        for (int i = begin; i < last; ++i) {
+            for (ggml_tensor * src : cgraph->nodes[i]->src) {
+                if (src != nullptr && in_buffer(src) && seen.insert(src).second) {
+                    deps.scheduler->add_alloc_dep(deps.scheduler->user_data, src, cgraph->nodes[last]);
+                }
+            }
+        }
+    }
+}
+
+// the nodes hipep_back gave memory to, left out again: their memory is the next run's that ggml-hip computes
+static void hipep_unback(std::vector<ggml_tensor *> & backed) {
+    for (ggml_tensor * t : backed) {
+        t->data   = nullptr;
+        t->buffer = nullptr;
+        if (t->view_src == nullptr) {
+            t->flags |= GGML_TENSOR_FLAG_SKIP_ALLOC;
+        }
+    }
+    backed.clear();
+}
+
+// the nodes [begin, end) of `cgraph` ggml_cuda_hipep_plan left out, given memory for ggml-hip to compute them in -
+// memory a compiled run takes only when ggml-hip computes it (its code is not ready, could not be had, or failed).
+// false when there is no memory: nothing can compute them
+static bool hipep_back(hipep_state * s, ggml_cgraph * cgraph, int begin, int end, std::vector<ggml_tensor *> & backed) {
+    backed.clear();
+    auto found = s->plans.find(cgraph);
+    if (found == s->plans.end() || found->second.unbacked.empty()) {
+        return true;
+    }
+    const std::unordered_set<const ggml_tensor *> range(cgraph->nodes + begin, cgraph->nodes + end);
+    for (ggml_tensor * t : found->second.unbacked) {
+        if (range.count(t) != 0) {
+            t->flags &= ~GGML_TENSOR_FLAG_SKIP_ALLOC;
+            backed.push_back(t);
+        }
+    }
+    if (backed.empty()) {
+        return true;
+    }
+    // the graph ggml-alloc places them by: the nodes, each followed by what ggml-cuda keeps alive until it (an
+    // uncomputed node that reads the kept tensors, as ggml_backend_sched adds), and as leafs what they read from
+    // outside - ggml-alloc sizes its tables by the graph's nodes and leafs
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> kept;
+    size_t                                                              n_deps = 0;
+    for (const auto & [tensor, until] : found->second.kept) {
+        if (range.count(until) != 0) {
+            kept[until].push_back(tensor);
+        }
+    }
+    for (const auto & [until, tensors] : kept) {
+        n_deps += (tensors.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC;
+    }
+    std::vector<ggml_tensor>   deps(n_deps);
+    std::vector<ggml_tensor *> nodes;
+    nodes.reserve(end - begin + n_deps);
+    size_t made = 0;
+    for (int i = begin; i < end; ++i) {
+        nodes.push_back(cgraph->nodes[i]);
+        auto until = kept.find(cgraph->nodes[i]);
+        for (size_t k = 0; until != kept.end() && k < until->second.size(); k += GGML_MAX_SRC) {
+            ggml_tensor & dep = deps[made++];
+            dep.op            = GGML_OP_NONE;
+            dep.view_src      = until->second[k];
+            for (size_t j = 0; j < GGML_MAX_SRC && k + j < until->second.size(); ++j) {
+                dep.src[j] = until->second[k + j];
+            }
+            nodes.push_back(&dep);
+        }
+    }
+    const std::unordered_set<const ggml_tensor *> inside(nodes.begin(), nodes.end());
+    std::unordered_set<const ggml_tensor *>       outside;
+    std::vector<ggml_tensor *>                    leafs;
+    const auto read = [&](ggml_tensor * t) {
+        if (t != nullptr && inside.count(t) == 0 && outside.insert(t).second) {
+            leafs.push_back(t);
+        }
+    };
+    for (ggml_tensor * node : nodes) {
+        read(node->view_src);
+        for (ggml_tensor * src : node->src) {
+            read(src);
+            read(src != nullptr ? src->view_src : nullptr);
+        }
+    }
+    if (s->backing == nullptr) {
+        s->backing = ggml_gallocr_new(ggml_backend_cuda_buffer_type(s->device));
+    }
+    const size_t before = ggml_gallocr_get_buffer_size(s->backing, 0);
+    ggml_cgraph  graph  = hipep_subgraph(cgraph, 0, 0);
+    graph.n_nodes       = static_cast<int>(nodes.size());
+    graph.nodes         = nodes.data();
+    graph.n_leafs       = static_cast<int>(leafs.size());
+    graph.leafs         = leafs.data();
+    // placed anew each time: ggml-alloc would take the last placement for any graph of as many nodes and leafs
+    if (!ggml_gallocr_reserve(s->backing, &graph) || !ggml_gallocr_alloc_graph(s->backing, &graph)) {
+        hipep_unback(backed);
+        return false;
+    }
+    const size_t after = ggml_gallocr_get_buffer_size(s->backing, 0);
+    if (after > before) {
+        fprintf(stderr, "ggml-hip/hip-ep: device %d: %.1f MiB for the values of compiled runs ggml-hip computes\n",
+                s->device, after / (1024.0 * 1024.0));
+    }
+    return true;
+}
+
+// after a split graph ran, `used` saying whether ggml-hip computed what the plan left out: the memory it did in is
+// given back once every split graph planned has run without it since (code compiled in the background got ready)
+static void hipep_release(hipep_state * s, bool used) {
+    if (s->backing == nullptr) {
+        return;
+    }
+    s->idle = used ? 0 : s->idle + 1;
+    if (s->idle > s->plans.size()) {
+        const size_t size = ggml_gallocr_get_buffer_size(s->backing, 0);
+        ggml_gallocr_free(s->backing);
+        s->backing = nullptr;
+        s->idle    = 0;
+        if (hipep_opts().log) {
+            fprintf(stderr, "ggml-hip/hip-ep: device %d: %.1f MiB for the values of compiled runs given back\n", s->device,
+                    size / (1024.0 * 1024.0));
+        }
     }
 }
 
@@ -565,7 +859,8 @@ static bool hipep_run_compiled(hipep_state * s, hipep_segment & segment, void * 
 }
 
 bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggml_cgraph * cgraph,
-                                   const std::function<void(ggml_cgraph *)> & run_rest) {
+                                   const std::function<void(ggml_cgraph *)> & run_rest, ggml_status & status) {
+    status = GGML_STATUS_SUCCESS;
     if (!hipep_opts().enabled || cgraph->n_nodes == 0) {
         return false;
     }
@@ -573,7 +868,8 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
     const auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
 
     hipep_state * s = hipep_state_of(device, state);
-    if (s->sdk == nullptr) {
+    // a piece of a split the scheduler computes in pieces (ggml_cuda_hipep_graph_pieces)
+    if (s->sdk == nullptr || !s->held.empty()) {
         return false;
     }
     if (s->splits == 0 && !s->reserved.empty()) {
@@ -594,7 +890,23 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
     s->collect_seconds += since(start);
     if (std::none_of(memo.segments.begin(), memo.segments.end(),
                      [](const hipep_segment & segment) { return segment.compiled && !segment.failed; })) {
-        return false;
+        auto planned = s->plans.find(cgraph);
+        if (planned == s->plans.end() || planned->second.unbacked.empty()) {
+            hipep_release(s, false);
+            return false;
+        }
+        // runs planned as compiled that cannot be (anymore): ggml-hip computes the split whole, what the plan left
+        // out in memory of its own
+        std::vector<ggml_tensor *> backed;
+        if (!hipep_back(s, cgraph, 0, cgraph->n_nodes, backed)) {
+            GGML_LOG_ERROR("%s: no memory for the values of a split ggml-hip computes in place of hip-ep\n", __func__);
+            status = GGML_STATUS_ALLOC_FAILED;
+            return true;
+        }
+        run_rest(cgraph);
+        hipep_unback(backed);
+        hipep_release(s, true);
+        return true;
     }
     ++s->splits;
 
@@ -613,14 +925,23 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
         run_rest(&clears);
     }
 
-    const bool timed = hipep_opts().log || hipep_opts().profile;
+    const bool timed  = hipep_opts().log || hipep_opts().profile;
+    bool       backed = false;
     for (hipep_segment & segment : memo.segments) {
         start = clock::now();
         std::string why;
         const bool  ran = segment.compiled && hipep_run_compiled(s, segment, stream, why);
         if (!ran) {
+            std::vector<ggml_tensor *> values;
+            if (!hipep_back(s, cgraph, segment.begin, segment.end, values)) {
+                GGML_LOG_ERROR("%s: no memory for the values of a run ggml-hip computes in place of hip-ep\n", __func__);
+                status = GGML_STATUS_ALLOC_FAILED;
+                return true;
+            }
+            backed = backed || !values.empty();
             ggml_cgraph rest = hipep_subgraph(cgraph, segment.begin, segment.end);
             run_rest(&rest);
+            hipep_unback(values);
             if (timed) {
                 (void) hipStreamSynchronize(static_cast<hipStream_t>(stream));
             }
@@ -638,6 +959,23 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
             fprintf(stderr, "ggml-hip/hip-ep: run (%d nodes): %s%s%s\n", segment.end - segment.begin,
                     ran ? "compiled" : "ggml-hip", why.empty() ? "" : ": ", why.c_str());
         }
+    }
+    hipep_release(s, backed);
+    return true;
+}
+
+bool ggml_cuda_hipep_graph_pieces(int device, void ** state, ggml_cgraph * cgraph, bool begin) {
+    if (*state == nullptr) {
+        return true;
+    }
+    hipep_state * s = hipep_state_of(device, state);
+    if (begin) {
+        GGML_ASSERT(s->held.empty());
+        return hipep_back(s, cgraph, 0, cgraph->n_nodes, s->held);
+    }
+    if (!s->held.empty()) {
+        hipep_unback(s->held);
+        hipep_release(s, true);
     }
     return true;
 }

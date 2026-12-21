@@ -140,6 +140,12 @@ extern "C" {
     // (ggml_backend_reg_get_proc_address(reg, "ggml_backend_reads_split_outputs"))
     typedef bool (*ggml_backend_reads_split_outputs_t)(void);
 
+    // the scheduler computes a split in pieces, for an eval callback (ggml_backend_reg_get_proc_address(reg,
+    // "ggml_backend_graph_pieces")): `begin` before the first piece, then not after the last. from begin to the end,
+    // the split's GGML_TENSOR_FLAG_SKIP_ALLOC nodes have memory - a piece reads what an earlier one computed, the
+    // callback any node. false at begin: there is no memory for them
+    typedef bool (*ggml_backend_graph_pieces_t)(ggml_backend_t backend, struct ggml_cgraph * cgraph, bool begin);
+
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);
 

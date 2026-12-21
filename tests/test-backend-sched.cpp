@@ -889,6 +889,78 @@ static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backe
     return ok;
 }
 
+// A view that nothing reads, at an offset into a node that another node of the split reads.
+// ggml-alloc keeps the memory of the viewed node to the end, so the view can be read after the graph is computed.
+static test_result test_view_kept_to_end(ggml_backend_t backend, ggml_backend_t cpu, int64_t tensor_len, bool output) {
+    const std::vector<ggml_backend_t> backends = { backend, cpu };
+
+    const size_t graph_size = 16;
+
+    backend_consts consts(backends, tensor_len);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, /*use_device_host_buft =*/ false);
+
+    ggml_init_params params_input = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_input(ggml_init(params_input));
+
+    ggml_tensor * in = ggml_new_tensor_1d(ctx_input.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(in, "in");
+    ggml_set_input(in);
+
+    ggml_backend_buffer_ptr buf_input(ggml_backend_alloc_ctx_tensors(ctx_input.get(), backend));
+    GGML_ASSERT(buf_input != nullptr);
+
+    // all values differ, so that a view read at a wrong offset shows
+    std::vector<float> data(tensor_len);
+    for (int64_t i = 0; i < tensor_len; i++) {
+        data[i] = float(i);
+    }
+    ggml_backend_tensor_set(in, data.data(), 0, ggml_nbytes(in));
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    ggml_tensor * a = g.add(ggml_add(ctx_compute.get(), in, consts.one[0]), 0);
+    ggml_set_name(a, "a");
+
+    ggml_tensor * b = g.add(ggml_add(ctx_compute.get(), a, consts.one[0]), 0);
+    ggml_set_name(b, "b");
+
+    const int64_t half = tensor_len/2;
+    ggml_tensor * v = g.add(ggml_view_1d(ctx_compute.get(), a, half, half*sizeof(float)), 0);
+    ggml_set_name(v, "v");
+    if (output) {
+        ggml_set_output(v);
+    }
+
+    const test_result ok = run_and_check(sched.get(), g, backends, {}, tensor_len);
+    if (ok != TEST_OK) {
+        return ok;
+    }
+    if (v->buffer == nullptr || v->data == nullptr) {
+        return fail("v has no memory after the graph is computed");
+    }
+
+    ggml_backend_tensor_get(v, data.data(), 0, ggml_nbytes(v));
+    for (int64_t i = 0; i < half; i++) {
+        if (data[i] != float(half + i + 1)) {
+            return fail("v[%" PRId64 "] = %f, expected %f", i, data[i], float(half + i + 1));
+        }
+    }
+
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -999,6 +1071,15 @@ int main(int argc, char ** argv) {
 
             log_maybe("\n");
         }
+
+        for (bool output : { false, true }) {
+            for (int tensor_len : { 2, 4096 }) {
+                case_begin("test_view_kept_to_end                 %-8s output = %d, tensor_len = %4d", name_backend, output, tensor_len);
+                case_end(test_view_kept_to_end(backend, cpu, tensor_len, output));
+            }
+        }
+
+        log_maybe("\n");
     }
 
     // Test cases for all present backend subsets

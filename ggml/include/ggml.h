@@ -498,6 +498,7 @@ extern "C" {
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
         GGML_TENSOR_FLAG_SPLIT_OUTPUT = 32, // ...is an output of its split: a later split reads it (set by ggml_backend_sched for the backends that read it)
+        GGML_TENSOR_FLAG_SKIP_ALLOC   = 64, // ...gets no memory from ggml-alloc: its backend computes it in memory of its own (set as the backend optimizes a split, cleared by ggml_backend_sched when it splits the graph again)
     };
 
     enum ggml_tri_type {
