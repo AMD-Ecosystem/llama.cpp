@@ -303,7 +303,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_tiles_q4_0_rdna35(
         const char * __restrict__ x, const int kbx0, const int i_max, const int stride,
         int (&qs_cache)[ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8)/
                        (ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8)/ggml_cuda_get_physical_warp_size())],
-        float (&d_cache)[4]) {
+        half (&d_cache)[4]) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
     constexpr int nwarps    = nthreads / warp_size;
@@ -347,7 +347,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q4_0_rdna35(
         int * __restrict__ x_tile,
         const int (&qs_cache)[ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8)/
                               (ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8)/ggml_cuda_get_physical_warp_size())],
-        const float (&d_cache)[4]) {
+        const half (&d_cache)[4]) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
     constexpr int nwarps      = nthreads / warp_size;
@@ -376,7 +376,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q4_0_rdna35(
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * scale_rows_per_warp) {
         const int i = i0 + threadIdx.y * scale_rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-        x_df[i*sram_stride + kbxd] = d_cache[d_idx++];
+        x_df[i*sram_stride + kbxd] = __half2float(d_cache[d_idx++]);
     }
 }
 #endif // defined(GGML_USE_HIP) && defined(RDNA3_5)
@@ -678,7 +678,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_tiles_q8_0_rdna35(
         const char * __restrict__ x, const int kbx0, const int i_max, const int stride,
         int (&qs_cache)[2 * ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8)/
                        (ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8)/ggml_cuda_get_physical_warp_size())],
-        float (&d_cache)[4]) {
+        half (&d_cache)[4]) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
     constexpr int nwarps    = nthreads / warp_size;
@@ -724,7 +724,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q8_0_rdna35(
         int * __restrict__ x_tile,
         const int (&qs_cache)[2 * ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8)/
                               (ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8)/ggml_cuda_get_physical_warp_size())],
-        const float (&d_cache)[4]) {
+        const half (&d_cache)[4]) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
     constexpr int nwarps      = nthreads / warp_size;
@@ -750,7 +750,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q8_0_rdna35(
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * scale_rows_per_warp) {
         const int i = i0 + threadIdx.y * scale_rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-        x_df[i*sram_stride + kbxd] = d_cache[d_idx++];
+        x_df[i*sram_stride + kbxd] = __half2float(d_cache[d_idx++]);
     }
 }
 #endif // defined(GGML_USE_HIP) && defined(RDNA3_5)
@@ -1523,21 +1523,26 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 
+#if defined(RDNA3_5)
+    if constexpr (!(GGML_CUDA_MMQ_Q6_K_SCALE_REUSE && J == 64))
+#endif
+    {
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nwarps*warp_size) {
-        int i = (i0 + threadIdx.y*warp_size + threadIdx.x) % I;
+        for (int i0 = 0; i0 < I; i0 += nwarps*warp_size) {
+            int i = (i0 + threadIdx.y*warp_size + threadIdx.x) % I;
 
-        if (fallback) {
-            i = min(i, i_max);
-        }
+            if (fallback) {
+                i = min(i, i_max);
+            }
 
-        const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, has_fusion>(x, x_gate, kbx0, i, stride);
+            const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, has_fusion>(x, x_gate, kbx0, i, stride);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_df[i*sram_stride]                     = bxi->d;
+            x_df[i*sram_stride]                     = bxi->d;
 #else
-        x_df[i*(MMQ_TILE_NE_K/QI6_K) + i/QI6_K] = bxi->d;
+            x_df[i*(MMQ_TILE_NE_K/QI6_K) + i/QI6_K] = bxi->d;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
     }
 
     constexpr int rows_per_warp = warp_size / 4;
@@ -1552,7 +1557,19 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, has_fusion>(x, x_gate, kbx0, i, stride) + (threadIdx.x % (MMQ_TILE_NE_K/8)) / 4;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_sc[i*sram_stride + threadIdx.x%4] = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
+#if defined(RDNA3_5)
+        if constexpr (GGML_CUDA_MMQ_Q6_K_SCALE_REUSE && J == 64) {
+            // The FP16 block scale times an int8 subscale is exact in FP32.
+            const int scales = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                ((float *) x_sc)[i*sram_stride + 4*(threadIdx.x%4) + l] = (int8_t) (scales >> (8*l)) * (float) bxi->d;
+            }
+        } else
+#endif
+        {
+            x_sc[i*sram_stride + threadIdx.x%4] = get_int_b2(bxi->scales, threadIdx.x % (MMQ_TILE_NE_K/8));
+        }
 #else
         x_sc[i*(MMQ_TILE_NE_K/8) + i/8 + threadIdx.x%(MMQ_TILE_NE_K/8)] = get_int_b2(bxi->scales, threadIdx.x%(QI6_K/8));
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)

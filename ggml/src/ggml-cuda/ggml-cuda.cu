@@ -31,6 +31,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fattn-vision.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
@@ -39,6 +40,7 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/mmdq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -2031,7 +2033,7 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
 };
 
 template<ggml_type compute_type>
-static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const ggml_tensor * dst_clamp = nullptr, const ggml_tensor * src1_clamp = nullptr, const ggml_tensor * src1_glu = nullptr, const ggml_cuda_cublas_16bit_fusion * fusion = nullptr) {
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
@@ -2042,6 +2044,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int64_t ldc = nb1 / sizeof(float);
+
     const int64_t ne_dst = ggml_nelements(dst);
     cudaStream_t main_stream = ctx.stream();
     cublasHandle_t cublas_h = ctx.cublas_handle();
@@ -2058,7 +2061,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     int64_t s12 = nb12 / src1_ts;
     int64_t s13 = nb13 / src1_ts;
 
-    float * dst_ddf = (float *) dst->data;
+    float * dst_ddf = (float *) (fusion && fusion->dst_residual ? fusion->dst_residual->data : fusion && fusion->dst_bias ? fusion->dst_bias->data : dst_clamp ? dst_clamp->data : dst->data);
 
     const cuda_t * src0_ptr = nullptr;
     const cuda_t * src1_ptr = nullptr;
@@ -2069,8 +2072,26 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
+    // The temporary operands are rows too: pad their stride like the one of a float weight.
+    const ggml_cuda_row_pad_params & row_pad = ggml_cuda_info().devices[ctx.device].row_pad;
+    const auto padded_stride = [&row_pad](const int64_t stride) {
+        const bool aliases = row_pad.pad > 0 && row_pad.pad % (2*sizeof(cuda_t)) == 0 && (stride*sizeof(cuda_t)) % row_pad.alias_stride == 0;
+        return aliases ? stride + (int64_t) (row_pad.pad/sizeof(cuda_t)) : stride;
+    };
+
+    const int64_t s01_padded = padded_stride(ne00);
+    const int64_t nrows0     = ne01*ne02*ne03;
+
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
+    } else if (s01_padded != ne00 && ggml_is_contiguous(src0) &&
+            ggml_cuda_can_dequantize_rows_padded(src0->type, ne00, nrows0)) {
+        ggml_cuda_dequantize_rows_padded(src0->type, src0->data, src0_alloc.alloc(s01_padded*nrows0), ne00, nrows0, s01_padded, main_stream);
+        s01 = s01_padded;
+        s02 = ne01*s01;
+        s03 = ne02*s02;
+        is_src0_cont_2 = true;
+        src0_ptr = src0_alloc.get();
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
@@ -2094,15 +2115,42 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_ptr = src0_alloc.get();
     }
 
-    if (src1->type == compute_type) {
+    // A single matrix of activations is converted straight into padded rows, unless its producer is fused.
+    const int64_t s11_padded = padded_stride(ne10);
+
+    if (fusion && fusion->src1) {
+        GGML_ASSERT(compute_type != GGML_TYPE_F32 && ggml_is_contiguous(src1));
+        src1_ptr = (const cuda_t *) fusion->src1;
+        s11 = ne10;
+        s12 = ne11*s11;
+        s13 = ne12*s12;
+    } else if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
+    } else if (ggml_is_quantized(src0->type) && ne11 > 1 && ne12 == 1 && ne13 == 1 && s11_padded != ne10 &&
+            !src1_clamp && !src1_glu && ggml_cuda_can_convert_rows_padded(src1->type, src1->data, ne10, s11, s11_padded)) {
+        ggml_cuda_convert_rows_padded(src1->data, src1_alloc.alloc(s11_padded*ne11), ne10, ne11, s11, s11_padded, main_stream);
+        s11 = s11_padded;
+        is_src1_cont_2 = true;
+        src1_ptr = src1_alloc.get();
     } else {
         src1_alloc.alloc(ggml_nelements(src1));
 
         if (ggml_is_contiguously_allocated(src1)) {
             const auto convert_func = traits::convert(src1->type);
             GGML_ASSERT(convert_func != nullptr);
-            convert_func(src1->data, src1_alloc.get(), ggml_nelements(src1), main_stream);
+            if constexpr (compute_type == GGML_TYPE_F16 || compute_type == GGML_TYPE_BF16) {
+                if (src1_clamp) {
+                    ggml_cuda_convert_clamp_from_f32((const float *) src1_clamp->src[0]->data, src1_alloc.get(),
+                        ggml_nelements(src1), ggml_get_op_params_f32(src1_clamp, 0), ggml_get_op_params_f32(src1_clamp, 1), main_stream);
+                } else if (src1_glu) {
+                    ggml_cuda_glu_to_16bit((const float *) src1_glu->src[0]->data, (const float *) src1_glu->src[1]->data,
+                        src1_alloc.get(), ggml_nelements(src1), ggml_get_glu_op(src1_glu), main_stream);
+                } else {
+                    convert_func(src1->data, src1_alloc.get(), ggml_nelements(src1), main_stream);
+                }
+            } else {
+                convert_func(src1->data, src1_alloc.get(), ggml_nelements(src1), main_stream);
+            }
             const size_t src1_bs = ggml_blck_size(src1->type);
             s11 *= src1_bs;
             s12 *= src1_bs;
@@ -2139,7 +2187,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4_M(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
     }
 
-    if (prefer_f32_output) {
+    if (fusion && fusion->dst) {
+        GGML_ASSERT(compute_type != GGML_TYPE_F32 && !prefer_f32_output && !dst_clamp && !fusion->dst_bias);
+        dst_ptr = (char *) fusion->dst;
+        nbd2 /= sizeof(float) / sizeof(cuda_t);
+        nbd3 /= sizeof(float) / sizeof(cuda_t);
+    } else if (prefer_f32_output) {
         dst_ptr = (char *) dst_ddf;
         cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
         cu_data_type = batched_mul_mat_traits<GGML_TYPE_F32>::data_type;
@@ -2237,10 +2290,32 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
-    // Convert output back to F32 if needed
-    if (cu_data_type != CUDA_R_32F) {
-        const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
-        to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
+    // Convert output back to F32 if needed.
+    if constexpr (compute_type != GGML_TYPE_F32) {
+        if (cu_data_type != CUDA_R_32F && !(fusion && fusion->dst)) {
+            if (fusion && fusion->dst_bias) {
+                GGML_ASSERT(!dst_clamp);
+                ggml_cuda_convert_bias_to_f32(dst_temp.get(), (const float *) fusion->dst_bias->src[1]->data,
+                    dst_ddf, dst->ne[0], ggml_nrows(dst), main_stream,
+                    fusion->dst_residual ? (const float *) fusion->dst_residual->src[fusion->dst_residual->src[0] == fusion->dst_bias ? 1 : 0]->data : nullptr);
+            } else if (dst_clamp) {
+                ggml_cuda_convert_clamp_to_f32(dst_temp.get(), dst_ddf, ne_dst,
+                    ggml_get_op_params_f32(dst_clamp, 0), ggml_get_op_params_f32(dst_clamp, 1), main_stream);
+            } else {
+                const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
+                to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
+            }
+        }
+    }
+}
+
+void ggml_cuda_mul_mat_cublas_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const ggml_tensor * dst_clamp, const ggml_tensor * src1_clamp,
+        const ggml_tensor * src1_glu, const ggml_cuda_cublas_16bit_fusion * fusion) {
+    if (src0->type == GGML_TYPE_BF16) {
+        ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst, dst_clamp, src1_clamp, src1_glu, fusion);
+    } else {
+        ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst, dst_clamp, src1_clamp, src1_glu, fusion);
     }
 }
 
@@ -2403,6 +2478,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
+    if (ggml_cuda_should_use_mmdq(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_dq(ctx, src0, src1, dst);
+        return false;
+    }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
@@ -2440,6 +2519,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     }
 
     if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
+        return false;
+    }
+
+    if (ggml_cuda_should_use_mmdq_id(src0, src1, dst->src[2], dst, cc)) {
         return false;
     }
 
@@ -2503,6 +2586,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return false;
         }
 
+        if (ggml_cuda_should_use_mmdq_id(src0, src1, ids, dst, cc)) {
+            ggml_cuda_mul_mat_id_dq(ctx, src0, src1, ids, dst);
+            return false;
+        }
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
@@ -3446,6 +3533,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
+            ggml_cuda_flash_attn_ext_prefill_prepare(*cuda_ctx, cgraph);
             [[maybe_unused]] int prev_i = 0;
 
             if (stream_ctx.concurrent_events.size() > 0) {
@@ -3623,6 +3711,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
         }
+
+        ggml_cuda_mmdq_src1_release(*cuda_ctx);
+        ggml_cuda_flash_attn_ext_prefill_release(*cuda_ctx);
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
