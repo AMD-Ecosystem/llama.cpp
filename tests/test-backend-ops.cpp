@@ -11013,6 +11013,49 @@ struct test_rdna_prefill_large_logits : public test_rdna_prefill_attention {
     }
 };
 
+// Finite Q*scale in (45404, 65504] must stay finite when converted to FP16 (must not pre-multiply by log2(e)).
+struct test_rdna_prefill_large_q : public test_case {
+    const int d;
+    const bool masked;
+    test_rdna_prefill_large_q(int d, bool masked) : d(d), masked(masked) {}
+    std::string vars() override { return VARS_TO_STR2(d, masked); }
+    std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_LARGE_Q"; }
+    double max_nmse_err() override { return 1e-3; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, 64, 1, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d, 16, 1, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d, 16, 1, 1);
+        ggml_tensor * m = masked ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 16, 64, 1, 1) : nullptr;
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        if (m) {
+            ggml_set_name(m, "m");
+        }
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, /*scale=*/1.0f, 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> vals(ggml_nelements(t), 50000.0f);
+                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(float));
+            } else if (strcmp(t->name, "k") == 0) {
+                std::vector<ggml_fp16_t> vals(ggml_nelements(t), ggml_fp32_to_fp16(1.0f / 65536.0f));
+                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(vals[0]));
+            } else if (strcmp(t->name, "v") == 0) {
+                std::vector<ggml_fp16_t> vals(ggml_nelements(t), ggml_fp32_to_fp16(1.0f));
+                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(vals[0]));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> vals(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
+                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(vals[0]));
+            }
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -12940,6 +12983,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // Large finite D256 partial scores must stay finite through FP32 score exchange.
     test_cases.emplace_back(new test_rdna_prefill_large_logits(0));
     test_cases.emplace_back(new test_rdna_prefill_large_logits(1));
+    // Finite Q*scale in (45404, 65504] must stay finite in both masked prefill and unmasked vision kernels.
+    test_cases.emplace_back(new test_rdna_prefill_large_q(64,  true));
+    test_cases.emplace_back(new test_rdna_prefill_large_q(64,  false));
+    test_cases.emplace_back(new test_rdna_prefill_large_q(256, true));
     // Otherwise eligible D128 prefill with nonconstant indexed bias must fall back to the bias-aware kernel.
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4, 256, 64, 1, 17, false, false, GGML_TYPE_F16, 0.0f, false, true, 0));
 
