@@ -85,6 +85,12 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // Fewest pools a graph scores: more than the indexer keeps, so the top-k always takes a part of a row and the
+    // graph has one shape at every context length.
+    uint32_t get_kpool_n_min() const {
+        return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool + 1 : 0;
+    }
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 

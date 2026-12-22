@@ -1249,6 +1249,10 @@ extern "C" {
     // compiles the graphs it runs compiles them now
     LLAMA_API void llama_reserve(struct llama_context * ctx);
 
+    // Take input embeddings on the device of the first layer (as multimodal embeddings come) from now on, and reserve
+    // the graphs for it now (llama_reserve) rather than at the first such batch
+    LLAMA_API void llama_set_embeddings_input_dev(struct llama_context * ctx);
+
     //
     // backend sampling API [EXPERIMENTAL]
     // note: use only if the llama_context was created with at least one llama_sampler_seq_config

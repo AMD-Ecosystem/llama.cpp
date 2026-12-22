@@ -1447,6 +1447,19 @@ bool llama_memory_recurrent_context::apply() {
 
     mem->find_slot(ubatches[i_next]);
 
+    // zero the cleared state here instead of in the graph: a new sequence then reads its state in place, and its
+    // first step has the same graph as the next ones
+    if (mem->rs_z >= 0) {
+        for (const auto * states : { &mem->r_l, &mem->s_l, &mem->p_l, &mem->spk_l, &mem->spv_l, &mem->spgb_l }) {
+            for (ggml_tensor * t : *states) {
+                if (t != nullptr) {
+                    ggml_backend_tensor_memset(t, 0, (size_t) mem->rs_z*t->nb[1], t->nb[1]);
+                }
+            }
+        }
+        mem->rs_z = -1;
+    }
+
     return true;
 }
 

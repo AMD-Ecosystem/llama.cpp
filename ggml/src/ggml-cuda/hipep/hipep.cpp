@@ -514,7 +514,14 @@ static bool hipep_run_compiled(hipep_state * s, hipep_segment & segment, void * 
     if (segment.code == nullptr && !segment.failed) {
         const hipep_backend_split_desc desc   = segment.tensors.desc();
         int                            status = HIPEP_BACKEND_STATUS_NOT_COMPILED;
+        const auto                     found  = std::chrono::steady_clock::now();
         segment.code                          = hipep_backend_find(s->sdk, &desc, &status);
+        const double find_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - found).count();
+        if (segment.code != nullptr && find_seconds > 0.05) {
+            // a split no reserved graph had, loaded from the cache at its first run
+            fprintf(stderr, "ggml-hip/hip-ep: device %d: a split of %zu tensors (%d nodes) loaded at its first run in %.1f s\n",
+                    s->device, desc.n_tensors, segment.end - segment.begin, find_seconds);
+        }
         if (segment.code == nullptr && status == HIPEP_BACKEND_STATUS_NOT_COMPILED && !segment.asked) {
             // a split of a shape no reserved graph had: say so, as compiling it takes seconds
             fprintf(stderr, "ggml-hip/hip-ep: device %d: compiling a split of %zu tensors%s ...\n", s->device,
