@@ -29,6 +29,8 @@ enum mtmd_flash_attn_type {
 struct mtmd_subctx_params {
     enum mtmd_flash_attn_type flash_attn_type;
     bool warmup;
+    // the warmup ends its graph reservation: a backend prepares the code of the graphs while the model loads, not at the first encode
+    bool prepare;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -225,6 +227,7 @@ struct mtmd_subcontext {
 
     int max_nodes = 8192;
     mtmd_flash_attn_type flash_attn_type = MTMD_FLASH_ATTN_TYPE_AUTO;
+    bool prepare = true;
     bool is_allocated = false;
 
     bool debug_output_embeddings = false;
