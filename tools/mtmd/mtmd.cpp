@@ -981,11 +981,19 @@ struct mtmd_context {
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
             /* warmup            */ ctx_params.warmup,
+            /* prepare           */ true,
         };
+        // beside a vision encoder, the audio encoder runs only for audio input: its code is prepared at its first encode.
+        // its warmup comes first, so the reservation of the vision encoder replaces its graphs
+        if (models.a && models.v) {
+            mtmd_subctx_params a_params = sctx_params;
+            a_params.prepare = false;
+            ctx_a = std::make_unique<mtmd_subcontext>(*models.a, *backends, a_params);
+        }
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
         }
-        if (models.a) {
+        if (models.a && !models.v) {
             ctx_a = std::make_unique<mtmd_subcontext>(*models.a, *backends, sctx_params);
         }
         if (models.gen_a) {

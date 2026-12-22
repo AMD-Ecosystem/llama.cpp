@@ -197,7 +197,8 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         model(model),
         backends(backends),
         max_nodes(model.max_nodes),
-        flash_attn_type(params.flash_attn_type) {
+        flash_attn_type(params.flash_attn_type),
+        prepare(params.prepare) {
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
     }
@@ -265,7 +266,9 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
 
     // the graphs reserved below are the encoder's: a backend that prepares code for reserved graphs does so at
     // ggml_backend_sched_end_reservation, while the model loads, not when the first image is encoded
-    ggml_backend_sched_begin_reservation(backends.sched.get());
+    if (prepare) {
+        ggml_backend_sched_begin_reservation(backends.sched.get());
+    }
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
         // try to enable flash attention to see if it's supported
@@ -299,7 +302,9 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
 
     is_allocated = true; // mark buffers as allocated
 
-    ggml_backend_sched_end_reservation(backends.sched.get());
+    if (prepare) {
+        ggml_backend_sched_end_reservation(backends.sched.get());
+    }
 
     LOG_INF("%s: flash attention is %s\n", __func__,
         (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) ? "enabled" : "disabled");
