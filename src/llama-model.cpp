@@ -411,6 +411,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_kolibri1(params);
         case LLM_ARCH_DOMYN_EDGE:
             return new llama_model_domyn_edge(params);
+        case LLM_ARCH_LLAMA_AIE:
+            return new llama_model_llama_aie(params);
         default:
             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
     }
@@ -3054,6 +3056,27 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             {
                 res = nullptr;
             } break;
+        case LLM_ARCH_LLAMA_AIE:
+            {
+                // VART keeps the real K/V in DDR: a cache without layers only tracks positions and sequences
+                res = new llama_kv_cache(
+                        *this,
+                        params.no_alloc,
+                        hparams,
+                        params.type_k,
+                        params.type_v,
+                        !cparams.flash_attn,
+                        cparams.offload_kqv,
+                        cparams.kv_unified,
+                        cparams.n_ctx_seq,
+                        cparams.n_seq_max,
+                        hparams.n_swa,
+                        hparams.swa_type,
+                        nullptr,
+                        [](int32_t) { return false; },
+                        nullptr,
+                        nullptr);
+            } break;
         case LLM_ARCH_MINIMAX_M3:
             {
                 // only sparse (MSA) layers carry an indexer key cache
@@ -3812,6 +3835,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_KOKORO:
+        case LLM_ARCH_LLAMA_AIE: // RoPE runs inside model.rai
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values

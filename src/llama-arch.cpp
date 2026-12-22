@@ -192,6 +192,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_INKLING2,         "inkling2"         },
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
+    { LLM_ARCH_LLAMA_AIE,        "llama-aie"        },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -305,6 +306,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_MUDD_FEED_FORWARD_LENGTH,          "%s.mudd.feed_forward_length"          },
     { LLM_KV_MUDD_TAP_COUNT,                    "%s.mudd.tap_count"                    },
     { LLM_KV_MUDD_TAP_INDICES,                  "%s.mudd.tap_indices"                  },
+    { LLM_KV_RAI_PATH,                          "%s.rai_path"                          },
 
     { LLM_KV_ATTENTION_HEAD_COUNT,                   "%s.attention.head_count"                   },
     { LLM_KV_ATTENTION_HEAD_COUNT_KV,                "%s.attention.head_count_kv"                },
@@ -1579,6 +1581,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
         case LLM_ARCH_LIMITE:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_LLAMA_AIE:
             return false;
         default:
             return true;
@@ -1633,6 +1636,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_QWEN3TTS:
         case LLM_ARCH_LIMITE:
+        case LLM_ARCH_LLAMA_AIE: // no ggml weights, the model runs in VART
             return false;
         default:
             return true;
@@ -1662,6 +1666,7 @@ bool llama_arch_supports_save(llm_arch arch) {
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
         case LLM_ARCH_VLLM_DECISION2:
+        case LLM_ARCH_LLAMA_AIE: // the weights are in the external model.rai
             return false;
         default:
             return true;
