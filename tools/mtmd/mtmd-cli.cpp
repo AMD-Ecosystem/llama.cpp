@@ -188,6 +188,8 @@ struct mtmd_cli_context {
             LOG_ERR("Failed to load vision model from %s\n", mmproj_path);
             exit(1);
         }
+        // reserve the graphs of image embeddings now, not in the time to the first token
+        llama_set_embeddings_input_dev(lctx);
 
         video_ffmpeg_bin_dir = params.video_ffmpeg_bin_dir;
         init_opt.video_params.fps_target = params.video_fps;

@@ -1086,6 +1086,15 @@ void llama_context::sched_reserve() {
         borrow_need = moe_cache_borrow_reserve(mctx.get());
     }
 
+    // a recurrent model of one sequence runs the steps reserved with graph_reserve_fresh, which read the states in
+    // place; the worst case graphs gather them instead and are reserved only for their memory: the fresh steps are
+    // reserved again after them, in a reservation of their own, which is the one the backends prepare
+    bool fresh_only = memory && n_seqs == 1 && !cparams.training && !model.no_alloc() &&
+                      (llm_arch_is_recurrent(model.arch) || llm_arch_is_hybrid(model.arch));
+    for (llama_seq_id s = 0; fresh_only && s < (llama_seq_id) cparams.n_seq_max; ++s) {
+        fresh_only = memory->seq_pos_max(s) < 0;
+    }
+
     // reserve worst-case graph
     int n_splits_pp        = -1;
     int n_nodes_pp         = -1;
@@ -1170,24 +1179,10 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: failed to reserve the speculative step graph\n", __func__);
             }
         }
-        // the same steps at the start of the context: a graph whose structure depends on how much of the cache a
-        // step attends (a sparse attention's top-k of min(blocks, budget) keeps whole rows while the blocks are
-        // fewer) is another graph there than at the worst case, which a backend that compiles the graphs it runs
-        // would otherwise compile at its first run
-        if (memory && n_seqs == 1) {
-            if (!graph_reserve_fresh(n_tokens, n_outputs_pp) || !graph_reserve_fresh(1, 1) ||
-                (cparams.n_rs_seq >= 2 &&
-                 !graph_reserve_fresh(std::min(cparams.n_rs_seq, n_tokens), std::min(cparams.n_rs_seq, n_tokens)))) {
-                LLAMA_LOG_WARN("%s: failed to reserve the graphs of steps at the start of the context\n", __func__);
-            }
-        }
         // a prompt's chunk of embeddings (a multimodal prompt's image, no logits), whose graph differs from the
         // token steps' where the token embeddings are looked up on the device
-        // (at the start of the context too, as the token steps)
-        if (n_seqs == 1 &&
-            (!graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd) ||
-             (memory && !graph_reserve_fresh(n_tokens, 0, reserve_input::embd)))) {
-            LLAMA_LOG_WARN("%s: failed to reserve the graphs of a chunk of embeddings\n", __func__);
+        if (n_seqs == 1 && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd)) {
+            LLAMA_LOG_WARN("%s: failed to reserve the graph of a chunk of embeddings\n", __func__);
         }
         if (supports_embd_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::embd_rows)) {
             LLAMA_LOG_WARN("%s: failed to reserve the embd row graph\n", __func__);
@@ -1195,11 +1190,52 @@ void llama_context::sched_reserve() {
         if (supports_state_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::state_rows)) {
             LLAMA_LOG_WARN("%s: failed to reserve the state row graph\n", __func__);
         }
-        if (memory && n_seqs == 1 &&
-            ((supports_embd_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::embd_rows)) ||
-             (supports_state_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::state_rows)))) {
+    }
+
+    // the same steps at the start of the context: a graph whose structure depends on how much of the cache a step
+    // attends (a sparse attention's top-k of min(blocks, budget) keeps whole rows while the blocks are fewer) is
+    // another graph there than at the worst case, which a backend that compiles the graphs it runs would otherwise
+    // compile at its first run
+    const auto reserve_fresh = [&]() {
+        if (cparams.training || model.no_alloc() || !memory || n_seqs != 1) {
+            return;
+        }
+        if (!graph_reserve_fresh(n_tokens, n_outputs_pp) || !graph_reserve_fresh(1, 1) ||
+            (cparams.n_rs_seq >= 2 &&
+             !graph_reserve_fresh(std::min(cparams.n_rs_seq, n_tokens), std::min(cparams.n_rs_seq, n_tokens)))) {
+            LLAMA_LOG_WARN("%s: failed to reserve the graphs of steps at the start of the context\n", __func__);
+        }
+        if (!graph_reserve_fresh(n_tokens, 0, reserve_input::embd)) {
+            LLAMA_LOG_WARN("%s: failed to reserve the graph of a chunk of embeddings at the start of the context\n", __func__);
+        }
+        // the steps after the first: recurrent states are then read in place, which is another graph
+        const bool recurrent = llm_arch_is_recurrent(model.arch) || llm_arch_is_hybrid(model.arch);
+        if (recurrent &&
+            (!graph_reserve_fresh(n_tokens, n_outputs_pp, reserve_input::tokens, 1) ||
+             !graph_reserve_fresh(1, 1, reserve_input::tokens, 1) ||
+             !graph_reserve_fresh(n_tokens, 0, reserve_input::embd, 1))) {
+            LLAMA_LOG_WARN("%s: failed to reserve the graphs of the steps after the first\n", __func__);
+        }
+        // the same steps once the cache holds as many cells as a sparse attention selects: the selection then has a
+        // fixed size, which is another graph than at the start. Each step is reserved where it first fills the cache
+        // to the selection.
+        const uint32_t n_sel = model.hparams.indexer_top_k;
+        if (recurrent && n_sel > 0 && n_sel <= cparams.n_ctx) {
+            const uint32_t n_past_batch = n_sel > n_tokens ? n_sel - n_tokens : 0;
+            if ((n_past_batch > 0 &&
+                 (!graph_reserve_fresh(n_tokens, n_outputs_pp, reserve_input::tokens, n_past_batch) ||
+                  !graph_reserve_fresh(n_tokens, 0, reserve_input::embd, n_past_batch))) ||
+                !graph_reserve_fresh(1, 1, reserve_input::tokens, n_sel - 1)) {
+                LLAMA_LOG_WARN("%s: failed to reserve the graphs of the steps past the sparse attention's selection\n", __func__);
+            }
+        }
+        if ((supports_embd_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::embd_rows)) ||
+            (supports_state_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::state_rows))) {
             LLAMA_LOG_WARN("%s: failed to reserve the draft row graphs at the start of the context\n", __func__);
         }
+    };
+    if (!fresh_only) {
+        reserve_fresh();
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -1222,6 +1258,11 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+    }
+
+    if (fresh_only) {
+        ggml_backend_sched_begin_reservation(sched.get());
+        reserve_fresh();
     }
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -3518,7 +3559,7 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
-bool llama_context::graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input) {
+bool llama_context::graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input, uint32_t n_past) {
     // the cells an empty memory module gives a step of n_tokens tokens of sequence 0 (its last n_outputs output),
     // taken and given back: only an empty memory module (a context being made) has them to give
     for (llama_seq_id s = 0; s < (llama_seq_id) cparams.n_seq_max; ++s) {
@@ -3526,22 +3567,43 @@ bool llama_context::graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, r
             return true;
         }
     }
-    llama_batch_ext        batch(this);
-    std::vector<llama_pos> pos(model.hparams.n_pos_per_embd());
-    for (uint32_t i = 0; i < n_tokens; ++i) {
-        const int32_t idx = batch.add_token(0);
-        std::fill(pos.begin(), pos.end(), (llama_pos) i);
-        if (idx < 0 || !batch.set_token_id(idx, 0) || !batch.set_token_pos(idx, pos.data()) ||
-            !batch.set_output(idx, i + n_outputs >= n_tokens)) {
+    // a step of n tokens of sequence 0 from position p0, its last n_out output, with its cells taken
+    // all: take the cells of every ubatch, not only of the first
+    const auto take_step = [&](uint32_t n, uint32_t n_out, llama_pos p0, bool all) -> llama_memory_context_ptr {
+        llama_batch_ext        batch(this);
+        std::vector<llama_pos> pos(model.hparams.n_pos_per_embd());
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t idx = batch.add_token(0);
+            std::fill(pos.begin(), pos.end(), p0 + (llama_pos) i);
+            if (idx < 0 || !batch.set_token_id(idx, 0) || !batch.set_token_pos(idx, pos.data()) ||
+                !batch.set_output(idx, i + n_out >= n)) {
+                return nullptr;
+            }
+        }
+        llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+        if (!balloc.init(batch, model.vocab, false)) {
+            return nullptr;
+        }
+        auto mctx = memory->init_batch(balloc, cparams.n_ubatch, false);
+        if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+            return nullptr;
+        }
+        do {
+            if (!mctx->apply()) {
+                return nullptr;
+            }
+        } while (all && mctx->next());
+        return mctx;
+    };
+    // the past tokens take the cells first, so the step finds its states in them (a batch holds n_batch tokens)
+    for (uint32_t p = 0; p < n_past; p += cparams.n_batch) {
+        if (!take_step(std::min(cparams.n_batch, n_past - p), 1, (llama_pos) p, true)) {
+            memory->clear(false);
             return false;
         }
     }
-    llama_batch_allocr fresh(model.hparams.n_pos_per_embd());
-    if (!fresh.init(batch, model.vocab, false)) {
-        return false;
-    }
-    const auto mctx = memory->init_batch(fresh, cparams.n_ubatch, false);
-    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || !mctx->apply()) {
+    const auto mctx = take_step(n_tokens, n_outputs, (llama_pos) n_past, false);
+    if (!mctx) {
         memory->clear(false);
         return false;
     }
@@ -5424,6 +5486,24 @@ void llama_context::reserve_now() {
 
 void llama_reserve(llama_context * ctx) {
     ctx->reserve_now();
+}
+
+void llama_context::set_embeddings_input_dev() {
+    if (cparams.embeddings_input_dev || model.hparams.n_layer() == 0) {
+        return;
+    }
+    // same rule as llama_batch_ext::has_device_embd
+    auto * dev = model.dev_layer(0);
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META ||
+            ggml_backend_dev_buffer_type(dev) == ggml_backend_cpu_buffer_type()) {
+        return;
+    }
+    cparams.embeddings_input_dev = true;
+    reserve_now();
+}
+
+void llama_set_embeddings_input_dev(llama_context * ctx) {
+    ctx->set_embeddings_input_dev();
 }
 
 struct ggml_cgraph * llama_graph_reserve(

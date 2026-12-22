@@ -303,10 +303,14 @@ public:
         reserve_input input = reserve_input::tokens);
 
     // reserve the graph of a step of n_tokens tokens at the start of an empty context
-    bool graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input = reserve_input::tokens);
+    // n_past > 0: the step after n_past tokens instead, where recurrent states are read in place
+    bool graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, reserve_input input = reserve_input::tokens, uint32_t n_past = 0);
 
     // reserve the graphs again, now, and say the reservation is complete (llama_reserve)
     void reserve_now();
+
+    // take input embeddings on the device of the first layer, and reserve now (llama_set_embeddings_input_dev)
+    void set_embeddings_input_dev();
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 

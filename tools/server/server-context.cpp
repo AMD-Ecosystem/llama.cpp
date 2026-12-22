@@ -1524,6 +1524,8 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+            // reserve the graphs of image embeddings now, not in the time to the first request
+            llama_set_embeddings_input_dev(ctx_tgt);
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
