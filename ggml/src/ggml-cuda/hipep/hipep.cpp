@@ -642,8 +642,19 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
             p.seconds += seconds;
         }
         if (hipep_opts().log) {
-            fprintf(stderr, "ggml-hip/hip-ep: run (%d nodes): %s%s%s\n", segment.end - segment.begin,
-                    ran ? "compiled" : "ggml-hip", why.empty() ? "" : ": ", why.c_str());
+            std::string ops;
+            if (!segment.compiled) {
+                // what the library left to ggml-hip, by operation and type
+                for (int i = segment.begin; i < segment.end; ++i) {
+                    const ggml_tensor * node = cgraph->nodes[i];
+                    if (!hipep_is_view(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+                        ops += std::string(" ") + ggml_op_desc(node) + "(" + ggml_type_name(node->type) + " " +
+                               node->name + ")";
+                    }
+                }
+            }
+            fprintf(stderr, "ggml-hip/hip-ep: run (%d nodes): %s%s%s%s\n", segment.end - segment.begin,
+                    ran ? "compiled" : "ggml-hip", why.empty() ? "" : ": ", why.c_str(), ops.c_str());
         }
     }
     return true;
