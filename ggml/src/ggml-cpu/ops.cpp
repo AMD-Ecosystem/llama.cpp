@@ -10155,6 +10155,10 @@ void ggml_compute_forward_ssm_conv(
             {
                 ggml_compute_forward_ssm_conv_t<float>(params, dst);
             } break;
+        case GGML_TYPE_F16:
+            {
+                ggml_compute_forward_ssm_conv_t<ggml_fp16_t>(params, dst);
+            } break;
         case GGML_TYPE_BF16:
             {
                 ggml_compute_forward_ssm_conv_t<ggml_bf16_t>(params, dst);

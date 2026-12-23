@@ -2951,6 +2951,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (op->type == GGML_TYPE_BF16) {
             return {false, "SSM_CONV with BF16 type is not supported"};
         }
+        if (op->src[0]->type != op->src[1]->type) {
+            return {false, "SSM_CONV with mixed input types is not supported"};
+        }
         break;
     }
     case GGML_OP_GATED_DELTA_NET: {

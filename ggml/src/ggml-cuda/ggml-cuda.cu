@@ -4312,8 +4312,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // assumes d_inner % threads == 0; d_inner is on ne[1] (time-major) or ne[0] (channels-major)
             const bool channels_major = ggml_ssm_conv_get_layout(op) == GGML_SSM_CONV_LAYOUT_CHANNELS_MAJOR;
             const int64_t d_inner = channels_major ? op->src[0]->ne[0] : op->src[0]->ne[1];
+            // Keep these widths in sync with the launch switch in ssm-conv.cu.
+            const int64_t nc = op->src[1]->ne[0];
+            const bool supported_width = nc == 2 || nc == 3 || nc == 4 || nc == 5 || nc == 7 || nc == 9 || nc == 15;
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type &&
-                op->src[1]->type == GGML_TYPE_F32 && d_inner % 128 == 0;
+                op->src[1]->type == GGML_TYPE_F32 && d_inner % 128 == 0 && supported_width;
         }
         case GGML_OP_CONT:
             return true;
