@@ -1604,7 +1604,7 @@ struct ggml_backend_cuda_context {
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
 
-    // opt-in (GGML_CUDA_MMDQ_SHARE_SRC1): f16 copy of one src1 shared by the next mmdq matmuls that read it (attention Q/K/V)
+    // GGML_CUDA_MMDQ_SHARE_SRC1 (default on on RDNA3.5): f16 copy of one src1 shared by the next mmdq matmuls that read it (attention Q/K/V)
     // Declared after pools so buf is destroyed before its owning pool on teardown.
     struct {
         const ggml_tensor * src1 = nullptr;

@@ -926,7 +926,7 @@ static bool mmdq_supported_shape(const ggml_tensor * src0, const ggml_tensor * s
 }
 
 static bool mmdq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ");
+    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ", true);
     return enabled && mmdq_supported_shape(src0, src1, dst, cc);
 }
 
@@ -935,7 +935,7 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     // below these batch sizes mmq is as fast for Q4_K; for Q6_K mmq is slower at any batch size
     static const int  min_batch_q4_K = mmdq_env_int("GGML_CUDA_MMDQ_MIN_BATCH", 64);
     static const int  min_batch_q6_K = mmdq_env_int("GGML_CUDA_MMDQ_MIN_BATCH", 32);
-    static const bool q8_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q8_0");
+    static const bool q8_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q8_0", true);
     static const int  min_batch_q8_0 = mmdq_env_int("GGML_CUDA_MMDQ_Q8_0_MIN_BATCH", 576);
 
     if (!mmdq_supported(src0, src1, dst, cc)) {
@@ -944,7 +944,7 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc) || ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1])) {
         return false;
     }
-    static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0");
+    static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0", true);
     static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32");
     const bool is_q8_0 = src0->type == GGML_TYPE_Q8_0;
     const bool is_q5_0 = src0->type == GGML_TYPE_Q5_0;
@@ -978,7 +978,7 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
 }
 
 static bool mmdq_moe_enabled() {
-    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_MOE");
+    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_MOE", true);
     return enabled;
 }
 
@@ -1093,7 +1093,7 @@ void ggml_cuda_mmdq_src1_release(ggml_backend_cuda_context & ctx) {
 }
 
 void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const int max_j) {
-    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_SHARE_SRC1");
+    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_SHARE_SRC1", true);
     if (ctx.mmdq_src1.src1 != nullptr && i > ctx.mmdq_src1.last_idx) {
         ggml_cuda_mmdq_src1_release(ctx);
     }
@@ -1131,8 +1131,8 @@ void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgrap
 }
 
 bool ggml_cuda_should_use_mmdq_glu(const ggml_tensor * glu, const ggml_tensor * down, int cc) {
-    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_GLU");
-    static const bool geglu_enabled = mmdq_env_flag("GGML_CUDA_MMDQ_GEGLU");
+    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_GLU", true);
+    static const bool geglu_enabled = mmdq_env_flag("GGML_CUDA_MMDQ_GEGLU", true);
     if (!enabled || glu->op != GGML_OP_GLU || ggml_get_op_params_i32(glu, 1) != 0) {
         return false;
     }
