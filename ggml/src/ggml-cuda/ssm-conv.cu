@@ -94,17 +94,19 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     const int stride_y  = dst_nb1 / sizeof(T);
 
     const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
-    const int     n_cols    = d_conv - 1 + split_n_t;
+    const int     valid_cols = local_n_t + d_conv - 1;
 
     extern __shared__ float smem[];
 
-    constexpr int load_cols   = d_conv - 1 + split_n_t;
+    constexpr int load_cols = d_conv - 1 + split_n_t;
     if (channels_major) {
         // channels are contiguous: each thread streams its own channel over the
         // time tile, so consecutive threads read consecutive addresses (coalesced).
 #pragma unroll
         for (int col = 0; col < load_cols; col++) {
-            smem[tid * n_cols + col] = ggml_cuda_cast<float>(x_block[tid * stride_xc + col * stride_xt]);
+            if (col < valid_cols) {
+                smem[tid * load_cols + col] = ggml_cuda_cast<float>(x_block[tid * stride_xc + col * stride_xt]);
+            }
         }
     } else {
         // time is contiguous: distribute the [channel, time] tile across threads
@@ -114,8 +116,8 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
         int col = tid % load_cols;
 #pragma unroll
         for (int idx = 0; idx < total_elems; idx += split_d_inner) {
-            if (row < (int)split_d_inner) {
-                smem[row * n_cols + col] = ggml_cuda_cast<float>(x_block[row * stride_xc + col * stride_xt]);
+            if (row < (int)split_d_inner && col < valid_cols) {
+                smem[row * load_cols + col] = ggml_cuda_cast<float>(x_block[row * stride_xc + col * stride_xt]);
             }
 
             col += split_d_inner;
@@ -142,7 +144,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
         float sumf = 0.0f;
 #pragma unroll
         for (size_t j = 0; j < d_conv; j++) {
-            sumf += smem[tid * n_cols + i + j] * w[j];
+            sumf += smem[tid * load_cols + i + j] * w[j];
         }
         sumf += b;
         y_block[i * stride_y + tid] = ggml_cuda_cast<T>(apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf);

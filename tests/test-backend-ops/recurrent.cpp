@@ -13,17 +13,20 @@ struct test_ssm_conv : public test_case {
     const std::array<int64_t, 4> ne_b;
     const bool channels_major;  // if true, ne_a is [d_inner, d_conv-1+n_t, n_s, 1]
     const bool non_cont;
+    const bool padded_weights;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne_a, ne_b, channels_major, non_cont);
+        const auto desc = VARS_TO_STR5(type, ne_a, ne_b, channels_major, non_cont);
+        return padded_weights ? desc + ",padded_weights=1" : desc;
     }
 
     test_ssm_conv(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 10, 10, 1},
             std::array<int64_t, 4> ne_b = {3, 3, 1, 1},
             bool non_cont = false,
-            bool channels_major = false)
-        : type(type), ne_a(ne_a), ne_b(ne_b), channels_major(channels_major), non_cont(non_cont) {}
+            bool channels_major = false,
+            bool padded_weights = false)
+        : type(type), ne_a(ne_a), ne_b(ne_b), channels_major(channels_major), non_cont(non_cont), padded_weights(padded_weights) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -33,7 +36,13 @@ struct test_ssm_conv : public test_case {
         } else {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
         }
-        ggml_tensor * b   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        ggml_tensor * b;
+        if (padded_weights) {
+            ggml_tensor * b_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne_b[0] + 1, ne_b[1]);
+            b = ggml_view_2d(ctx, b_full, ne_b[0], ne_b[1], b_full->nb[1], 0);
+        } else {
+            b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        }
         ggml_tensor * out = channels_major ? ggml_ssm_conv_channels_major(ctx, a, b)
                                            : ggml_ssm_conv(ctx, a, b);
         return out;
@@ -554,6 +563,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F16, {4 - 1 + 8, 128, 1, 1}, {4, 128, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {128, 6 - 1 + 8, 1, 1}, {6, 128, 1, 1}, false, true));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F16, {128, 4 - 1 + 8, 1, 1}, {4, 128, 1, 1}, false, true));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 33, 128, 1, 1}, {4, 128, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {128, 4 - 1 + 33, 1, 1}, {4, 128, 1, 1}, false, true));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F16, {4 - 1 + 8, 128, 1, 1}, {4, 128, 1, 1}, false, false, true));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F16, {128, 4 - 1 + 8, 1, 1}, {4, 128, 1, 1}, false, true, true));
 
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1

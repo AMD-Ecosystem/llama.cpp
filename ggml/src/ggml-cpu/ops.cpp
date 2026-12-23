@@ -10114,6 +10114,7 @@ static void ggml_compute_forward_ssm_conv_t(
     const size_t time_nb = channels_major ? src0->nb[1] : src0->nb[0];
     const int    chan_stride = chan_nb / sizeof(T);
     const int    time_stride = time_nb / sizeof(T);
+    const size_t weight_stride = src1->nb[1] / sizeof(float);
     GGML_UNUSED(ncs);
 
     // rows per thread
@@ -10139,7 +10140,7 @@ static void ggml_compute_forward_ssm_conv_t(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += type_conversion_table<T>::to_f32(s[i0*time_stride + i1*chan_stride]) * c[i0 + i1*nc];
+                    sumf += type_conversion_table<T>::to_f32(s[i0*time_stride + i1*chan_stride]) * c[i0 + i1*weight_stride];
                 }
                 x[i1] = type_conversion_table<T>::from_f32(sumf);
             }
