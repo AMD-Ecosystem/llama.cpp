@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -89,3 +90,7 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// Read [offset, offset + size) of a mapped file into the OS page cache and wait for the reads, without adding the
+// pages to the process memory. addr is where the range is mapped. Returns early when stop becomes true.
+void llama_warm_page_cache(const char * path, size_t offset, const void * addr, size_t size, const std::atomic<bool> & stop);

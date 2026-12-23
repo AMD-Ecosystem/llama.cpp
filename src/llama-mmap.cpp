@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <vector>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -1136,5 +1137,29 @@ void llama_prefetch(llama_memory_ranges mr) {
 #endif
 #else
     GGML_UNUSED(mr);
+#endif
+}
+
+void llama_warm_page_cache(const char * path, size_t offset, const void * addr, size_t size, const std::atomic<bool> & stop) {
+#if defined(_WIN32)
+    // PrefetchVirtualMemory waits for the reads and leaves the pages out of the working set
+    // chunks, so that the caller can stop soon
+    static constexpr size_t chunk = 64u << 20;
+    GGML_UNUSED(path);
+    GGML_UNUSED(offset);
+    for (size_t offs = 0; offs < size && !stop; offs += chunk) {
+        llama_prefetch({{ (const char *) addr + offs, std::min(chunk, size - offs) }});
+    }
+#else
+    // read the file: madvise(MADV_WILLNEED) on the mapping does not wait, and Linux reads only the readahead window
+    // of each call (128 KiB by default); MADV_POPULATE_READ waits but maps the pages into the process
+    static constexpr size_t chunk = 4u << 20;
+    GGML_UNUSED(addr);
+    llama_file file(path, "rb");
+    file.seek(offset, SEEK_SET);
+    std::vector<uint8_t> buf(std::min(chunk, size));
+    for (size_t offs = 0; offs < size && !stop; offs += chunk) {
+        file.read_raw(buf.data(), std::min(chunk, size - offs));
+    }
 #endif
 }
