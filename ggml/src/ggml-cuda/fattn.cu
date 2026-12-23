@@ -1051,11 +1051,15 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 }
 
 static bool ggml_cuda_fattn_prefill_enabled() {
+#ifdef FLASH_ATTN_AVAILABLE
     static const bool enabled = []() {
         const char * env = getenv("GGML_CUDA_FATTN_PREFILL");
         return env != nullptr && atoi(env) != 0;
     }();
     return enabled;
+#else
+    return false;
+#endif
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

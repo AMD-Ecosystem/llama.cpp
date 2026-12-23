@@ -395,7 +395,7 @@ static bool fattn_vision_common_supported(int cc, const ggml_tensor * dst) {
         return false;
     }
     for (const ggml_tensor * t : {K, V}) {
-        if ((uintptr_t) t->data % 16 != 0 || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || t->nb[3] % 16 != 0) {
+        if ((uintptr_t) t->data % 16 != 0 || (!t->data && t->view_offs % 16 != 0) || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || t->nb[3] % 16 != 0) {
             return false;
         }
     }
@@ -418,7 +418,7 @@ bool ggml_cuda_flash_attn_ext_prefill_supported(int cc, const ggml_tensor * dst)
         return false;
     }
     if (K->ne[1] % 16 != 0 || mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1] || mask->nb[0] != sizeof(half) ||
-            (uintptr_t) mask->data % 16 != 0 || mask->nb[1] % 16 != 0 || (mask->ne[3] > 1 && mask->nb[3] % 16 != 0)) {
+            (uintptr_t) mask->data % 16 != 0 || (!mask->data && mask->view_offs % 16 != 0) || mask->nb[1] % 16 != 0 || (mask->ne[3] > 1 && mask->nb[3] % 16 != 0)) {
         return false;
     }
     // D=512 with four waves per query group; default on when prefill attention is enabled (GGML_CUDA_FATTN_PREFILL_D512=0 to disable)

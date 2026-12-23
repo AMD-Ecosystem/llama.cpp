@@ -10034,6 +10034,24 @@ struct test_mmdq_mat : public test_case {
     }
 };
 
+struct test_mmdq_f32_range : public test_mmdq_mat {
+    test_mmdq_f32_range(bool force_f32)
+        : test_mmdq_mat(GGML_TYPE_F32, 256, 256, 128, false, false, force_f32) {}
+    std::string op_desc(ggml_tensor *) override { return "MMDQ_F32_RANGE"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mmdq_mat::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_MUL_MAT) { continue; }
+            std::vector<float> weights(k*m, 0.0f);
+            for (int64_t row = 0; row < m; ++row) {
+                weights[row*k] = 65536.0f;
+            }
+            ggml_backend_tensor_set(t->src[0], weights.data(), 0, weights.size()*sizeof(float));
+            init_tensor_uniform(t->src[1], 1.0f, 1.0f);
+        }
+    }
+};
+
 // MUL_MAT + SWIGLU + MUL_MAT
 struct test_ffn_swiglu : public test_case {
     const ggml_type type;
@@ -10973,6 +10991,23 @@ struct test_rdna_prefill_attention : public test_flash_attn_ext {
             }
             ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(values[0]));
         }
+    }
+};
+
+struct test_rdna_prefill_mask_view : public test_rdna_prefill_attention {
+    const int offset;
+    test_rdna_prefill_mask_view(int offset)
+        : test_rdna_prefill_attention(512, 64, 128, 1, 1, 1), offset(offset) {}
+    std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_MASK_VIEW"; }
+    std::string vars() override { return test_rdna_prefill_attention::vars() + "," + VAR_TO_STR(offset); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_rdna_prefill_attention::build_graph(ctx);
+        ggml_tensor * mask = out->src[3];
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, ggml_nelements(mask) + offset);
+        out->src[3] = ggml_view_4d(ctx, base, mask->ne[0], mask->ne[1], mask->ne[2], mask->ne[3], mask->nb[1], mask->nb[2], mask->nb[3], offset*sizeof(ggml_fp16_t));
+        ggml_set_name(mask, "unused_mask");
+        ggml_set_name(out->src[3], "m");
+        return out;
     }
 };
 
@@ -12904,6 +12939,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 600, true, true));
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 128, false, false, true));
     }
+    // Explicit F32 MMDQ permits weight conversion to FP16.
+    const char * mmdq_f32 = getenv("GGML_CUDA_MMDQ_F32");
+    if (!mmdq_f32 || atoi(mmdq_f32) == 0) {
+        test_cases.emplace_back(new test_mmdq_f32_range(false));
+    }
+    test_cases.emplace_back(new test_mmdq_f32_range(true));
     // Few-row (Gemma-4 PLE / Qwen3.5 alpha-beta) and wide-tile (ncols_y >= 512) MMDQ shapes.
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,  2560,  256, 128));
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,  2560,  256, 513));
@@ -12924,6 +12965,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_ffn_swiglu(type, GGML_TYPE_Q4_K, 16, 4, 512, 2048, 200));
     }
 
+    for (int offset : {0, 1, 8}) {
+        test_cases.emplace_back(new test_rdna_prefill_mask_view(offset));
+    }
     for (int d : {64, 128, 256, 512}) {
         for (bool computed : {false, true}) {
             test_cases.emplace_back(new test_rdna_prefill_mask_reuse(d, 129, 1, computed));

@@ -853,10 +853,10 @@ static void mul_mat_dq_switch(
             cfg = 4;
         } else {
             // glu: nrows_x is the number of gate rows, the block works on as many up rows
-            // GGML_CUDA_MMDQ_WIDE: default 1 (0 = disable); 1 = selective 128x256 tiles for Q4_K/Q4_0/F32 from 512 tokens
+            // GGML_CUDA_MMDQ_WIDE: default 1 (0 = disable); 1 = selective 128x256 tiles for Q4_K/F32 from 512 tokens
             // (avoids Q6_K/Q5_K regression on Qwen3.5-9B); 2 = all dense types from 512 tokens
             static const int wide = mmdq_env_int("GGML_CUDA_MMDQ_WIDE", 1);
-            const bool wide_type = wide >= 2 || (wide == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_F32));
+            const bool wide_type = wide >= 2 || (wide == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_F32));
             cfg = (wide_type && ncols_y >= 512) || (type == GGML_TYPE_Q4_K && (glu ? 2 : 1)*nrows_x >= 16384) ? 6 : 0;
         }
     }
@@ -945,7 +945,7 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
         return false;
     }
     static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0");
-    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32", true);
+    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32");
     const bool is_q8_0 = src0->type == GGML_TYPE_Q8_0;
     const bool is_q5_0 = src0->type == GGML_TYPE_Q5_0;
     const bool is_f32  = src0->type == GGML_TYPE_F32;
