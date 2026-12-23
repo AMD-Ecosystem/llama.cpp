@@ -2960,7 +2960,20 @@ struct test_set_rows : public test_case {
     }
 };
 
-// GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
+static ggml_tensor * set_rows_destination_metadata(ggml_context * ctx, ggml_tensor * dst, int metadata) {
+    switch (metadata) {
+        case 0:
+            return dst;
+        case 1:
+            return ggml_view_2d(ctx, dst, dst->ne[0], dst->ne[1], dst->nb[1], 0);
+        case 2:
+            return ggml_reshape_2d(ctx, dst, dst->ne[0], dst->ne[1]);
+        default:
+            GGML_ABORT("invalid SET_ROWS destination metadata");
+    }
+}
+
+// GGML_OP_ROPE + GGML_OP_VIEW/RESHAPE + GGML_OP_SET_ROWS
 struct test_rope_set_rows : public test_case {
     const ggml_type type;
     const ggml_type type_idx;
@@ -2970,12 +2983,17 @@ struct test_rope_set_rows : public test_case {
     const bool yarn;
     const bool truncate;
     const ggml_type type_a; // type of the rope input
+    const bool reshape;
+    const int metadata;
     const int n_ctx{512};
 
     std::string vars() override {
         std::string s = VARS_TO_STR7(type, type_idx, ne_a, mode, n_dims, yarn, truncate);
         if (type_a != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_a);
+        }
+        if (reshape || metadata != 0) {
+            s += "," + VARS_TO_STR2(reshape, metadata);
         }
         return s;
     }
@@ -3001,8 +3019,9 @@ struct test_rope_set_rows : public test_case {
             std::array<int64_t, 4> ne_a,
             int mode,
             int n_dims = 128, bool yarn = false, bool truncate = true,
-            ggml_type type_a = GGML_TYPE_F32)
-        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a) {}
+            ggml_type type_a = GGML_TYPE_F32, bool reshape = false, int metadata = 0)
+        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a),
+          reshape(reshape), metadata(metadata) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, ne_a[0], ne_a[1], ne_a[2], 1);
@@ -3045,7 +3064,8 @@ struct test_rope_set_rows : public test_case {
         }
         ggml_rope_set_truncate(rope, truncate);
 
-        ggml_tensor * view = ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0);
+        ggml_tensor * view = reshape ? ggml_reshape_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2]) :
+                                      ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0);
 
         ggml_tensor * dst = ggml_new_tensor_4d(ctx, type, ne_a[0] * ne_a[1], ne_a[2] * ne_a[3], 1, 1);
         ggml_set_name(dst, "dst");
@@ -3053,6 +3073,7 @@ struct test_rope_set_rows : public test_case {
         ggml_tensor * row_idxs = ggml_new_tensor_3d(ctx, type_idx, ne_a[2], 1, 1);
         ggml_set_name(row_idxs, "row_idxs");
 
+        dst = set_rows_destination_metadata(ctx, dst, metadata);
         ggml_tensor * out = ggml_set_rows(ctx, dst, view, row_idxs);
         ggml_set_name(out, "out");
 
@@ -3101,6 +3122,9 @@ struct test_rms_norm_mul_rope : public test_case {
     const bool truncate;
     const ggml_type type; // type of a, the weights are F32
     const int n_rot;
+    const bool two_axis, extra_consumer;
+    const bool reshape;
+    const int metadata;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3117,6 +3141,12 @@ struct test_rms_norm_mul_rope : public test_case {
         if (n_rot > 0) {
             s += "," + VAR_TO_STR(n_rot);
         }
+        if (two_axis || extra_consumer) {
+            s += "," + VARS_TO_STR2(two_axis, extra_consumer);
+        }
+        if (reshape || metadata != 0) {
+            s += "," + VARS_TO_STR2(reshape, metadata);
+        }
         return s;
     }
 
@@ -3124,9 +3154,11 @@ struct test_rms_norm_mul_rope : public test_case {
                            bool set_rows = false, bool broadcast = false, int mode = GGML_ROPE_TYPE_NORMAL,
                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
                            bool yarn = false, bool truncate = true, ggml_type type = GGML_TYPE_F32,
-                           int n_rot = 0)
+                           int n_rot = 0, bool two_axis = false, bool extra_consumer = false,
+                           bool reshape = false, int metadata = 0)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
-          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot) {}
+          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot),
+          two_axis(two_axis), extra_consumer(extra_consumer), reshape(reshape), metadata(metadata) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
@@ -3177,13 +3209,24 @@ struct test_rms_norm_mul_rope : public test_case {
             } else if (yarn) {
                 a = ggml_rope_ext(ctx, a, pos, nullptr, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
             } else {
-                a = ggml_rope(ctx, a, pos, n_dims, mode);
+                a = ggml_rope(ctx, a, pos, two_axis ? ne[0]/2 : n_dims, mode);
+                if (two_axis) {
+                    ggml_tensor * first = a;
+                    ggml_tensor * pos_y = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne[2]);
+                    a = ggml_rope_set_offset(ggml_rope(ctx, a, pos_y, ne[0]/2, mode), ne[0]/2);
+                    if (extra_consumer) {
+                        a = ggml_add(ctx, a, first);
+                    }
+                }
             }
-            ggml_rope_set_truncate(a, truncate);
+            if (!two_axis) {
+                ggml_rope_set_truncate(a, truncate);
+            }
         }
 
         if (set_rows) {
-            ggml_tensor * view = ggml_view_2d(ctx, a, ne[0] * ne[1], ne[2], a->nb[2], 0);
+            ggml_tensor * view = reshape ? ggml_reshape_2d(ctx, a, ne[0] * ne[1], ne[2]) :
+                                          ggml_view_2d(ctx, a, ne[0] * ne[1], ne[2], a->nb[2], 0);
 
             ggml_tensor * dst = ggml_new_tensor_2d(ctx, set_rows_type, ne[0] * ne[1], ne[2] * 2);
             ggml_set_name(dst, "dst");
@@ -3191,6 +3234,7 @@ struct test_rms_norm_mul_rope : public test_case {
             ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ne[2]);
             ggml_set_name(row_idxs, "row_idxs");
 
+            dst = set_rows_destination_metadata(ctx, dst, metadata);
             a = ggml_set_rows(ctx, dst, view, row_idxs);
         }
 
@@ -10945,6 +10989,12 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+struct test_d512_wmma : public test_flash_attn_ext {
+    test_d512_wmma(int queries, int batches, bool mask)
+        : test_flash_attn_ext(512, 512, 2, {8, batches}, 512, queries, mask) {}
+    std::string op_desc(ggml_tensor *) override { return "D512_WMMA"; }
+};
+
 // Exercise all mask classes, query tails, GQA, and batch-specific masks.
 struct test_rdna_prefill_attention : public test_flash_attn_ext {
     const int mask_kind;
@@ -12909,6 +12959,15 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 4096, n, 12288, {1, 1}, {1, 1}));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 4096, 128, 12288, {1, 1}, {1, 1}));
+
+    // above the MMQ batch limit: dequantization + hipBLAS, where the temporary operands get a padded row stride
+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1024, 512, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1024, 512, 2560, {1, 1}, {1, 1})); // packed rows with a 2 byte compute type
+        // padded weight batch offsets: strided-batched and broadcast (pointer array) BLAS
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1024, 512, 2560, {2, 3}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1024, 512, 2560, {2, 3}, {2, 1}));
+    }
 }
 
 #ifdef _MSC_VER
@@ -12919,6 +12978,21 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    for (int width : {64, 128, 256}) {
+        for (bool extra : {false, true}) {
+            test_cases.emplace_back(new test_rms_norm_mul_rope({width, 4, 129, 1}, 1e-6f, false, false, true,
+                GGML_ROPE_TYPE_NEOX, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true, extra));
+        }
+    }
+    test_cases.emplace_back(new test_rms_norm_mul_rope({64, 1, 65536, 1}, 1e-6f, false, false, true,
+        GGML_ROPE_TYPE_NEOX, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true, false));
+    for (int queries : {31, 32, 64, 129}) {
+        test_cases.emplace_back(new test_d512_wmma(queries, 1, true));
+        test_cases.emplace_back(new test_d512_wmma(queries, 2, true));
+    }
+    // Unmasked D512 must fall back cleanly instead of selecting WMMA.
+    test_cases.emplace_back(new test_d512_wmma(129, 2, false));
+
     // The input exceeds 8 MiB with grid=(9,2) under MMDQ cfg 0 so SWIZZLE=2 exercises 2D remapping and a partial final token-tile group.
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 4352, 256, 1025));
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
@@ -13434,6 +13508,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 32, ne2, 3 }, mode));
             }
         }
+    }
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+        for (bool reshape : {false, true}) {
+            for (int metadata : {1, 2}) {
+                const int n_tokens = reshape ? 8 : 1;
+                test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F16, GGML_TYPE_I64, {128, 2, n_tokens, 3}, mode,
+                                                              128, false, true, GGML_TYPE_F32, reshape, metadata));
+                test_cases.emplace_back(new test_rms_norm_mul_rope({128, 2, n_tokens, 1}, 1e-6f, false, true, true, mode,
+                                                                  true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32,
+                                                                  0, false, false, reshape, metadata));
+            }
+        }
+        test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I64, {128, 2, 1, 3}, mode,
+                                                      128, false, true, GGML_TYPE_F16, true, 2));
     }
     test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I32, { 128, 32, 8, 1 }, GGML_ROPE_TYPE_IMROPE));
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
