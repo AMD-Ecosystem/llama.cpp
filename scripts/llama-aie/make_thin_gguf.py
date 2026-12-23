@@ -21,6 +21,7 @@ The package folder must contain:
 import argparse
 import glob
 import json
+import logging
 import os
 import struct
 import sys
@@ -178,6 +179,7 @@ def compiled_window(pkg):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     here = os.path.dirname(os.path.abspath(__file__))
 
     ap = argparse.ArgumentParser(description="Write a thin GGUF for architecture llama-aie")
@@ -216,7 +218,7 @@ def main():
         sys.exit("model.rai not found: " + rai_path)
 
     tok_dir = os.path.abspath(args.tok_dir) if args.tok_dir else find_tok_dir(pkg)
-    print("tokenizer folder " + tok_dir)
+    logging.info("tokenizer folder %s", tok_dir)
 
     with open(os.path.join(tok_dir, "genai_config.json"), "r", encoding="utf-8") as f:
         gm = json.load(f)["model"]
@@ -230,7 +232,7 @@ def main():
         sys.exit("no tokenizer pre-type for model type '%s', pass --pre" % gm.get("type"))
 
     tokens, types, merges, n_unused = load_tokenizer(tok_dir, vocab_size)
-    print("tokenizer: %d tokens (%d unused padding ids), %d merges" % (len(tokens), n_unused, len(merges)))
+    logging.info("tokenizer: %d tokens (%d unused padding ids), %d merges", len(tokens), n_unused, len(merges))
 
     eos_ids = [int(x) for x in as_list(gm["eos_token_id"])]
     bos_id = gm.get("bos_token_id")
@@ -254,15 +256,15 @@ def main():
         # <|user|>\n{p}\n<|assistant|>\n, and answers worse than vart_llm.
         chat_path = os.path.join(here, "olmo_chat_template.jinja")
     if os.path.isfile(chat_path):
-        print("chat template " + chat_path)
+        logging.info("chat template %s", chat_path)
         with open(chat_path, "r", encoding="utf-8-sig", newline="") as f:
             chat = f.read()
 
     n_ctx = args.context_length or compiled_window(pkg)
     if not n_ctx:
         n_ctx = gm["context_length"]
-        print("warning: no compiled max_sequence_length under model/, using genai context_length %d; "
-              "pass -c with the compiled window to llama.cpp" % n_ctx)
+        logging.warning("warning: no compiled max_sequence_length under model/, using genai context_length %d; "
+                        "pass -c with the compiled window to llama.cpp", n_ctx)
 
     stored_rai = args.target_rai_path or rai_path
 
@@ -301,16 +303,16 @@ def main():
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)
 
-    print("writing " + out)
+    logging.info("writing %s", out)
     with open(out, "wb") as f:
         f.write(struct.pack("<IIQQ", GGUF_MAGIC, GGUF_VERSION, 0, kv.count))
         f.write(bytes(kv.buf))
 
-    print("ok: %d bytes, %d kv pairs, 0 tensors, %d tokens, %d merges"
-          % (os.path.getsize(out), kv.count, len(tokens), len(merges)))
-    print("rai_path stored in GGUF: " + stored_rai)
-    print("context_length %d, eos %s, pad %s, pre %s" % (n_ctx, eos_ids, pad_id, pre))
-    print("check with: python3 %s %s" % (os.path.join(here, "list_gguf.py"), out))
+    logging.info("ok: %d bytes, %d kv pairs, 0 tensors, %d tokens, %d merges",
+                 os.path.getsize(out), kv.count, len(tokens), len(merges))
+    logging.info("rai_path stored in GGUF: %s", stored_rai)
+    logging.info("context_length %d, eos %s, pad %s, pre %s", n_ctx, eos_ids, pad_id, pre)
+    logging.info("check with: python3 %s %s", os.path.join(here, "list_gguf.py"), out)
 
 
 if __name__ == "__main__":

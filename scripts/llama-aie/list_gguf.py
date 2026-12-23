@@ -8,6 +8,7 @@ Standard library only (Python 3.6 or newer).
 Long arrays (tokens, merges) print the first few items and the count.
 """
 
+import logging
 import os
 import struct
 import sys
@@ -85,6 +86,7 @@ def quote(s):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     if len(sys.argv) < 2:
         sys.exit("usage: list_gguf.py <file.gguf> [max-array-items]")
     path = sys.argv[1]
@@ -97,31 +99,31 @@ def main():
         n_tensors = read_u64(f)
         n_kv = read_u64(f)
 
-        print("file     " + path)
-        print("bytes    %d" % os.path.getsize(path))
-        print("version  %d" % version)
-        print("tensors  %d" % n_tensors)
-        print("kv pairs %d" % n_kv)
-        print("")
-        print("== metadata ==")
+        logging.info("file     %s", path)
+        logging.info("bytes    %d", os.path.getsize(path))
+        logging.info("version  %d", version)
+        logging.info("tensors  %d", n_tensors)
+        logging.info("kv pairs %d", n_kv)
+        logging.info("")
+        logging.info("== metadata ==")
         for _ in range(n_kv):
             key = read_string(f)
             t = read_u32(f)
             value = read_value(f, t, max_items)
-            print("%s [%s] = %s" % (key, type_name(t), value))
+            logging.info("%s [%s] = %s", key, type_name(t), value)
 
-        print("")
-        print("== tensors ==")
+        logging.info("")
+        logging.info("== tensors ==")
         if n_tensors == 0:
-            print("(none)")
+            logging.info("(none)")
         for _ in range(n_tensors):
             name = read_string(f)
             n_dims = read_u32(f)
             dims = [read_u64(f) for _ in range(n_dims)]
             ggml_type = read_u32(f)
             offset = read_u64(f)
-            print("%s  dims=[%s]  ggml_type=%d  offset=%d"
-                  % (name, ", ".join(str(d) for d in dims), ggml_type, offset))
+            logging.info("%s  dims=[%s]  ggml_type=%d  offset=%d",
+                         name, ", ".join(str(d) for d in dims), ggml_type, offset)
 
 
 if __name__ == "__main__":

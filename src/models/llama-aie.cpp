@@ -650,15 +650,22 @@ struct aie_session {
 
 static void aie_node_fn(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(dst);
-    GGML_UNUSED(ith);
     GGML_UNUSED(nth);
     GGML_UNUSED(userdata);
+
+    if (ith != 0) {
+        return;
+    }
 
     GGML_ABORT("llama-aie: built without LLAMA_VART");
 }
 
 void llama_model_llama_aie::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_RAI_PATH, rai_path);
+
+    if (no_alloc()) {
+        return;
+    }
 
     throw std::runtime_error("llama-aie: this build has no VART support, rebuild with -DLLAMA_VART=ON to run " + rai_path);
 }
