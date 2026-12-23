@@ -81,7 +81,7 @@ static __global__ void __launch_bounds__(FV_NW*32, 1) flash_attn_ext_prefill_cla
 template <int D, int DP, bool MASK, int NS, int NG>
 static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V, float * __restrict__ dst,
-        const int nq, const int nkv, const int nh, const float qscale,
+        const int nq, const int nkv, const int nh, const float scale,
         const int64_t nbq1, const int64_t nbq2, const int64_t nbq3,
         const int64_t nbk1, const int64_t nbk2, const int64_t nbk3,
         const int64_t nbv1, const int64_t nbv2, const int64_t nbv3,
@@ -141,7 +141,7 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
             const int d = hd*DW + c*16 + j;
             float x = 0.0f;
             if ((D == DP || d < D) && q < nq) {
-                x = ((const float *) (Q + q*nbq1))[d] * qscale;
+                x = ((const float *) (Q + q*nbq1))[d] * scale;
             }
             qb[c][j] = (_Float16) x;
         }
@@ -190,7 +190,7 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
         } \
     } while (0)
 
-    float m = -INFINITY; // running max of the query column (log2 domain)
+    float m = -INFINITY; // running max of the query column
     float l = 0.0f;      // partial row sum, the other half-wave holds the rest
     fv_f8 o[NKD];
 #pragma unroll
@@ -282,7 +282,7 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
 #pragma unroll
                         for (int v = 0; v < 8; ++v) {
                             const uint16_t bits = hl ? mw[v] >> 16 : mw[v] & 0xFFFF;
-                            s[st][v] += 1.44269504088896341f*__half2float(__ushort_as_half(bits));
+                            s[st][v] += __half2float(__ushort_as_half(bits));
                         }
                     }
                 }
@@ -300,7 +300,8 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
         m_new = fmaxf(m_new, __shfl_xor(m_new, 16, 32));
         // a query column with only -inf so far keeps o = l = 0
         const float m_exp = MASK && m_new == -INFINITY ? 0.0f : m_new;
-        const float alpha = __builtin_amdgcn_exp2f(m - m_exp);
+        constexpr float log2e = 1.44269504088896341f;
+        const float alpha = __builtin_amdgcn_exp2f((m - m_exp) * log2e);
         m = m_new;
         l *= alpha;
 #pragma unroll
@@ -317,8 +318,8 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
             } pb;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float p0 = __builtin_amdgcn_exp2f(s[st][2*j + 0] - m_exp);
-                const float p1 = __builtin_amdgcn_exp2f(s[st][2*j + 1] - m_exp);
+                const float p0 = __builtin_amdgcn_exp2f((s[st][2*j + 0] - m_exp) * log2e);
+                const float p1 = __builtin_amdgcn_exp2f((s[st][2*j + 1] - m_exp) * log2e);
                 l += p0 + p1;
                 half2 w2 = __floats2half2_rn(p0, p1);
                 const uint32_t w = *(const uint32_t *) &w2;
@@ -355,7 +356,7 @@ static __global__ void __launch_bounds__(NG*NS*32, 1) flash_attn_ext_vision(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q, K, V, dst, nq, nkv, nh, qscale, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbv1, nbv2, nbv3, mask, cls, gqa, nbm1, nbm3, nbm);
+    GGML_UNUSED_VARS(Q, K, V, dst, nq, nkv, nh, scale, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbv1, nbv2, nbv3, mask, cls, gqa, nbm1, nbm3, nbm);
     NO_DEVICE_CODE;
 #endif // FATTN_VISION_DEVICE
 }
@@ -431,10 +432,7 @@ void ggml_cuda_flash_attn_ext_prefill_prepare(ggml_backend_cuda_context & ctx, c
         const char * env = getenv("GGML_CUDA_FATTN_PREFILL_MASK_CACHE");
         return !env || atoi(env) != 0;
     }();
-    static const bool prefill = []() {
-        const char * env = getenv("GGML_CUDA_FATTN_PREFILL");
-        return env && atoi(env) != 0;
-    }();
+    const bool prefill = GGML_CUDA_OPT_ENABLED(GGML_CUDA_FATTN_PREFILL, true);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!enabled || !prefill || !GGML_CUDA_CC_IS_RDNA3_5(cc) || ctx.curr_stream_no != 0) {
         return;
@@ -494,7 +492,7 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     float scale = 1.0f;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
-    const float qscale = scale * 1.44269504088896341f; // exp -> exp2
+    // Keep Q*scale in the natural-log domain so Q*scale in (45404, 65504] does not overflow FP16.
 
     const int nq  = Q->ne[1];
     const int nkv = K->ne[1];
@@ -545,7 +543,7 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
 #define FV_LAUNCH(D_, DP_, M_, NS_, NG_) \
     flash_attn_ext_vision<D_, DP_, M_, NS_, NG_><<<grid, dim3(NG_*NS_*32, 1, 1), 0, stream>>>( \
         (const char *) Q->data, (const char *) K->data, (const char *) V->data, (float *) dst->data, \
-        nq, nkv, nh, qscale, Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], \
+        nq, nkv, nh, scale, Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], \
         mask ? (const char *) mask->data : nullptr, cls, nh / K->ne[2], mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0, nbm)
 
     if (split) {
