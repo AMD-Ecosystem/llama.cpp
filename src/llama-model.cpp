@@ -22,6 +22,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -35,6 +36,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -1475,7 +1477,16 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+        // stop before the mappings are destroyed, the thread reads them
+        warm_stop = true;
+        if (warm_thread.joinable()) {
+            warm_thread.join();
+        }
+    }
+
+    std::thread       warm_thread;
+    std::atomic<bool> warm_stop{false};
 
     uint64_t n_elements = 0;
 
@@ -2223,7 +2234,59 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    warm_lazy_tensors();
+
     return true;
+}
+
+// each decode step reads a few rows of a lazy tensor in can_prefetch, and waits for the disk if the rows are not in the page cache
+// read these tensors into the page cache in the background, so the steps do not wait
+// the page cache is not process memory, and the OS drops it first when memory is low
+void llama_model_base::warm_lazy_tensors() {
+    if (pimpl->mappings.empty() || can_prefetch.empty()) {
+        return;
+    }
+
+    const char * LLAMA_LAZY_WARM_DISABLE = getenv("LLAMA_LAZY_WARM_DISABLE");
+    if (LLAMA_LAZY_WARM_DISABLE && atoi(LLAMA_LAZY_WARM_DISABLE) != 0) {
+        return;
+    }
+
+    llama_memory_ranges ranges;
+    size_t n_bytes = 0;
+    for (const auto * t : can_prefetch) {
+        if (t->data && t->buffer && ggml_backend_buffer_is_host(t->buffer)) {
+            ranges.push_back({ t->data, ggml_nbytes(t) });
+            n_bytes += ggml_nbytes(t);
+        }
+    }
+    if (n_bytes == 0) {
+        return;
+    }
+
+    // keep 1/8 of the RAM free, else the warm reads evict other pages
+    // note: on Linux the CPU device reports all RAM as free
+    size_t free = 0, total = 0;
+    if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        ggml_backend_dev_memory(cpu, &free, &total);
+    }
+    if (free < n_bytes + total/8) {
+        LLAMA_LOG_INFO("%s: not warming %.2f MiB of lazy tensors, %.2f MiB of memory available\n", __func__,
+            n_bytes/1024.0/1024.0, free/1024.0/1024.0);
+        return;
+    }
+
+    LLAMA_LOG_INFO("%s: warming %.2f MiB of lazy tensors in the background\n", __func__, n_bytes/1024.0/1024.0);
+
+    pimpl->warm_thread = std::thread([ranges = std::move(ranges), stop = &pimpl->warm_stop] {
+        // small chunks, so that the thread stops soon when the model is freed
+        const size_t chunk = 64u << 20;
+        for (const auto & r : ranges) {
+            for (size_t offs = 0; offs < r.size && !*stop; offs += chunk) {
+                llama_prefetch({{ (const char *) r.addr + offs, std::min(chunk, r.size - offs) }});
+            }
+        }
+    });
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
