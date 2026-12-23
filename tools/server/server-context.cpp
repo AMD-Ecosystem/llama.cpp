@@ -327,6 +327,14 @@ struct server_slot {
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
 
+    // llama-aie: token count of the first prompt. A later prompt that no longer fits
+    // keeps this many tokens and drops half of what follows, the same rule as vart_llm.
+    int32_t aie_prompt_keep = -1;
+
+    // llama-aie: the spans (n_keep, n_discard) cut out of this chat so far. The client sends the whole chat
+    // again every turn, vart_llm only holds what survived the earlier shifts, so the same cuts are made again
+    std::vector<std::pair<int, int>> aie_cuts;
+
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
 
@@ -1137,6 +1145,9 @@ private:
 
     bool add_bos_token = true;
 
+    // llama-aie shifts a prompt that no longer fits, instead of rejecting it
+    bool aie_kv_shift = false;
+
     int32_t n_ctx; // total context for all clients / slots
 
     // set to llama_model_n_swa(model)
@@ -1483,6 +1494,15 @@ private:
 
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+
+        {
+            char arch[64] = { 0 };
+            const int32_t n_arch = llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            aie_kv_shift = n_arch > 0 && n_arch < (int32_t) sizeof(arch) && std::string(arch) == "llama-aie";
+            if (aie_kv_shift) {
+                SRV_INF("%s", "llama-aie: a prompt that no longer fits the window keeps the first prompt and drops half of the rest, same as vart_llm\n");
+            }
+        }
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
@@ -3802,6 +3822,96 @@ private:
         });
     }
 
+    // Drop tokens [n_keep, n_keep + n_discard). Text prompts only.
+    static void aie_discard_span(server_tokens & toks, int n_keep, int n_discard) {
+        const llama_tokens & src = toks.get_tokens();
+        llama_tokens kept;
+        kept.reserve(src.size() - (size_t) n_discard);
+        kept.insert(kept.end(), src.begin(), src.begin() + n_keep);
+        kept.insert(kept.end(), src.begin() + n_keep + n_discard, src.end());
+        toks.clear();
+        toks.insert(kept);
+    }
+
+    // vart_llm keeps the first prompt and drops half of the tokens after it when the
+    // window is full, then accepts the next prompt. A reply still stops at the window.
+    // A prompt that itself does not fit, with no earlier turn to trim, is left unchanged
+    // so the caller rejects it.
+    void aie_fit_window(server_slot & slot) {
+        auto * task = const_cast<server_task *>(slot.task.get());
+        if (task->tokens.has_mtmd) {
+            return;
+        }
+
+        int prefix = 0;
+        if (!slot.prompt.tokens.empty()) {
+            prefix = (int) slot.prompt.tokens.get_common_prefix(task->tokens);
+        }
+        const bool fresh = slot.aie_prompt_keep < 0 || prefix < slot.aie_prompt_keep;
+
+        if (fresh) {
+            slot.aie_cuts.clear();
+        } else if (!slot.aie_cuts.empty()) {
+            // after a shift the cache holds the trimmed chat, but the client sends the full chat again:
+            // cut the same spans out of it, so the request is the cache plus the new turn, as in vart_llm.
+            // Keep the cut only if the cache then matches more of the request (a /clear starts a new chat)
+            server_tokens full = task->tokens.clone();
+            for (const auto & cut : slot.aie_cuts) {
+                if (task->n_tokens() > cut.first + cut.second) {
+                    aie_discard_span(task->tokens, cut.first, cut.second);
+                }
+            }
+            const int prefix_cut = (int) slot.prompt.tokens.get_common_prefix(task->tokens);
+            if (prefix_cut > prefix) {
+                prefix = prefix_cut;
+            } else {
+                task->tokens = std::move(full);
+                slot.aie_cuts.clear();
+            }
+        }
+
+        const int n_before = task->n_tokens();
+
+        if (!fresh && n_before >= slot.n_ctx) {
+            int n_keep = slot.task->params.n_keep > 0 ? slot.task->params.n_keep : slot.aie_prompt_keep;
+            if (n_keep < 0) {
+                n_keep = 0;
+            }
+            n_keep = std::min(n_keep, std::max(0, slot.n_ctx - 4));
+            n_keep = std::min(n_keep, n_before);
+
+            // vart_llm drops half of the tokens after the kept ones that the cache already holds, the new
+            // prompt is not part of that count. Its log: n_past 999, first prompt 24 -> drops (999-24)/2 = 487,
+            // keeps 512, then prefills the 29 new tokens (n_past 541)
+            int n_hist = std::min(prefix, n_before);
+            int n = n_before;
+            int dropped = 0;
+            while (n >= slot.n_ctx) {
+                const int n_left = n_hist - n_keep;
+                if (n_left <= 1) {
+                    break;
+                }
+                int n_discard = slot.task->params.n_discard > 0 ? slot.task->params.n_discard : n_left / 2;
+                n_discard = std::clamp(n_discard, 1, n_left - 1);
+                aie_discard_span(task->tokens, n_keep, n_discard);
+                slot.aie_cuts.emplace_back(n_keep, n_discard);
+                dropped += n_discard;
+                n_hist  -= n_discard;
+                n = task->n_tokens();
+            }
+
+            if (dropped > 0 && task->n_tokens() < slot.n_ctx) {
+                SLT_WRN(slot, "context window full (%d tokens, window %d). Keeping the first %d tokens and dropping %d; continuing with %d tokens\n",
+                        n_before, slot.n_ctx, n_keep, dropped, task->n_tokens());
+                slot.truncated = true;
+            }
+        }
+
+        if (fresh && task->n_tokens() < slot.n_ctx) {
+            slot.aie_prompt_keep = task->n_tokens();
+        }
+    }
+
     void pre_decode() {
         // apply context-shift if needed
         // TODO: simplify and improve
@@ -4123,6 +4233,10 @@ private:
                                 return;
                             }
                         } else {
+                            if (aie_kv_shift) {
+                                aie_fit_window(slot);
+                            }
+
                             if (slot.task->n_tokens() >= slot.n_ctx) {
                                 send_error(slot,
                                            string_format("request (%d tokens) exceeds the available context size (%d "

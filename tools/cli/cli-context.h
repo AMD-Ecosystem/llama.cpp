@@ -14,6 +14,8 @@
 struct cli_timings {
     double prompt_per_second    = 0.0;
     double predicted_per_second = 0.0;
+    int    predicted_n          = 0;  // tokens generated in this reply
+    std::string finish_reason;        // "stop" or "length" of the last chunk, empty while streaming
 };
 
 struct cli_context_impl;

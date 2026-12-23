@@ -2138,6 +2138,10 @@ struct llama_vocab::impl {
 
     // tokenizer flags
     bool add_space_prefix           = false;
+    // llama-aie: tokenize each chat turn on its own, as vart_llm does. The model.rai cache holds the ids
+    // the model sampled, and vart_llm tokenizes only the new "<|user|>..." text, so a reply that ends
+    // in "." must not merge with the following "<" into ".<" when the whole history is tokenized again
+    bool split_chat_roles           = false;
     bool add_bos                    = false;
     bool add_eos                    = false;
     bool add_sep                    = false;
@@ -2287,6 +2291,12 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
     {
         ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model);
         ml.get_key(LLM_KV_TOKENIZER_PRE,   tokenizer_pre, false);
+
+        {
+            std::string arch_name;
+            ml.get_key(LLM_KV_GENERAL_ARCHITECTURE, arch_name, false);
+            split_chat_roles = arch_name == "llama-aie";
+        }
 
         ml.get_key(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, n_token_types, false);
 
@@ -4682,7 +4692,42 @@ std::vector<llama_token> llama_vocab::tokenize(
         const std::string & raw_text,
         bool add_special,
         bool parse_special) const {
-    return pimpl->tokenize(raw_text, add_special, parse_special);
+    if (!pimpl->split_chat_roles) {
+        return pimpl->tokenize(raw_text, add_special, parse_special);
+    }
+
+    // llama-aie: cut the text in front of every role marker and tokenize the pieces one by one.
+    // BOS (add_special) goes in front of the first piece only.
+    static const char * const markers[] = { "<|system|>", "<|user|>", "<|assistant|>" };
+
+    std::vector<size_t> cuts;
+    for (const char * marker : markers) {
+        const size_t len = std::strlen(marker);
+        for (size_t pos = raw_text.find(marker); pos != std::string::npos; pos = raw_text.find(marker, pos + len)) {
+            if (pos > 0) {
+                cuts.push_back(pos);
+            }
+        }
+    }
+    if (cuts.empty()) {
+        return pimpl->tokenize(raw_text, add_special, parse_special);
+    }
+    std::sort(cuts.begin(), cuts.end());
+
+    std::vector<llama_token> output;
+    size_t begin = 0;
+    bool   first = true;
+    cuts.push_back(raw_text.size());
+    for (const size_t cut : cuts) {
+        if (cut <= begin) {
+            continue;
+        }
+        const std::vector<llama_token> piece = pimpl->tokenize(raw_text.substr(begin, cut - begin), first && add_special, parse_special);
+        output.insert(output.end(), piece.begin(), piece.end());
+        begin = cut;
+        first = false;
+    }
+    return output;
 }
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
