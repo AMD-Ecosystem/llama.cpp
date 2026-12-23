@@ -1,3 +1,4 @@
+import type { ToolActivity } from '@ggml-org/llama-harness';
 import { AttachmentType, ReasoningEffort, ToolSource } from '#lib/enums/index.ts';
 import type { ChatMessageTimings, ChatMessageType, ChatRole } from '#lib/types/chat.js';
 import type { Group } from '#lib/types/groups.js';
@@ -27,6 +28,8 @@ export interface DatabaseConversation {
 	/** Tool categories disabled for this conversation */
 	disabledToolCategories?: ToolSource[];
 	forkedFromConversationId?: string;
+	/** Out of every sidebar section, found through the search dialog, its pin and group kept. */
+	archived?: boolean;
 	/** Sidebar group the conversation is sorted into. */
 	groupId?: string;
 	pinned?: boolean;
@@ -38,6 +41,13 @@ export interface DatabaseMessageExtraAudioFile {
 	size?: number;
 	base64Data: string;
 	mimeType: string;
+	/** Recorded in the app as a voice message, as opposed to an uploaded audio file. */
+	voice?: true;
+	/** What was said, for reading; a model without audio input gets it in place of the audio. */
+	transcript?: string;
+	/** Normalised 0..1 waveform of the clip; computed from the audio when left out. */
+	peaks?: number[];
+	durationMs?: number;
 }
 
 export interface DatabaseMessageExtraVideoFile {
@@ -139,6 +149,8 @@ export interface DatabaseMessage {
 	isSynthetic?: boolean;
 	/** Steps a compaction node keeps as written before it, read by the model after its summary */
 	kept?: number;
+	/** What the tool calls a compaction node summarizes acted on, its earlier compactions' included */
+	toolActivity?: ToolActivity;
 	children: string[];
 	extra?: DatabaseMessageExtra[];
 	timings?: ChatMessageTimings;

@@ -34,6 +34,9 @@ export { default as SettingsChatParameterSourceIndicator } from './SettingsChat/
  */
 export { default as SettingsGroup } from './SettingsGroup.svelte';
 
+/** **SettingsInfoTooltip** - info icon beside a setting's title, with its longer explanation. */
+export { default as SettingsInfoTooltip } from './SettingsInfoTooltip.svelte';
+
 /**
  * Sticky footer with the save button for settings panel, shown only when
  * there are unsaved changes. Save commits form state to config store.
@@ -47,10 +50,27 @@ export { default as SettingsFooter } from './SettingsFooter.svelte';
 export { default as SettingsResetButton } from './SettingsResetButton.svelte';
 
 /**
- * Settings Import/Export panel.
+ * Settings Data panel.
  * Provides UI for importing and exporting chat conversations.
  */
 export { default as SettingsChatImportExportTab } from './SettingsChat/SettingsChatImportExportTab.svelte';
+
+/**
+ * **SettingsChatMcpServersTab** - MCP section of the settings
+ *
+ * Shows the pages extensions add to Settings, such as the MCP servers: an empty state until a server is added.
+ * The host's `footer`, the Enable MCP switch, goes under each page's list, and alone while MCP is off.
+ */
+export { default as SettingsChatMcpServersTab } from './SettingsChat/SettingsChatMcpServersTab.svelte';
+
+/**
+ * **SettingsChatVoiceTab** - Voice section of the settings
+ *
+ * The registry's voice fields, with the transcription model picker between them:
+ * in router mode it lists the server's models with audio input, on a single-model
+ * server it says whether that model can transcribe.
+ */
+export { default as SettingsChatVoiceTab } from './SettingsChat/SettingsChatVoiceTab.svelte';
 
 /**
  * Section wrapper for import/export sections. Displays a title, description,
@@ -59,10 +79,9 @@ export { default as SettingsChatImportExportTab } from './SettingsChat/SettingsC
 export { default as SettingsChatImportExportSection } from './SettingsChat/SettingsChatImportExportSection.svelte';
 
 /**
- * MCP Servers configuration panel.
- * Provides UI for managing Model Context Protocol (MCP) server connections.
+ * The few settings most people change, as rows with a toggle group, a switch or a text.
  */
-export { default as SettingsMcpServers } from './SettingsMcpServers.svelte';
+export { default as SettingsChatEssentials } from './SettingsChat/SettingsChatEssentials.svelte';
 
 /**
  * Form fields renderer for individual settings. Generates appropriate input
@@ -70,6 +89,18 @@ export { default as SettingsMcpServers } from './SettingsMcpServers.svelte';
  * Handles validation, help text display, and parameter source indicators.
  */
 export { default as SettingsChatFields } from './SettingsChat/SettingsChatFields.svelte';
+
+/**
+ * The settings fields as a phone's native inset list: switch, picker and number rows grouped,
+ * prompts and single choices as groups of their own. Hands each change on as it is made.
+ */
+export { default as SettingsChatFieldsInset } from './SettingsChat/SettingsChatFieldsInset.svelte';
+
+/**
+ * Phone settings: a full-height sheet whose rows push each section and its advanced
+ * settings onto a stack of pages. Changes apply as they are made.
+ */
+export { default as SettingsSheet } from './SettingsSheet/SettingsSheet.svelte';
 
 /**
  * **SettingsChatToolsTab** - Tools configuration tab for chat settings
