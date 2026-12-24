@@ -73,6 +73,15 @@ template <> struct mmdq_raw<GGML_TYPE_Q5_0> {
     uint4    qs; // one block of 32 values per thread
 };
 
+template <> struct mmdq_raw<GGML_TYPE_F32> {
+    static constexpr int threads_per_row = 2;
+#if (defined(GGML_USE_HIP) && defined(RDNA3_5))
+    mmdq_u32x4_t w[8]; // 32 values per thread
+#else
+    uint4 w[8];
+#endif
+};
+
 template <> struct mmdq_raw<GGML_TYPE_Q8_0> {
     static constexpr int threads_per_row = 2;
     int  qs[8]; // one block of 32 values per thread
@@ -124,6 +133,18 @@ static __device__ __forceinline__ void mmdq_load(mmdq_raw<GGML_TYPE_Q5_0> & raw,
     raw.d  = b->d;
     raw.qh = get_int_b2(b->qh, 0);
     raw.qs = make_uint4(get_int_b2(b->qs, 0), get_int_b2(b->qs, 1), get_int_b2(b->qs, 2), get_int_b2(b->qs, 3));
+}
+
+static __device__ __forceinline__ void mmdq_load(mmdq_raw<GGML_TYPE_F32> & raw, const char * row, const int ib, const int kq, const int h) {
+#if (defined(GGML_USE_HIP) && defined(RDNA3_5))
+    const mmdq_u32x4_t * w = (const mmdq_u32x4_t *) (row + sizeof(float)*(ib*QK_K + kq + 32*h));
+#else
+    const uint4 * w = (const uint4 *) (row + sizeof(float)*(ib*QK_K + kq + 32*h));
+#endif
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        raw.w[i] = w[i];
+    }
 }
 
 static __device__ __forceinline__ void mmdq_load(mmdq_raw<GGML_TYPE_Q8_0> & raw, const char * row, const int ib, const int kq, const int h) {
@@ -248,6 +269,17 @@ static __device__ __forceinline__ void mmdq_dequant(const mmdq_raw<GGML_TYPE_Q5_
     }
 }
 
+// F32: v[0..15] are the values 32h..32h+31 of the 64-step, rounded to fp16
+static __device__ __forceinline__ void mmdq_dequant(const mmdq_raw<GGML_TYPE_F32> & raw, const int kq, const int h, uint32_t * v) {
+    GGML_UNUSED_VARS(kq, h);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float4 w = *(const float4 *) &raw.w[i];
+        v[2*i + 0] = mmdq_h2_as_u32(__floats2half2_rn(w.x, w.y));
+        v[2*i + 1] = mmdq_h2_as_u32(__floats2half2_rn(w.z, w.w));
+    }
+}
+
 // Q8_0: v[0..15] are the values 32h..32h+31 of the 64-step; the int8 values are biased by 128 to use the 0x6400 trick
 static __device__ __forceinline__ void mmdq_dequant(const mmdq_raw<GGML_TYPE_Q8_0> & raw, const int kq, const int h, uint32_t * v) {
     GGML_UNUSED_VARS(kq, h);
@@ -290,6 +322,12 @@ static __device__ __forceinline__ void mmdq_store(const mmdq_raw<GGML_TYPE_Q6_K>
 }
 
 static __device__ __forceinline__ void mmdq_store(const mmdq_raw<GGML_TYPE_Q5_0> & raw, half * srow, const int kq, const int h) {
+    uint32_t v[16];
+    mmdq_dequant(raw, kq, h, v);
+    mmdq_store_v16(v, srow + 32*h, srow + 32*h + 16);
+}
+
+static __device__ __forceinline__ void mmdq_store(const mmdq_raw<GGML_TYPE_F32> & raw, half * srow, const int kq, const int h) {
     uint32_t v[16];
     mmdq_dequant(raw, kq, h, v);
     mmdq_store_v16(v, srow + 32*h, srow + 32*h + 16);
@@ -815,7 +853,11 @@ static void mul_mat_dq_switch(
             cfg = 4;
         } else {
             // glu: nrows_x is the number of gate rows, the block works on as many up rows
-            cfg = type == GGML_TYPE_Q4_K && (glu ? 2 : 1)*nrows_x >= 16384 ? 6 : 0;
+            // GGML_CUDA_MMDQ_WIDE: default 1 (0 = disable); 1 = selective 128x256 tiles for Q4_K/F32 from 512 tokens
+            // (avoids Q6_K/Q5_K regression on Qwen3.5-9B); 2 = all dense types from 512 tokens
+            static const int wide = mmdq_env_int("GGML_CUDA_MMDQ_WIDE", 1);
+            const bool wide_type = wide >= 2 || (wide == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_F32));
+            cfg = (wide_type && ncols_y >= 512) || (type == GGML_TYPE_Q4_K && (glu ? 2 : 1)*nrows_x >= 16384) ? 6 : 0;
         }
     }
 #define MMDQ_CASE(id, BT, BO, NWT, NWO) case id: mul_mat_dq_launch<type, glu, BT, BO, NWT, NWO>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream); break
@@ -843,6 +885,12 @@ static void mul_mat_dq_switch_type(
         case GGML_TYPE_Q5_0:
             mul_mat_dq_switch<GGML_TYPE_Q5_0, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
             break;
+        case GGML_TYPE_F32:
+            if constexpr (!glu) {
+                mul_mat_dq_switch<GGML_TYPE_F32, 0>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+                break;
+            }
+            [[fallthrough]];
         case GGML_TYPE_Q8_0:
             if constexpr (!glu) {
                 mul_mat_dq_switch<GGML_TYPE_Q8_0, 0>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
@@ -862,6 +910,7 @@ static bool mmdq_supported_shape(const ggml_tensor * src0, const ggml_tensor * s
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             (ggml_prec_get_acc(dst) != GGML_PREC_UNDEFINED && ggml_prec_get_acc(dst) != GGML_PREC_F32) ||
             ggml_prec_get_src(dst, 1) != GGML_PREC_UNDEFINED ||
+            (src0->type == GGML_TYPE_F32 && (ggml_prec_get_acc(dst) == GGML_PREC_F32 || ggml_prec_get_src(dst, 0) != GGML_PREC_UNDEFINED)) ||
             (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) != 0) ||
             getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") != nullptr) {
         return false;
@@ -896,14 +945,22 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
         return false;
     }
     static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0", true);
+    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32");
     const bool is_q8_0 = src0->type == GGML_TYPE_Q8_0;
     const bool is_q5_0 = src0->type == GGML_TYPE_Q5_0;
-    if (src0->type != GGML_TYPE_Q4_K && (src0->type != GGML_TYPE_Q6_K || no_q6k) && (!is_q8_0 || !q8_0) && (!is_q5_0 || !q5_0)) {
+    const bool is_f32  = src0->type == GGML_TYPE_F32;
+    if (src0->type != GGML_TYPE_Q4_K && (src0->type != GGML_TYPE_Q6_K || no_q6k) &&
+            (!is_q8_0 || !q8_0) && (!is_q5_0 || !q5_0) && (!is_f32 || !f32)) {
         return false;
     }
-    // Q8_0/Q5_0 are read in steps of 64 values
-    if ((is_q8_0 || is_q5_0) && src0->ne[0] % 64 != 0) {
+    // Q8_0/Q5_0/F32 are read in steps of 64 values
+    if ((is_q8_0 || is_q5_0 || is_f32) && src0->ne[0] % 64 != 0) {
         return false;
+    }
+    // GGML_CUDA_MMDQ_FEW_ROWS=N (default 256, 0 to disable): allow matmuls with up to N output rows from 64 tokens
+    static const int few_rows = mmdq_env_int("GGML_CUDA_MMDQ_FEW_ROWS", 256);
+    if (few_rows > 0 && src0->ne[1] <= few_rows && src1->ne[1] >= 64) {
+        return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
     }
     const int min_batch = is_q8_0 ? min_batch_q8_0 : src0->type == GGML_TYPE_Q4_K ? min_batch_q4_K : min_batch_q6_K;
     if (src1->ne[1] < min_batch) {

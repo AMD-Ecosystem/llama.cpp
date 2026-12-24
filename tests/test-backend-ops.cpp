@@ -10078,6 +10078,24 @@ struct test_mmdq_mat : public test_case {
     }
 };
 
+struct test_mmdq_f32_range : public test_mmdq_mat {
+    test_mmdq_f32_range(bool force_f32)
+        : test_mmdq_mat(GGML_TYPE_F32, 256, 256, 128, false, false, force_f32) {}
+    std::string op_desc(ggml_tensor *) override { return "MMDQ_F32_RANGE"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mmdq_mat::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_MUL_MAT) { continue; }
+            std::vector<float> weights(k*m, 0.0f);
+            for (int64_t row = 0; row < m; ++row) {
+                weights[row*k] = 65536.0f;
+            }
+            ggml_backend_tensor_set(t->src[0], weights.data(), 0, weights.size()*sizeof(float));
+            init_tensor_uniform(t->src[1], 1.0f, 1.0f);
+        }
+    }
+};
+
 // MUL_MAT + SWIGLU + MUL_MAT
 struct test_ffn_swiglu : public test_case {
     const ggml_type type;
@@ -11026,6 +11044,23 @@ struct test_rdna_prefill_attention : public test_flash_attn_ext {
     }
 };
 
+struct test_rdna_prefill_mask_view : public test_rdna_prefill_attention {
+    const int offset;
+    test_rdna_prefill_mask_view(int offset)
+        : test_rdna_prefill_attention(512, 64, 128, 1, 1, 1), offset(offset) {}
+    std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_MASK_VIEW"; }
+    std::string vars() override { return test_rdna_prefill_attention::vars() + "," + VAR_TO_STR(offset); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_rdna_prefill_attention::build_graph(ctx);
+        ggml_tensor * mask = out->src[3];
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, ggml_nelements(mask) + offset);
+        out->src[3] = ggml_view_4d(ctx, base, mask->ne[0], mask->ne[1], mask->ne[2], mask->ne[3], mask->nb[1], mask->nb[2], mask->nb[3], offset*sizeof(ggml_fp16_t));
+        ggml_set_name(mask, "unused_mask");
+        ggml_set_name(out->src[3], "m");
+        return out;
+    }
+};
+
 struct test_rdna_prefill_mask_reuse : public test_rdna_prefill_attention {
     const bool computed;
     test_rdna_prefill_mask_reuse(int d, int queries, int batches, bool computed)
@@ -11048,8 +11083,8 @@ struct test_rdna_prefill_mask_reuse : public test_rdna_prefill_attention {
 
 // Large finite D256 prefill scores whose 128-element half-dim partial dot products exceed FP16 max (65504).
 struct test_rdna_prefill_large_logits : public test_rdna_prefill_attention {
-    test_rdna_prefill_large_logits(int mask_kind)
-        : test_rdna_prefill_attention(256, 128, 128, 4, 1, mask_kind) {}
+    test_rdna_prefill_large_logits(int mask_kind, int d = 256)
+        : test_rdna_prefill_attention(d, 128, 128, 4, 1, mask_kind) {}
     std::string op_desc(ggml_tensor *) override { return "RDNA_PREFILL_LARGE_LOGITS"; }
     void initialize_tensors(ggml_context * ctx) override {
         test_rdna_prefill_attention::initialize_tensors(ctx);
@@ -13013,7 +13048,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mmq(1536, 258, GGML_TYPE_Q4_K, true));
 
 
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
         for (int n : {1, 31, 64, 128, 513, 600}) {
             test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, n));
         }
@@ -13021,6 +13056,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 600, true, true));
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 128, false, false, true));
     }
+    // Explicit F32 MMDQ permits weight conversion to FP16.
+    const char * mmdq_f32 = getenv("GGML_CUDA_MMDQ_F32");
+    if (!mmdq_f32 || atoi(mmdq_f32) == 0) {
+        test_cases.emplace_back(new test_mmdq_f32_range(false));
+    }
+    test_cases.emplace_back(new test_mmdq_f32_range(true));
+    // Few-row (Gemma-4 PLE / Qwen3.5 alpha-beta) and wide-tile (ncols_y >= 512) MMDQ shapes.
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,  2560,  256, 128));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,  2560,  256, 513));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,   256, 2560, 513));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 2560, 2560, 513));
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0}) {
         for (ggml_glu_op act : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
             for (int n : {31, 64, 128, 513}) {
@@ -13036,13 +13082,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_ffn_swiglu(type, GGML_TYPE_Q4_K, 16, 4, 512, 2048, 200));
     }
 
-    for (int d : {64, 128, 256}) {
+    for (int offset : {0, 1, 8}) {
+        test_cases.emplace_back(new test_rdna_prefill_mask_view(offset));
+    }
+    for (int d : {64, 128, 256, 512}) {
         for (bool computed : {false, true}) {
             test_cases.emplace_back(new test_rdna_prefill_mask_reuse(d, 129, 1, computed));
             test_cases.emplace_back(new test_rdna_prefill_mask_reuse(d, 64, 2, computed));
         }
     }
-    for (int d : {64, 128, 256}) {
+    for (int d : {64, 128, 256, 512}) {
         for (int mask_kind : {0, 1, 2, 3, 4}) {
             test_cases.emplace_back(new test_rdna_prefill_attention(d, 129, 272, 4, 1, mask_kind));
             test_cases.emplace_back(new test_rdna_prefill_attention(d, 64, 128, 1, 2, mask_kind));
@@ -13054,13 +13103,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // Small query counts retain the existing dispatch.
     test_cases.emplace_back(new test_rdna_prefill_attention(128, 1, 128, 4, 1, 1));
-    // Large finite D256 partial scores must stay finite through FP32 score exchange.
-    test_cases.emplace_back(new test_rdna_prefill_large_logits(0));
-    test_cases.emplace_back(new test_rdna_prefill_large_logits(1));
+    // Large finite D256/D512 partial scores must stay finite through FP32 score exchange.
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(0, 256));
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(1, 256));
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(0, 512));
+    test_cases.emplace_back(new test_rdna_prefill_large_logits(1, 512));
     // Finite Q*scale in (45404, 65504] must stay finite in both masked prefill and unmasked vision kernels.
     test_cases.emplace_back(new test_rdna_prefill_large_q(64,  true));
     test_cases.emplace_back(new test_rdna_prefill_large_q(64,  false));
     test_cases.emplace_back(new test_rdna_prefill_large_q(256, true));
+    test_cases.emplace_back(new test_rdna_prefill_large_q(512, true));
     // Otherwise eligible D128 prefill with nonconstant indexed bias must fall back to the bias-aware kernel.
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4, 256, 64, 1, 17, false, false, GGML_TYPE_F16, 0.0f, false, true, 0));
 
