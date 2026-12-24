@@ -3567,6 +3567,13 @@ bool llama_context::graph_reserve_fresh(uint32_t n_tokens, uint32_t n_outputs, r
             return true;
         }
     }
+    // after n_past cells a step has only the cells the sequence has left (a context of no more cells than a ubatch
+    // holds): its largest step is reserved there, and none when no cell is left
+    if (n_past >= cparams.n_ctx_seq) {
+        return true;
+    }
+    n_tokens  = std::min(n_tokens, cparams.n_ctx_seq - n_past);
+    n_outputs = std::min(n_outputs, n_tokens);
     // a step of n tokens of sequence 0 from position p0, its last n_out output, with its cells taken
     // all: take the cells of every ubatch, not only of the first
     const auto take_step = [&](uint32_t n, uint32_t n_out, llama_pos p0, bool all) -> llama_memory_context_ptr {
