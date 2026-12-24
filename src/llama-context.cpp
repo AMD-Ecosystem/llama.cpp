@@ -1169,6 +1169,9 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
+    const uint32_t n_block_dflash = model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 0 ?
+            std::min(model.hparams.dflash_block_size, n_tokens/n_seqs)*n_seqs : 0;
+
     // the other graphs the context runs, so that a backend that compiles the graphs it runs compiles them with the
     // rest: a step of fewer tokens than the states it keeps (a speculative step, which keeps a state per token), and
     // the rows speculative decoding feeds a draft (the target's layer inputs, its h_nextn rows), taken in without outputs
@@ -1189,6 +1192,10 @@ void llama_context::sched_reserve() {
         }
         if (supports_state_row() && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, reserve_input::state_rows)) {
             LLAMA_LOG_WARN("%s: failed to reserve the state row graph\n", __func__);
+        }
+        // a DFlash draft's block, an output each token: with backend sampling, a graph of its own (a sampler a row)
+        if (n_block_dflash > 0 && !graph_reserve(n_block_dflash, n_seqs, n_block_dflash, mctx.get())) {
+            LLAMA_LOG_WARN("%s: failed to reserve the draft block graph\n", __func__);
         }
     }
 
@@ -1230,7 +1237,8 @@ void llama_context::sched_reserve() {
             }
         }
         if ((supports_embd_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::embd_rows)) ||
-            (supports_state_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::state_rows))) {
+            (supports_state_row() && !graph_reserve_fresh(n_tokens, 0, reserve_input::state_rows)) ||
+            (n_block_dflash > 0 && !graph_reserve_fresh(n_block_dflash, n_block_dflash))) {
             LLAMA_LOG_WARN("%s: failed to reserve the draft row graphs at the start of the context\n", __func__);
         }
     };
