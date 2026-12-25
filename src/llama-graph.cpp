@@ -4918,6 +4918,13 @@ void llm_graph_context::build_logits() const {
         res->t_logits = nullptr;
     }
 
+    // a draft head's step without outputs (the draft taking in the tokens the target accepted) reads no logits: its
+    // graph skips the LM head, as a backend that runs its rows of none as one row would compute it to no use. the
+    // draft's steps without outputs are reserved, so that such a backend compiles this graph with the others
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_outputs == 0) {
+        res->t_logits = nullptr;
+    }
+
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
