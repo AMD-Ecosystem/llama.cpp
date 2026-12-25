@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <mutex>
 #include <string>
@@ -110,6 +111,9 @@ struct hipep_segment {
     std::string          ops;
 };
 
+// how many shapes of the splits one graph object held are kept (hipep_state::memos)
+static constexpr size_t HIPEP_MEMOS_PER_GRAPH = 8;
+
 // a split as cut before, and what told it apart
 struct hipep_memo {
     // the scheduler's id of the split it was made for: the same id is the same graph (ggml_cgraph::uid)
@@ -141,7 +145,9 @@ struct hipep_state {
     std::vector<hipep_reserved> reserved;
     uint64_t                    reservation = 0;
 
-    std::unordered_map<const ggml_cgraph *, hipep_memo> memos;
+    // by the graph the scheduler hands over, the splits it held last, the latest first: one graph object may hold
+    // splits of a few shapes in turn (a speculative draft's steps, and its steps taking in the accepted tokens)
+    std::unordered_map<const ggml_cgraph *, std::list<hipep_memo>> memos;
 
     int64_t splits = 0, compiled = 0, fallback = 0;
     double  wait_seconds = 0, run_seconds = 0, fallback_seconds = 0, collect_seconds = 0;
@@ -587,17 +593,28 @@ bool ggml_cuda_hipep_graph_compute(int device, void * stream, void ** state, ggm
         hipep_compile_reserved(s);
     }
     clock::time_point start = clock::now();
-    hipep_memo &      memo  = s->memos[cgraph];
+    std::list<hipep_memo> & recent = s->memos[cgraph];
     // a graph the scheduler made once and llama.cpp reuses keeps its id: nothing of it changed
-    if (cgraph->uid == 0 || cgraph->uid != memo.uid) {
+    if (recent.empty() || cgraph->uid == 0 || cgraph->uid != recent.front().uid) {
         std::vector<uintptr_t> fingerprint = hipep_fingerprint(*cgraph);
-        if (memo.fingerprint != fingerprint) {
+        auto                   found       = std::find_if(recent.begin(), recent.end(), [&](const hipep_memo & memo) {
+            return memo.fingerprint == fingerprint;
+        });
+        if (found != recent.end()) {
+            recent.splice(recent.begin(), recent, found);
+        } else {
+            hipep_memo memo;
             memo.fingerprint = std::move(fingerprint);
             memo.clears      = hipep_clears_of(*cgraph);
             memo.segments    = hipep_segments_of(s->sdk, *cgraph, memo.clears);
+            recent.push_front(std::move(memo));
+            if (recent.size() > HIPEP_MEMOS_PER_GRAPH) {
+                recent.pop_back();
+            }
         }
-        memo.uid = cgraph->uid;
+        recent.front().uid = cgraph->uid;
     }
+    hipep_memo & memo = recent.front();
     s->collect_seconds += since(start);
     if (std::none_of(memo.segments.begin(), memo.segments.end(),
                      [](const hipep_segment & segment) { return segment.compiled && !segment.failed; })) {
