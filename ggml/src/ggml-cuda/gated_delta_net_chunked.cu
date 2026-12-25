@@ -123,8 +123,8 @@ bool ggml_cuda_gdn_chunked_supported(bool kda, bool keep_rs, int64_t S_v, int64_
 #define GDN_CHUNKED_PARAMS                                                       \
     const float * __restrict__ q,        const float * __restrict__ k,           \
     const float * __restrict__ v,        const float * __restrict__ g,           \
-    const float * __restrict__ beta,     const float * __restrict__ state_in,    \
-    float       * __restrict__ dst,      float       * __restrict__ state_out,   \
+    const float * __restrict__ beta,     const float * state_in,                 \
+    float       * __restrict__ dst,      float       * state_out,                \
     const int64_t n_tokens,              const int64_t n_heads,                  \
     const int64_t sq1, const int64_t sq2, const int64_t sq3,                     \
     const int64_t sv1, const int64_t sv2, const int64_t sv3,                     \
@@ -412,19 +412,23 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
 }
 
 __global__ void __launch_bounds__(GDN_BLOCK_SIZE, GDN_MIN_WAVES_PER_SIMD)
-gdn_chunked_f32_wgp(GDN_CHUNKED_PARAMS) {
-    gdn_chunked_body(GDN_CHUNKED_ARGS);
+gdn_chunked_f32_wgp(GDN_CHUNKED_PARAMS, const int * replay) {
+    if (!replay || replay[blockIdx.y * n_heads + blockIdx.x]) {
+        gdn_chunked_body(GDN_CHUNKED_ARGS);
+    }
 }
 
 __global__ void GDN_CU_MODE __launch_bounds__(GDN_BLOCK_SIZE, GDN_MIN_WAVES_PER_SIMD)
-gdn_chunked_f32_cu(GDN_CHUNKED_PARAMS) {
-    gdn_chunked_body(GDN_CHUNKED_ARGS);
+gdn_chunked_f32_cu(GDN_CHUNKED_PARAMS, const int * replay) {
+    if (!replay || replay[blockIdx.y * n_heads + blockIdx.x]) {
+        gdn_chunked_body(GDN_CHUNKED_ARGS);
+    }
 }
 
-// Split-FP16 WMMA variant (default on on RDNA3.5, GGML_CUDA_GDN_WMMA=0 to disable): the same chunked recurrence using
-// RDNA3.5 fp16 WMMA with fp32 accumulation, splitting each operand into hi + 2^-10 * lo so every
-// matmul preserves ~22-bit mantissa accuracy (A_hi*B_hi + 2^-10*(A_hi*B_lo + A_lo*B_hi)) and
-// scaling register tiles (S, Y, v_new) by an exact per-wave power of two to avoid fp16 overflow
+// Split-FP16 WMMA variant (default on RDNA3.5, GGML_CUDA_GDN_WMMA=0 to disable): the same chunked recurrence using
+// RDNA3.5 fp16 WMMA with fp32 accumulation, splitting each operand into hi + 2^-10 * lo targeting
+// ~22-bit mantissa accuracy (A_hi*B_hi + 2^-10*(A_hi*B_lo + A_lo*B_hi)) and
+// scaling register tiles (S, Y, v_new) by an exact per-wave power of two to reduce fp16 overflow
 // or subnormal loss. One block of 8 waves per (head, sequence); wave w owns the 16 state columns
 // [16w, 16w + 16) in registers, as 8 accumulator tiles.
 static constexpr int GDN_W_THREADS = 256;
@@ -502,7 +506,7 @@ static __device__ __forceinline__ float gdn_w_tile_max_abs(const gdn_float8_t x,
 }
 #endif // defined(GGML_USE_HIP) && defined(RDNA3_5)
 
-static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS) {
+static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS, int * replay) {
 #if defined(GGML_USE_HIP) && defined(RDNA3_5)
     constexpr int CHUNK    = GDN_CHUNK;
     constexpr int HEAD_DIM = GDN_HEAD_DIM;
@@ -521,7 +525,13 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
     const uint32_t head_qk = fastmodulo(head, neqk1_magic);
     const uint32_t seq_qk  = fastdiv(sequence, rq3_magic);
 
-    // Staged LDS layout keeps total shared memory at 39.75 KB (3 blocks per 128 KB WGP).
+    // Empirical limits for normalized Q/K and nonexpanding updates. Large partners can
+    // amplify coefficients lost in the split even when all conversions stay finite.
+    constexpr float max_partner = 64.0f;
+    bool range_bad = false;
+    float v_abs_sum = 0.0f;
+
+    // Staged LDS layout and block vote use 40 KB (3 blocks per 128 KB WGP).
     __shared__ __align__(16) half s_k_hi[CHUNK*KP];
     __shared__ __align__(16) half s_k_lo[CHUNK*KP];
     __shared__ __align__(16) union {
@@ -594,7 +604,10 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
         if (wave == 0) {
             const int64_t gb_off = sequence * sb3 + (tok0 + lane) * sb2 + head * sb1;
             const float   b      = lane < n_valid ? beta[gb_off] : 0.0f;
-            float         g_cs   = lane < n_valid ? g[gb_off] * GDN_LOG2E : 0.0f;
+            range_bad |= !(b >= 0.0f && b <= 1.0f);
+            range_bad |= lane < n_valid && !(g[gb_off] >= -512.0f && g[gb_off] <= 0.0f);
+            // Keep the multiply inside the select to avoid contracting it with the first scan add.
+            float g_cs = lane < n_valid ? g[gb_off] * GDN_LOG2E : 0.0f;
 #pragma unroll
             for (int off = 1; off < CHUNK; off <<= 1) {
                 const float prev = ggml_cuda_shfl_up(g_cs, off, WARP_SIZE);
@@ -627,6 +640,7 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
             for (int j = 0; j < 4; j++) {
                 const float kv = valid ? k[off + j] : 0.0f;
                 const float qv = valid ? q[off + j] : 0.0f;
+                range_bad |= !(fabsf(kv) <= 1.0f && fabsf(qv) <= 1.0f);
                 const _Float16 kvh = (_Float16) kv;
                 const _Float16 qvh = (_Float16) qv;
                 kh[j] = kvh;
@@ -689,6 +703,7 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
                         u_work.s12.qku.qk.qk_hi[i*CP + j] = __float2half(0.0f);
                         u_work.s12.qku.qk.qk_lo[i*CP + j] = __float2half(0.0f);
                     } else if (j < i) {
+                        range_bad |= !(fabsf(dots[l]) <= 2.0f);
                         const half dh = __float2half(dots[l]);
                         u_work.s12.qku.qk.qk_hi[i*CP + j] = dh;
                         u_work.s12.qku.qk.qk_lo[i*CP + j] = __float2half((dots[l] - __half2float(dh)) * GDN_W_LO_SCALE);
@@ -706,6 +721,7 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
         max_s = gdn_w_tile_max_abs(S2, max_s); max_s = gdn_w_tile_max_abs(S3, max_s);
         max_s = gdn_w_tile_max_abs(S4, max_s); max_s = gdn_w_tile_max_abs(S5, max_s);
         max_s = gdn_w_tile_max_abs(S6, max_s); max_s = gdn_w_tile_max_abs(S7, max_s);
+        range_bad |= !(max_s <= max_partner);
         const int   s_shift = gdn_w_pow2_shift(max_s);
         const float s_scale = gdn_w_pow2(s_shift);
         const float s_inv   = gdn_w_pow2(-s_shift);
@@ -793,6 +809,8 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
                 for (int l = 0; l < 8; l++) {
                     const int   i   = ib*16 + 2*l + hf;
                     const float dot = (acc_hi[l] + acc_lo[l] * GDN_W_INV_LO_SCALE + u_work.s12.qt.at.tu.a_tmp[i][j]) * gdn_exp2(s_g_cs[i] - g_j);
+                    // A component bound alone does not prevent amplification across chunks.
+                    range_bad |= (j == i && !(dot <= 1.01f));
                     u_work.s12.qt.at.a[i][j] = j < i ? s_beta[i] * dot : 0.0f;
                 }
             }
@@ -815,6 +833,7 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
 #define GDN_STORE_TINV(c4_, xv_) do { \
                 const float tv = lane == wave*4 + (c4_) ? 0.0f : (xv_); \
                 const half  th = __float2half(tv); \
+                range_bad |= !(fabsf(tv) <= 2.0f); \
                 u_work.s12.qt.at.tu.tinv.tinv_hi[lane*CP + wave*4 + (c4_)] = th; \
                 u_work.s12.qt.at.tu.tinv.tinv_lo[lane*CP + wave*4 + (c4_)] = __float2half((tv - __half2float(th)) * GDN_W_LO_SCALE); \
             } while (0)
@@ -840,6 +859,7 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
         // Stage 2d: v_new = Tinv * Y = Y + (Tinv - I) * Y
         {
             const float max_y   = gdn_w_tile_max_abs(Y1, gdn_w_tile_max_abs(Y0, 0.0f));
+            range_bad |= !(max_y <= max_partner);
             const int   y_shift = gdn_w_pow2_shift(max_y);
             const float y_scale = gdn_w_pow2(y_shift);
             const float y_inv   = gdn_w_pow2(-y_shift);
@@ -879,9 +899,14 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
         float v_inv;
         {
             const float max_v   = gdn_w_tile_max_abs(Y1, gdn_w_tile_max_abs(Y0, 0.0f));
+            range_bad |= !(max_v <= max_partner);
             const int   v_shift = gdn_w_pow2_shift(max_v);
             const float v_scale = gdn_w_pow2(v_shift);
             v_inv               = gdn_w_pow2(-v_shift);
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                v_abs_sum += fabsf(Y0[l]) + fabsf(Y1[l]);
+            }
             gdn_w_operand_hilo(Y0, v_scale, lane, B0_hi, B0_lo);
             gdn_w_operand_hilo(Y1, v_scale, lane, B1_hi, B1_lo);
         }
@@ -972,6 +997,19 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
         }
     }
 
+    // A key component rounded to zero can lose up to 2^-35. Limit its direct contribution
+    // to 2^-21 per state entry by summing |v_new| over both lanes of each column.
+    const float col_bound = v_abs_sum + ggml_cuda_shfl_xor(v_abs_sum, 16, WARP_SIZE);
+    const int bad = __syncthreads_or(range_bad || !(col_bound <= 16384.0f));
+    if (tid == 0) {
+        replay[sequence * n_heads + head] = bad;
+    }
+
+    // Fused cache can alias state_in. Leave rejected heads untouched for replay.
+    if (bad) {
+        return;
+    }
+
     const int64_t state_out_off = ((int64_t) sequence * n_heads + head) * HEAD_DIM * HEAD_DIM + (int64_t) col * HEAD_DIM;
 #define GDN_STORE_S(ab_, src_) do { \
         for (int l = 0; l < 8; l++) { state_out[state_out_off + (ab_)*16 + 2*l + hf] = (src_)[l]; } \
@@ -981,19 +1019,19 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS)
 #undef GDN_STORE_S
 #else
     GGML_UNUSED_VARS(q, k, v, g, beta, state_in, dst, state_out, n_tokens, n_heads, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
-        neqk1_magic, rq3_magic, scale);
+        neqk1_magic, rq3_magic, scale, replay);
     NO_DEVICE_CODE;
 #endif // defined(GGML_USE_HIP) && defined(RDNA3_5)
 }
 
 __global__ void __launch_bounds__(GDN_W_THREADS, GDN_W_MIN_WAVES_PER_SIMD_WGP)
-gdn_chunked_wmma_wgp(GDN_CHUNKED_PARAMS) {
-    gdn_chunked_wmma_body(GDN_CHUNKED_ARGS);
+gdn_chunked_wmma_wgp(GDN_CHUNKED_PARAMS, int * replay) {
+    gdn_chunked_wmma_body(GDN_CHUNKED_ARGS, replay);
 }
 
 __global__ void GDN_CU_MODE __launch_bounds__(GDN_W_THREADS, GDN_W_MIN_WAVES_PER_SIMD_CU)
-gdn_chunked_wmma_cu(GDN_CHUNKED_PARAMS) {
-    gdn_chunked_wmma_body(GDN_CHUNKED_ARGS);
+gdn_chunked_wmma_cu(GDN_CHUNKED_PARAMS, int * replay) {
+    gdn_chunked_wmma_body(GDN_CHUNKED_ARGS, replay);
 }
 
 void ggml_cuda_gdn_chunked(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_chunked_args & args) {
@@ -1003,6 +1041,8 @@ void ggml_cuda_gdn_chunked(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_
     const uint3 rq3_magic   = init_fastdiv_values(args.rq3);
 
     const dim3 block_nums(args.H, args.n_seqs, 1);
+    // Null selects unconditional F32. Otherwise WMMA writes one flag per head on this stream.
+    ggml_cuda_pool_alloc<int> replay;
 #if defined(GGML_USE_HIP)
     static const bool wmma_enabled = []() {
         const char * env = getenv("GGML_CUDA_GDN_WMMA");
@@ -1012,14 +1052,14 @@ void ggml_cuda_gdn_chunked(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_
         const int nsm     = ggml_cuda_info().devices[ctx.device].nsm;
         const int nblocks = args.H * args.n_seqs;
         const bool wmma_cu = nblocks > nsm && nblocks <= 2 * nsm;
+        replay.alloc(ctx.pool(), nblocks);
         const auto wmma_k  = wmma_cu ? gdn_chunked_wmma_cu : gdn_chunked_wmma_wgp;
         const ggml_cuda_kernel_launch_params launch_params_wmma(block_nums, dim3(GDN_W_THREADS, 1, 1), 0, ctx.stream());
         ggml_cuda_kernel_launch(wmma_k, launch_params_wmma,
             args.q, args.k, args.v, args.g, args.beta, args.state_in, args.dst, args.state_out,
             args.n_tokens, args.H,
             args.sq1, args.sq2, args.sq3, args.sv1, args.sv2, args.sv3, args.sb1, args.sb2, args.sb3,
-            neqk1_magic, rq3_magic, args.scale);
-        return;
+            neqk1_magic, rq3_magic, args.scale, replay.get());
     }
 #endif
     const dim3 block_dims(GDN_BLOCK_SIZE, 1, 1);
@@ -1036,5 +1076,5 @@ void ggml_cuda_gdn_chunked(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_
         args.q, args.k, args.v, args.g, args.beta, args.state_in, args.dst, args.state_out,
         args.n_tokens, args.H,
         args.sq1, args.sq2, args.sq3, args.sv1, args.sv2, args.sv3, args.sb1, args.sb2, args.sb3,
-        neqk1_magic, rq3_magic, args.scale);
+        neqk1_magic, rq3_magic, args.scale, replay.get());
 }
