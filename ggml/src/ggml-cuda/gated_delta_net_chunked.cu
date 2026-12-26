@@ -470,7 +470,11 @@ static __device__ __forceinline__ float gdn_w_pow2(int shift) {
 
 // lane m: elements [k0, k0 + 16) of row row0 + m % 16
 static __device__ __forceinline__ gdn_half16_t gdn_w_load(const half * base, const int pitch, const int row0, const int k0, const int lane) {
-    return *(const gdn_half16_t *) (base + (row0 + lane % 16)*pitch + k0);
+    const half * src = base + (row0 + lane % 16)*pitch + k0;
+    // LDS rows are 16-byte aligned, not necessarily aligned to the 32-byte vector type.
+    gdn_half16_t tile;
+    __builtin_memcpy(&tile, __builtin_assume_aligned(src, 16), sizeof(tile));
+    return tile;
 }
 
 // accumulator tile (element l of a lane: row 2*l + lane/16, column lane % 16) as a split-fp16
@@ -636,6 +640,7 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
 
             const int64_t off = seq_qk * sq3 + (tok0 + t) * sq2 + head_qk * sq1 + s;
             gdn_half4_t kh, kl, qh, ql;
+            float q_lo_abs = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 const float kv = valid ? k[off + j] : 0.0f;
@@ -646,8 +651,15 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
                 kh[j] = kvh;
                 kl[j] = (_Float16) ((kv - (float) kvh) * GDN_W_LO_SCALE);
                 qh[j] = qvh;
-                ql[j] = (_Float16) ((qv - (float) qvh) * GDN_W_LO_SCALE);
+                const float q_residual = qv - (float) qvh;
+                ql[j] = (_Float16) (q_residual * GDN_W_LO_SCALE);
+                q_lo_abs += fabsf(q_residual);
             }
+            // Each wave loads one Q row. For |S| <= 64 the state split residual is at
+            // most 2^-6. Keep its omitted Q*S product below 1e-5 after output scaling,
+            // allowing for FP16 rounding of Q's residual. Replay larger rows in FP32.
+            static_assert(HEAD_DIM / 4 == WARP_SIZE, "one Q row per wave");
+            range_bad |= !(warp_reduce_sum(q_lo_abs) <= 0.007f);
             *(gdn_half4_t *) (s_k_hi + t * KP + s)              = kh;
             *(gdn_half4_t *) (s_k_lo + t * KP + s)              = kl;
             *(gdn_half4_t *) (u_work.s12.qt.q.q_hi + t * KP + s) = qh;

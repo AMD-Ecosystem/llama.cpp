@@ -6214,7 +6214,7 @@ struct test_gated_delta_net : public test_case {
 struct test_gated_delta_net_range : public test_case {
     enum scenario {
         large_q, large_k, large_qk, decay_40, decay_60, tiny_inverse, tiny_q, residual_overflow,
-        expanding_key, tiny_key, tiny_components, normalized_query,
+        expanding_key, tiny_key, tiny_components, normalized_query, qs_cancellation,
     };
 
     const scenario range_case;
@@ -6301,6 +6301,18 @@ struct test_gated_delta_net_range : public test_case {
                 vs[128*base] = std::ldexp(1.0f, -52);
                 vs[128*(base + heads)] = bs[base + heads] = 1.0f;
                 break;
+            case qs_cancellation: {
+                // Each pair cancels in FP32, but its split FP16 low-low term is nonzero.
+                const float q0 = 1.0f - 0x1p-12f;
+                const float s0 = 64.0f - 0x1p-6f;
+                for (int i = 0; i < 128; i += 2) {
+                    qs[x + i]     = q0;
+                    qs[x + i + 1] = 1.0f;
+                    ss[s + i]     = s0;
+                    ss[s + i + 1] = -q0 * s0;
+                }
+                break;
+            }
             case tiny_key:
             case tiny_components:
             case normalized_query:
@@ -16754,6 +16766,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new gdn_range(c, tokens));
             test_cases.emplace_back(new gdn_range(c, tokens, true));
         }
+        test_cases.emplace_back(new gdn_range(gdn_range::qs_cancellation, tokens, tokens == 65));
         for (auto c : {gdn_range::decay_60, gdn_range::tiny_q, gdn_range::residual_overflow}) {
             test_cases.emplace_back(new gdn_range(c, tokens));
         }
