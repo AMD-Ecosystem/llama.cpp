@@ -6214,7 +6214,7 @@ struct test_gated_delta_net : public test_case {
 struct test_gated_delta_net_range : public test_case {
     enum scenario {
         large_q, large_k, large_qk, decay_40, decay_60, tiny_inverse, tiny_q, residual_overflow,
-        expanding_key, tiny_key, tiny_components, normalized_query, qs_cancellation,
+        expanding_key, tiny_key, tiny_components, normalized_query, qs_cancellation, qs_residual_rounding,
     };
 
     const scenario range_case;
@@ -6313,6 +6313,15 @@ struct test_gated_delta_net_range : public test_case {
                 }
                 break;
             }
+            case qs_residual_rounding:
+                // Residual rounding reinforces the omitted low-low term, below the old Q cutoff.
+                for (int i = 0; i < 56; i += 2) {
+                    qs[x + i]     = 1.0f - 0x1p-12f + 0x1p-24f;
+                    qs[x + i + 1] = 1.0f;
+                    ss[s + i]     = 64.0f - 0x1p-6f;
+                    ss[s + i + 1] = -(64.0f - 0x1p-5f + 0x1p-17f);
+                }
+                break;
             case tiny_key:
             case tiny_components:
             case normalized_query:
@@ -16767,6 +16776,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new gdn_range(c, tokens, true));
         }
         test_cases.emplace_back(new gdn_range(gdn_range::qs_cancellation, tokens, tokens == 65));
+        test_cases.emplace_back(new gdn_range(gdn_range::qs_residual_rounding, tokens, tokens == 65));
         for (auto c : {gdn_range::decay_60, gdn_range::tiny_q, gdn_range::residual_overflow}) {
             test_cases.emplace_back(new gdn_range(c, tokens));
         }

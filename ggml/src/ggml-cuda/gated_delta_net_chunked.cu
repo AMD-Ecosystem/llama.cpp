@@ -225,7 +225,7 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
             const bool valid = t < n_valid;
 
             s_k[t][s] = valid ? k[seq_qk * sq3 + (tok0 + t) * sq2 + head_qk * sq1 + s] : 0.0f;
-            s_q[t][s] = valid ? q[seq_qk * sq3 + (tok0 + t) * sq2 + head_qk * sq1 + s] * scale : 0.0f;
+            s_q[t][s] = valid ? q[seq_qk * sq3 + (tok0 + t) * sq2 + head_qk * sq1 + s] : 0.0f;
             s_y[t][s] = valid ? v[sequence * sv3 + (tok0 + t) * sv2 + head * sv1 + s] : 0.0f;
         }
         __syncthreads();
@@ -347,14 +347,20 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
         __syncthreads();
 
         // out[i][c] = sum_a S[a][c]*Q[i][a]*exp(g_cs[i]) + sum_t v_new[t][c]*qk[i][t]
-        for (int i = 0; i < CHUNK; i++) {
-            float qs0 = 0.0f;
-            float qs1 = 0.0f;
+        for (int i = 0; i < n_valid; i++) {
+            // Keep enough precision for cancellation both within and across lanes.
+            double qs0 = 0.0;
+            double qs1 = 0.0;
 #pragma unroll
             for (int u = 0; u < ROWS; u++) {
-                const float q_ia = s_q[i][u * COL_LANES + col_lane];
+                const double q_ia = s_q[i][u * COL_LANES + col_lane];
                 qs0 += q_ia * state0[u];
                 qs1 += q_ia * state1[u];
+            }
+#pragma unroll
+            for (int mask = 1; mask < COL_LANES; mask <<= 1) {
+                qs0 += ggml_cuda_shfl_xor(qs0, mask, WARP_SIZE);
+                qs1 += ggml_cuda_shfl_xor(qs1, mask, WARP_SIZE);
             }
 
             float vk0 = 0.0f;
@@ -367,17 +373,15 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
                 vk1 += s_y[t][col1] * qk_it;
             }
 
-            // s_decay[i] is lane-uniform and the reduction is linear, so applying it first leaves
-            // one value per column to reduce instead of two.
-            float out0 = qs0 * s_decay[i] + vk0;
-            float out1 = qs1 * s_decay[i] + vk1;
-            out0 = gdn_sum_to_lane0(out0);
-            out1 = gdn_sum_to_lane0(out1);
+            vk0 = gdn_sum_to_lane0(vk0);
+            vk1 = gdn_sum_to_lane0(vk1);
 
-            if (col_lane == 0 && i < n_valid) {
+            if (col_lane == 0) {
                 const int64_t dst_off = ((int64_t) sequence * n_tokens + tok0 + i) * n_heads * HEAD_DIM
                                       + (int64_t) head * HEAD_DIM;
                 // col0 is even and HEAD_DIM is even, so the pair is 8-byte aligned
+                const float out0 = (qs0 * s_decay[i] + vk0) * scale;
+                const float out1 = (qs1 * s_decay[i] + vk1) * scale;
                 *(float2 *) &dst[dst_off + col0] = make_float2(out0, out1);
             }
         }
@@ -569,7 +573,8 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
             half kt_lo[HEAD_DIM*CP];
         } kt;
     } u_work;
-    __shared__ float s_qk_diag   [CHUNK]; // exact fp32 diagonal of Q K^T (unscaled)
+    __shared__ float s_qs_error  [CHUNK]; // split error bound per Q row, before undoing the state scale
+    __shared__ float s_qk_diag   [CHUNK]; // fp32 accumulator for the diagonal of Q K^T (unscaled)
     __shared__ float s_g_cs      [CHUNK];
     __shared__ float s_beta      [CHUNK];
     __shared__ float s_beta_decay[CHUNK]; // beta[r] * exp(g_cs[r])
@@ -640,7 +645,11 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
 
             const int64_t off = seq_qk * sq3 + (tok0 + t) * sq2 + head_qk * sq1 + s;
             gdn_half4_t kh, kl, qh, ql;
-            float q_lo_abs = 0.0f;
+            float qs_error = 0.0f;
+            // In scaled S units: |S| <= 32, |S - S_hi| <= 2^-7, and the
+            // rounding error of S_lo is <= 2^-19. For Q_lo, use relative
+            // rounding 2^-11 plus the subnormal allowance below. Combining
+            // with the omitted low-low term yields the residual weight 3*2^-7.
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 const float kv = valid ? k[off + j] : 0.0f;
@@ -653,13 +662,14 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
                 qh[j] = qvh;
                 const float q_residual = qv - (float) qvh;
                 ql[j] = (_Float16) (q_residual * GDN_W_LO_SCALE);
-                q_lo_abs += fabsf(q_residual);
+                qs_error += fabsf((float) qvh) * 0x1p-19f + fabsf(q_residual) * 0x1.8p-6f;
             }
-            // Each wave loads one Q row. For |S| <= 64 the state split residual is at
-            // most 2^-6. Keep its omitted Q*S product below 1e-5 after output scaling,
-            // allowing for FP16 rounding of Q's residual. Replay larger rows in FP32.
             static_assert(HEAD_DIM / 4 == WARP_SIZE, "one Q row per wave");
-            range_bad |= !(warp_reduce_sum(q_lo_abs) <= 0.007f);
+            const float row_error = warp_reduce_sum(qs_error);
+            if (lane == 0) {
+                // Add 128 * 32 * 2^-35 for subnormal Q_lo rounding.
+                s_qs_error[t] = row_error + 0x1p-23f;
+            }
             *(gdn_half4_t *) (s_k_hi + t * KP + s)              = kh;
             *(gdn_half4_t *) (s_k_lo + t * KP + s)              = kl;
             *(gdn_half4_t *) (u_work.s12.qt.q.q_hi + t * KP + s) = qh;
@@ -737,6 +747,10 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
         const int   s_shift = gdn_w_pow2_shift(max_s);
         const float s_scale = gdn_w_pow2(s_shift);
         const float s_inv   = gdn_w_pow2(-s_shift);
+        static_assert(CHUNK == WARP_SIZE, "one error bound per lane");
+        // Each wave checks all Q rows against its own state scale. The final
+        // output divides by sqrt(128); leave margin below 1e-5 for this term.
+        range_bad |= !(s_qs_error[lane] * s_inv <= 1.0e-4f);
 
         // Stage 1b: fused QS = Q * S and Y = K * S (computes S_hi/lo once); Q is dead right after
         gdn_float8_t QS0 = zero, QS1 = zero;
