@@ -6254,6 +6254,155 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// Exercise raw F32 inputs without the usual Q/K normalization.
+struct test_gated_delta_net_range : public test_case {
+    enum scenario {
+        large_q, large_k, large_qk, decay_40, decay_60, tiny_inverse, tiny_q, residual_overflow,
+        expanding_key, tiny_key, tiny_components, normalized_query, qs_cancellation, qs_residual_rounding,
+    };
+
+    const scenario range_case;
+    const int64_t n_seq_tokens;
+    const int64_t heads;
+    const int64_t seqs;
+    ggml_tensor * q;
+    ggml_tensor * k;
+    ggml_tensor * v;
+    ggml_tensor * g;
+    ggml_tensor * beta;
+    ggml_tensor * state;
+
+    test_gated_delta_net_range(scenario c, int64_t tokens, bool mixed = false)
+        : range_case(c), n_seq_tokens(tokens), heads(mixed ? 3 : 1), seqs(mixed ? 2 : 1) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(range_case, n_seq_tokens, heads, seqs);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, heads, n_seq_tokens, seqs);
+        k     = ggml_dup_tensor(ctx, q);
+        v     = ggml_dup_tensor(ctx, q);
+        g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, heads, n_seq_tokens, seqs);
+        beta  = ggml_dup_tensor(ctx, g);
+        state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 128, heads, seqs);
+        return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::vector<float> qs(ggml_nelements(q)), ks(qs.size()), vs(qs.size());
+        std::vector<float> gs(ggml_nelements(g)), bs(gs.size()), ss(ggml_nelements(state));
+        // Only the last head of the last sequence is exceptional.
+        for (int64_t h = 0; h < heads * seqs - 1; ++h) {
+            ss[h * 128 * 128] = 0.25f;
+            for (int64_t i = 0; i < n_seq_tokens; ++i) {
+                const int64_t row = (h / heads * n_seq_tokens + i) * heads + h % heads;
+                qs[row * 128] = ks[row * 128] = 1.0f;
+            }
+        }
+        const int64_t base = (seqs - 1) * n_seq_tokens * heads + heads - 1;
+        const int64_t s    = (heads * seqs - 1) * 128 * 128;
+        const int64_t t    = base + (n_seq_tokens - 33) * heads; // first or second chunk
+        const int64_t x    = t * 128;
+        const int64_t next = (t + heads) * 128;
+        switch (range_case) {
+            case large_q:
+            case large_k:
+            case large_qk:
+                qs[x] = range_case == large_qk ? 256.0f : range_case == large_q ? 65536.0f : 1.0f;
+                ks[x] = range_case == large_qk ? 256.0f : range_case == large_k ? 65536.0f : 1.0f;
+                ss[s + 128 + 3] = 0.25f;
+                break;
+            case decay_40:
+            case decay_60: {
+                const int power = range_case == decay_40 ? 40 : 60;
+                qs[x] = ks[x] = bs[t] = 1.0f;
+                vs[x] = std::ldexp(1.0f, power);
+                gs[t + heads] = -power * std::log(2.0f);
+                break;
+            }
+            case tiny_inverse:
+                ks[x] = ks[next] = bs[t] = 1.0f;
+                ks[next + 1] = 32768.0f;
+                vs[x] = 1024.0f;
+                bs[t + heads] = std::ldexp(1.0f, -40);
+                break;
+            case tiny_q:
+                qs[x] = std::ldexp(1.0f, -55);
+                ss[s] = std::ldexp(1.0f, 55);
+                break;
+            case residual_overflow:
+                ks[x] = vs[x] = bs[t] = 1.0f;
+                qs[next] = 32.015625f;
+                break;
+            case expanding_key:
+                // Each active key doubles the error. A unit V at a zero key sets the first tile scale.
+                for (int64_t i = 0; i < n_seq_tokens; i += 32) {
+                    const int64_t r = base + i * heads;
+                    ks[128*r] = ks[128*r + 1] = ks[128*r + 2] = bs[r] = 1.0f;
+                }
+                vs[128*base] = std::ldexp(1.0f, -52);
+                vs[128*(base + heads)] = bs[base + heads] = 1.0f;
+                break;
+            case qs_cancellation: {
+                // Each pair cancels in FP32, but its split FP16 low-low term is nonzero.
+                const float q0 = 1.0f - 0x1p-12f;
+                const float s0 = 64.0f - 0x1p-6f;
+                for (int i = 0; i < 128; i += 2) {
+                    qs[x + i]     = q0;
+                    qs[x + i + 1] = 1.0f;
+                    ss[s + i]     = s0;
+                    ss[s + i + 1] = -q0 * s0;
+                }
+                break;
+            }
+            case qs_residual_rounding:
+                // Residual rounding reinforces the omitted low-low term, below the old Q cutoff.
+                for (int i = 0; i < 56; i += 2) {
+                    qs[x + i]     = 1.0f - 0x1p-12f + 0x1p-24f;
+                    qs[x + i + 1] = 1.0f;
+                    ss[s + i]     = 64.0f - 0x1p-6f;
+                    ss[s + i + 1] = -(64.0f - 0x1p-5f + 0x1p-17f);
+                }
+                break;
+            case tiny_key:
+            case tiny_components:
+            case normalized_query:
+                // Alternating signs keep the key norm near one while the tiny components accumulate.
+                for (int64_t i = 0; i < n_seq_tokens; ++i) {
+                    const int64_t r = base + i * heads;
+                    std::fill_n(ks.data() + 128*r, 128, std::ldexp(1.0f, -35));
+                    std::fill_n(qs.data() + 128*r, 128, range_case == normalized_query ? 1.0f/std::sqrt(127.0f) : 1.0f);
+                    if (range_case != tiny_key) {
+                        ks[128*r] = (i & 1) ? -1.0f : 1.0f;
+                        qs[128*r] = 0.0f;
+                    }
+                    vs[128*r] = range_case == tiny_key ? 64.0f : 32.0f;
+                    bs[r] = 1.0f;
+                }
+                break;
+        }
+        ggml_backend_tensor_set(q,     qs.data(), 0, ggml_nbytes(q));
+        ggml_backend_tensor_set(k,     ks.data(), 0, ggml_nbytes(k));
+        ggml_backend_tensor_set(v,     vs.data(), 0, ggml_nbytes(v));
+        ggml_backend_tensor_set(g,     gs.data(), 0, ggml_nbytes(g));
+        ggml_backend_tensor_set(beta,  bs.data(), 0, ggml_nbytes(beta));
+        ggml_backend_tensor_set(state, ss.data(), 0, ggml_nbytes(state));
+    }
+
+    double max_nmse_err() override { return 1e-5; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        // A large early output must not mask a small but significant final-state error.
+        double error = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            error = std::max(error, std::abs(double(a[i]) - b[i]) / std::max(1.0, std::abs(double(b[i]))));
+        }
+        return error;
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -6387,6 +6536,8 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const bool    kda;
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
 
+    const bool    inplace;
+
     ggml_tensor * cpy_node      = nullptr;
     ggml_tensor * attn_out_node = nullptr;
 
@@ -6397,6 +6548,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         }
         if (n_slots > 0) {
             s += "," + VAR_TO_STR(n_slots);
+        }
+        if (inplace) {
+            s += "," + VAR_TO_STR(inplace);
         }
         return s;
     }
@@ -6410,9 +6564,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0)
+            bool kda = false, int64_t n_slots = 0, bool inplace = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots) {}
+          kda(kda), n_slots(n_slots), inplace(inplace) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -6469,7 +6623,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_row_size(gdn_out->type, attn_score_elems));
 
         // recurrent cache view [D, n_seqs]
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
+        ggml_tensor * cache = inplace ? state : ggml_new_tensor_2d(ctx, type, D, n_seqs);
         ggml_set_name(cache, "cache");
         ggml_tensor * dst = ggml_view_2d(ctx, cache,
                 D, n_seqs,
@@ -6509,7 +6663,20 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
-            if (strcmp(t->name, "s_copy") == 0) {
+            if (inplace && t->op == GGML_OP_NONE && t->type == GGML_TYPE_F32) {
+                // Only the last head needs replay. Starting it from the updated cache gives 120 instead of 80.
+                std::vector<float> data(ggml_nelements(t), 0.0f);
+                if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0) {
+                    for (size_t i = 0; i < data.size(); i += head_size) {
+                        data[i] = 1.0f;
+                    }
+                } else if (strcmp(t->name, "beta") == 0) {
+                    data.back() = 0.5f;
+                } else if (strcmp(t->name, "v") == 0) {
+                    data[data.size() - head_size] = 160.0f;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "s_copy") == 0) {
                 std::vector<int32_t> ids(n_seqs);
                 for (int64_t i = 0; i < n_seqs; ++i) {
                     ids[i] = (int32_t) ((2 + i) % n_slots);
@@ -16789,6 +16956,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
+    using gdn_range = test_gated_delta_net_range;
+    for (int64_t tokens : {33, 65}) {
+        for (auto c : {gdn_range::large_q, gdn_range::large_k, gdn_range::large_qk, gdn_range::decay_40, gdn_range::tiny_inverse}) {
+            test_cases.emplace_back(new gdn_range(c, tokens));
+            test_cases.emplace_back(new gdn_range(c, tokens, true));
+        }
+        test_cases.emplace_back(new gdn_range(gdn_range::qs_cancellation, tokens, tokens == 65));
+        test_cases.emplace_back(new gdn_range(gdn_range::qs_residual_rounding, tokens, tokens == 65));
+        for (auto c : {gdn_range::decay_60, gdn_range::tiny_q, gdn_range::residual_overflow}) {
+            test_cases.emplace_back(new gdn_range(c, tokens));
+        }
+    }
+    test_cases.emplace_back(new gdn_range(gdn_range::expanding_key, 1665));
+    test_cases.emplace_back(new gdn_range(gdn_range::tiny_key, 1024));
+    test_cases.emplace_back(new gdn_range(gdn_range::tiny_components, 1024));
+    test_cases.emplace_back(new gdn_range(gdn_range::normalized_query, 8192));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
@@ -16901,6 +17084,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // gdn + cache cpy fusion
+    for (int64_t tokens : {33, 65, 512}) {
+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  1, 128, tokens, 1, false, 0, true));
+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  3, 128, tokens, 2, false, 0, true));
+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 32, 128, tokens, 1, false, 0, true));
+    }
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1));
