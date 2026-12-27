@@ -6215,6 +6215,7 @@ struct test_gated_delta_net_range : public test_case {
     enum scenario {
         large_q, large_k, large_qk, decay_40, decay_60, tiny_inverse, tiny_q, residual_overflow,
         expanding_key, tiny_key, tiny_components, normalized_query, qs_cancellation, qs_residual_rounding,
+        qk_overflow, ks_cancellation, ks_cancellation_small, ks_key_rounding, ks_state_rounding,
     };
 
     const scenario range_case;
@@ -6322,6 +6323,36 @@ struct test_gated_delta_net_range : public test_case {
                     ss[s + i + 1] = -(64.0f - 0x1p-5f + 0x1p-17f);
                 }
                 break;
+            case qk_overflow:
+                // The unscaled Q*K overflows, but both the state and attention are finite.
+                qs[x] = ks[x] = 0x1p64f;
+                vs[x] = 0x1p-64f;
+                bs[t] = 1.0f;
+                break;
+            case ks_cancellation:
+            case ks_cancellation_small:
+            case ks_key_rounding:
+            case ks_state_rounding: {
+                // V equals K*S. Omitted low-low or residual rounding perturbs state row 32.
+                float key = 0.125f + 0x1p-15f;
+                float val = 64.0f - 0x1p-6f;
+                if (range_case == ks_cancellation_small) {
+                    key = 0.125f + 0x1p-14f;
+                    val = 16.0f + 0x1p-7f;
+                } else if (range_case == ks_key_rounding) {
+                    key = 0.125f + 0x1p-14f - 0x1p-26f;
+                    val = 32.0f;
+                } else if (range_case == ks_state_rounding) {
+                    key = 0.125f;
+                    val = 32.0f + 0x1p-6f - 0x1p-18f;
+                }
+                std::fill_n(ks.data() + x, 32, key);
+                ks[x + 32] = 45.0f / 64.0f;
+                std::fill_n(ss.data() + s, 32, val);
+                vs[x] = 32.0f * key * val;
+                bs[t] = 1.0f;
+                break;
+            }
             case tiny_key:
             case tiny_components:
             case normalized_query:
@@ -6493,6 +6524,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
 
     const bool    inplace;
+    const bool    shifted;
 
     ggml_tensor * cpy_node      = nullptr;
     ggml_tensor * attn_out_node = nullptr;
@@ -6508,6 +6540,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         if (inplace) {
             s += "," + VAR_TO_STR(inplace);
         }
+        if (shifted) {
+            s += "," + VAR_TO_STR(shifted);
+        }
         return s;
     }
 
@@ -6520,9 +6555,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0, bool inplace = false)
+            bool kda = false, int64_t n_slots = 0, bool inplace = false, bool shifted = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots), inplace(inplace) {}
+          kda(kda), n_slots(n_slots), inplace(inplace), shifted(shifted) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -6544,7 +6579,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         ggml_set_name(beta,  "beta");
 
         ggml_tensor * state = nullptr;
-        if (n_slots > 0) {
+        ggml_tensor * backing = nullptr;
+        if (shifted) {
+            backing = ggml_new_tensor_1d(ctx, type, D * n_seqs + S_v * S_v);
+            state = ggml_view_4d(ctx, backing, S_v, S_v, H_v, n_seqs,
+                    ggml_row_size(type, S_v), ggml_row_size(type, S_v * S_v), ggml_row_size(type, D), 0);
+        } else if (n_slots > 0) {
             ggml_tensor * state_cache = ggml_new_tensor_2d(ctx, type, D, n_slots);
             ggml_tensor * s_copy      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
             ggml_set_name(state_cache, "state_cache");
@@ -6579,11 +6619,11 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_row_size(gdn_out->type, attn_score_elems));
 
         // recurrent cache view [D, n_seqs]
-        ggml_tensor * cache = inplace ? state : ggml_new_tensor_2d(ctx, type, D, n_seqs);
+        ggml_tensor * cache = shifted ? backing : inplace ? state : ggml_new_tensor_2d(ctx, type, D, n_seqs);
         ggml_set_name(cache, "cache");
         ggml_tensor * dst = ggml_view_2d(ctx, cache,
                 D, n_seqs,
-                ggml_row_size(cache->type, D), 0);
+                ggml_row_size(cache->type, D), shifted ? ggml_row_size(type, S_v * S_v) : 0);
 
         ggml_tensor * cpy = ggml_cpy(ctx, src, dst);
         ggml_set_name(cpy, "gdn_cache_cpy");
@@ -6619,8 +6659,8 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
-            if (inplace && t->op == GGML_OP_NONE && t->type == GGML_TYPE_F32) {
-                // Only the last head needs replay. Starting it from the updated cache gives 120 instead of 80.
+            if ((inplace || shifted) && t->op == GGML_OP_NONE && t->type == GGML_TYPE_F32) {
+                // Only the last head replays. Its input must survive all earlier cache stores.
                 std::vector<float> data(ggml_nelements(t), 0.0f);
                 if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0) {
                     for (size_t i = 0; i < data.size(); i += head_size) {
@@ -6628,8 +6668,14 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                     }
                 } else if (strcmp(t->name, "beta") == 0) {
                     data.back() = 0.5f;
+                    if (shifted) {
+                        data[0] = 1.0f;
+                    }
                 } else if (strcmp(t->name, "v") == 0) {
                     data[data.size() - head_size] = 160.0f;
+                    if (shifted) {
+                        data[0] = 1.0f;
+                    }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "s_copy") == 0) {
@@ -16777,6 +16823,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new gdn_range(gdn_range::qs_cancellation, tokens, tokens == 65));
         test_cases.emplace_back(new gdn_range(gdn_range::qs_residual_rounding, tokens, tokens == 65));
+        for (auto c : {gdn_range::qk_overflow, gdn_range::ks_cancellation, gdn_range::ks_cancellation_small,
+                       gdn_range::ks_key_rounding, gdn_range::ks_state_rounding}) {
+            test_cases.emplace_back(new gdn_range(c, tokens, tokens == 65));
+        }
         for (auto c : {gdn_range::decay_60, gdn_range::tiny_q, gdn_range::residual_overflow}) {
             test_cases.emplace_back(new gdn_range(c, tokens));
         }
@@ -16902,6 +16952,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  3, 128, tokens, 2, false, 0, true));
         test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 32, 128, tokens, 1, false, 0, true));
     }
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 2, 128, 33, 1, false, 0, false, true));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1));

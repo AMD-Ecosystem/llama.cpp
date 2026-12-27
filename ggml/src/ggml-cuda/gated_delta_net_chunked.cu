@@ -262,11 +262,13 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
 
             const float * __restrict__ lhs = is_qk ? &s_q[row_i][0] : &s_k[row_i][0];
 
+            // Prescale Q for the FP32 QK dot to avoid overflow. Keep s_q unscaled for QS.
+            const float lhs_scale = is_qk ? scale : 1.0f;
             float acc0 = 0.0f;
             float acc1 = 0.0f;
             for (int s = 0; s < HEAD_DIM; s += 2) {
-                acc0 += lhs[s]     * s_k[col_j][s];
-                acc1 += lhs[s + 1] * s_k[col_j][s + 1];
+                acc0 += (lhs[s]     * lhs_scale) * s_k[col_j][s];
+                acc1 += (lhs[s + 1] * lhs_scale) * s_k[col_j][s + 1];
             }
             const float dot_decayed = (acc0 + acc1) * gdn_exp2(s_g_cs[row_i] - s_g_cs[col_j]);
 
@@ -380,8 +382,8 @@ static __device__ __forceinline__ void gdn_chunked_body(GDN_CHUNKED_PARAMS) {
                 const int64_t dst_off = ((int64_t) sequence * n_tokens + tok0 + i) * n_heads * HEAD_DIM
                                       + (int64_t) head * HEAD_DIM;
                 // col0 is even and HEAD_DIM is even, so the pair is 8-byte aligned
-                const float out0 = (qs0 * s_decay[i] + vk0) * scale;
-                const float out1 = (qs1 * s_decay[i] + vk1) * scale;
+                const float out0 = qs0 * s_decay[i] * scale + vk0;
+                const float out1 = qs1 * s_decay[i] * scale + vk1;
                 *(float2 *) &dst[dst_off + col0] = make_float2(out0, out1);
             }
         }
@@ -460,10 +462,10 @@ static __device__ __forceinline__ int gdn_w_pow2_shift(float max_abs) {
     for (int mask = 16; mask > 0; mask >>= 1) {
         max_abs = fmaxf(max_abs, ggml_cuda_shfl_xor(max_abs, mask, WARP_SIZE));
     }
-    if (!(max_abs > 0.0f) || !isfinite(max_abs)) {
+    if (!isfinite(max_abs)) {
         return 0;
     }
-    // Pick exact power-of-two shift so max_abs * 2^shift falls in [16, 32).
+    // Target [16, 32). Zero tiles use the maximum shift to keep the split bound negligible.
     const int exp = (int) ((__float_as_uint(max_abs) >> 23) & 0xFFu) - 127;
     return max(-120, min(120, 4 - exp));
 }
@@ -574,6 +576,7 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
         } kt;
     } u_work;
     __shared__ float s_qs_error  [CHUNK]; // split error bound per Q row, before undoing the state scale
+    __shared__ float3 s_ks_error [CHUNK]; // K residual norm, rounding norm and peak magnitude
     __shared__ float s_qk_diag   [CHUNK]; // fp32 accumulator for the diagonal of Q K^T (unscaled)
     __shared__ float s_g_cs      [CHUNK];
     __shared__ float s_beta      [CHUNK];
@@ -646,6 +649,8 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
             const int64_t off = seq_qk * sq3 + (tok0 + t) * sq2 + head_qk * sq1 + s;
             gdn_half4_t kh, kl, qh, ql;
             float qs_error = 0.0f;
+            float2 k_err2 = make_float2(0.0f, 0.0f);
+            float k_max = 0.0f;
             // In scaled S units: |S| <= 32, |S - S_hi| <= 2^-7, and the
             // rounding error of S_lo is <= 2^-19. For Q_lo, use relative
             // rounding 2^-11 plus the subnormal allowance below. Combining
@@ -657,18 +662,26 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
                 range_bad |= !(fabsf(kv) <= 1.0f && fabsf(qv) <= 1.0f);
                 const _Float16 kvh = (_Float16) kv;
                 const _Float16 qvh = (_Float16) qv;
+                const float k_residual = kv - (float) kvh;
                 kh[j] = kvh;
-                kl[j] = (_Float16) ((kv - (float) kvh) * GDN_W_LO_SCALE);
+                kl[j] = (_Float16) (k_residual * GDN_W_LO_SCALE);
+                const float k_round = k_residual - (float) kl[j] * GDN_W_INV_LO_SCALE;
+                k_err2.x += k_residual * k_residual;
+                k_err2.y += k_round * k_round;
+                k_max = fmaxf(k_max, fabsf(kv));
                 qh[j] = qvh;
                 const float q_residual = qv - (float) qvh;
                 ql[j] = (_Float16) (q_residual * GDN_W_LO_SCALE);
                 qs_error += fabsf((float) qvh) * 0x1p-19f + fabsf(q_residual) * 0x1.8p-6f;
             }
-            static_assert(HEAD_DIM / 4 == WARP_SIZE, "one Q row per wave");
+            static_assert(HEAD_DIM / 4 == WARP_SIZE, "one Q/K row per wave");
             const float row_error = warp_reduce_sum(qs_error);
+            k_err2 = warp_reduce_sum(k_err2);
+            k_max = warp_reduce_max(k_max);
             if (lane == 0) {
                 // Add 128 * 32 * 2^-35 for subnormal Q_lo rounding.
                 s_qs_error[t] = row_error + 0x1p-23f;
+                s_ks_error[t] = make_float3(sqrtf(k_err2.x), sqrtf(k_err2.y), k_max);
             }
             *(gdn_half4_t *) (s_k_hi + t * KP + s)              = kh;
             *(gdn_half4_t *) (s_k_lo + t * KP + s)              = kl;
@@ -751,6 +764,35 @@ static __device__ __forceinline__ void gdn_chunked_wmma_body(GDN_CHUNKED_PARAMS,
         // Each wave checks all Q rows against its own state scale. The final
         // output divides by sqrt(128); leave margin below 1e-5 for this term.
         range_bad |= !(s_qs_error[lane] * s_inv <= 1.0e-4f);
+
+        // V - KS exposes split error without the QS output scale. For normalized keys
+        // and |S| < 2, the three terms sum to < 1e-5. Refine larger tiles only.
+        if (s_shift < 4) {
+            float3 sums = make_float3(0.0f, 0.0f, 0.0f);
+            const auto add = [&](float x) {
+                const float v = x * s_scale;
+                const float h = (float) (_Float16) v;
+                const float r = v - h;
+                const float e = r - (float) (_Float16) (r * GDN_W_LO_SCALE) * GDN_W_INV_LO_SCALE;
+                sums.x += r * r;
+                sums.y += h * h;
+                sums.z += e * e;
+            };
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                add(S0[l]); add(S1[l]); add(S2[l]); add(S3[l]);
+                add(S4[l]); add(S5[l]); add(S6[l]); add(S7[l]);
+            }
+            const auto max_norm = [&](float x) {
+                return sqrtf(warp_reduce_max(x + ggml_cuda_shfl_xor(x, 16, WARP_SIZE))) * s_inv;
+            };
+            // Cauchy bounds for low-low, K rounding and S rounding. The Gram check limits ||K_hi||.
+            const float3 ke = s_ks_error[lane];
+            const float err = ke.x * max_norm(sums.x) + ke.y * max_norm(sums.y) + 1.006f * max_norm(sums.z);
+            // Weight the direct state update by max |K|, retaining the normalized attention scale.
+            const float weight = s_beta_decay[lane] * fmaxf(ke.z, 1.006f * scale);
+            range_bad |= !(err * weight <= 9.8e-6f);
+        }
 
         // Stage 1b: fused QS = Q * S and Y = K * S (computes S_hi/lo once); Q is dead right after
         gdn_float8_t QS0 = zero, QS1 = zero;
