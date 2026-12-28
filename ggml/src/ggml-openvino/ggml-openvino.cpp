@@ -2948,14 +2948,8 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_SSM_CONV: {
-        if (ggml_ssm_conv_get_layout(op) != GGML_SSM_CONV_LAYOUT_TIME_MAJOR) {
-            return {false, "SSM_CONV requires time-major input"};
-        }
         if (op->type == GGML_TYPE_BF16) {
             return {false, "SSM_CONV with BF16 type is not supported"};
-        }
-        if (op->src[0]->type != op->src[1]->type) {
-            return {false, "SSM_CONV with mixed input types is not supported"};
         }
         break;
     }
