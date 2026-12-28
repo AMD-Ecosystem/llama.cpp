@@ -1,6 +1,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <utility>
@@ -1177,6 +1178,24 @@ struct test_mmdq_mat : public test_case {
     }
 };
 
+struct test_mmdq_f32_range : public test_mmdq_mat {
+    test_mmdq_f32_range(bool force_f32)
+        : test_mmdq_mat(GGML_TYPE_F32, 256, 256, 128, false, false, force_f32) {}
+    std::string op_desc(ggml_tensor *) override { return "MMDQ_F32_RANGE"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mmdq_mat::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_MUL_MAT) { continue; }
+            std::vector<float> weights(k*m, 0.0f);
+            for (int64_t row = 0; row < m; ++row) {
+                weights[row*k] = 65536.0f;
+            }
+            ggml_backend_tensor_set(t->src[0], weights.data(), 0, weights.size()*sizeof(float));
+            init_tensor_uniform(t->src[1], 1.0f, 1.0f);
+        }
+    }
+};
+
 // MUL_MAT + SWIGLU + MUL_MAT
 struct test_ffn_swiglu : public test_case {
     const ggml_type type;
@@ -1451,7 +1470,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_rms_norm_mmq(1536, 258, GGML_TYPE_Q4_K, true));
 
 
-    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
         for (int n : {1, 31, 64, 128, 513, 600}) {
             test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, n));
         }
@@ -1459,6 +1478,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 600, true, true));
         test_cases.emplace_back(new test_mmdq_mat(type, 512, 1024, 128, false, false, true));
     }
+    // Explicit F32 MMDQ permits weight conversion to FP16.
+    const char * mmdq_f32 = getenv("GGML_CUDA_MMDQ_F32");
+    if (!mmdq_f32 || atoi(mmdq_f32) == 0) {
+        test_cases.emplace_back(new test_mmdq_f32_range(false));
+    }
+    test_cases.emplace_back(new test_mmdq_f32_range(true));
+    // Few-row (Gemma-4 PLE / Qwen3.5 alpha-beta) and wide-tile (ncols_y >= 512) MMDQ shapes.
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,  2560,  256, 128));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,  2560,  256, 513));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_F32,   256, 2560, 513));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 2560, 2560, 513));
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0}) {
         for (ggml_glu_op act : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
             for (int n : {31, 64, 128, 513}) {
