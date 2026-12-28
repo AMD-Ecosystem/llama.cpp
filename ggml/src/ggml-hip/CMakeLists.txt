@@ -162,6 +162,8 @@ if (LLAMA_BUILD_TESTS AND GGML_HIP_GRAPHS AND NOT GGML_BACKEND_DL AND (NOT WIN32
         target_link_libraries(test-cuda-fusion-boundaries PRIVATE hip::device)
     else()
         set_source_files_properties(${FUSION_BOUNDARY_TEST} PROPERTIES LANGUAGE HIP)
+        # This host-only fixture needs HIP parsing but C++ runtime linkage.
+        set_target_properties(test-cuda-fusion-boundaries PROPERTIES LINKER_LANGUAGE CXX)
     endif()
 endif()
 
