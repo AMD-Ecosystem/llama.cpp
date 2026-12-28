@@ -11,6 +11,8 @@ from utils import *
 from enum import Enum
 from typing import TypedDict
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 TIMEOUT_START_SLOW = 15 * 60 # this is needed for real model tests
@@ -21,7 +23,6 @@ def create_server():
     global server
     server = ServerPreset.tinyllama2()
     server.model_alias = "tinyllama-2-tool-call"
-    server.server_port = 8081
     server.n_slots = 1
     server.n_ctx = 8192
     server.n_batch = 2048
@@ -58,6 +59,28 @@ TEST_TOOL = ToolDefinition(
                 },
             },
             required = ["success"],
+        ),
+    ),
+)
+
+# forces (via grammar-constrained decoding, same trick as TEST_TOOL's boolean "const" above)
+# a tool argument containing a character that spans multiple tokens in UTF-8, regardless of
+# model quality - used to reproduce the dropped/misattributed logprobs bug for such characters
+MULTIBYTE_CHAR = "\U0001F9EA" # test tube emoji, 4 UTF-8 bytes, multiple BPE tokens
+TEST_TOOL_MULTIBYTE = ToolDefinition(
+    type = "function",
+    function = ToolFunction(
+        name = "test",
+        description = "",
+        parameters = ToolParameters(
+            type = "object",
+            properties = {
+                "note": {
+                    "type": "string",
+                    "const": f"ok {MULTIBYTE_CHAR} done",
+                },
+            },
+            required = ["note"],
         ),
     ),
 )
@@ -126,27 +149,14 @@ def do_test_completion_with_required_tool_tiny(server: ServerProcess, tool: dict
             actual_arguments = json.loads(actual_arguments)
         assert argument_key in actual_arguments, f"tool arguments: {actual_arguments}, expected: {argument_key}"
 
-# PR #22654: commented out since we're now allowing content before tool calls in tool_call: required, so we can't force this
-# in the tiny model just by using the grammar
-#
-# @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
-# @pytest.mark.parametrize("template_name,tool,argument_key", [
-#     ("Qwen3-Coder",                                   TEST_TOOL,            "success"),
-#     ("Qwen3-Coder",                                   TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             TEST_TOOL,            "success"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             PYTHON_TOOL,          "code"),
-#     ("meta-llama-Llama-3.3-70B-Instruct",             PYTHON_TOOL,          "code"),
-# ])
-# def test_completion_with_required_tool_tiny_fast(template_name: str, tool: dict, argument_key: str | None, stream: CompletionMode):
-#     global server
-#     n_predict = 1024
-#     # server = ServerPreset.stories15m_moe()
-#     server.jinja = True
-#     server.n_predict = n_predict
-#     server.chat_template_file = f'../../../models/templates/{template_name}.jinja'
-#     server.start()
-#     do_test_completion_with_required_tool_tiny(server, tool, argument_key, n_predict, stream=stream == CompletionMode.STREAMED, temperature=0.0, top_k=1, top_p=1.0)
+# the grammar of tool_choice: required allows content before the call, so this needs a model trained on tool calls like small-test
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+@pytest.mark.parametrize("tool,argument_key", [(TEST_TOOL, "success"), (PYTHON_TOOL, "code")])
+def test_completion_with_required_tool_fast(tool: dict, argument_key: str, stream: CompletionMode):
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    do_test_completion_with_required_tool_tiny(server, tool, argument_key, 256, stream=stream == CompletionMode.STREAMED, temperature=0.0, top_k=1, top_p=1.0)
 
 # @pytest.mark.slow
 # @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
@@ -319,6 +329,210 @@ def test_completion_without_tool_call_fast(template_name: str, n_predict: int, t
     do_test_completion_without_tool_call(server, n_predict, tools, tool_choice, stream=stream == CompletionMode.STREAMED)
 
 
+def do_test_logprobs_with_tools(server: ServerProcess, stream: bool, top_logprobs: int):
+    def assert_valid_bytes(d: dict):
+        # bytes can legitimately be [] for a special/control token that decodes to no
+        # text (e.g. id 128010 below) - only the container shape and element range matter
+        assert "bytes" in d and isinstance(d["bytes"], list)
+        assert all(isinstance(b, int) and 0 <= b <= 255 for b in d["bytes"])
+
+    def check_logprob_entries(entries: list[dict]):
+        for entry in entries:
+            assert "id" in entry and isinstance(entry["id"], int)
+            assert "token" in entry
+            assert entry["logprob"] <= 0.0
+            assert_valid_bytes(entry)
+            assert len(entry["top_logprobs"]) == top_logprobs
+            for top in entry["top_logprobs"]:
+                assert "id" in top and isinstance(top["id"], int)
+                assert "token" in top
+                assert top["logprob"] <= 0.0
+                assert_valid_bytes(top)
+
+    body = {
+        "max_tokens": 128,
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Write an example"},
+        ],
+        "tools": [TEST_TOOL],
+        "tool_choice": "required",
+        "parallel_tool_calls": False,
+        "stream": stream,
+        "logprobs": True,
+        "top_logprobs": top_logprobs,
+        "temperature": 0.0,
+        "top_k": 1,
+        "top_p": 1.0,
+    }
+
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+        tool_calls: list[dict] = []
+        finish_reason = None
+        total_logprob_entries = 0
+        completion_tokens = None
+        for chunk in server.make_stream_request("POST", "/v1/chat/completions", data=body):
+            if chunk.get("usage"):
+                completion_tokens = chunk["usage"]["completion_tokens"]
+            if not chunk["choices"]:
+                continue
+            choice = chunk["choices"][0]
+            if choice.get("finish_reason") is not None:
+                finish_reason = choice["finish_reason"]
+            for tc in choice["delta"].get("tool_calls", []):
+                if tc["index"] >= len(tool_calls):
+                    tool_calls.append(dict(function=dict(name="", arguments="")))
+                fct = tc["function"]
+                if fct.get("name") is not None:
+                    tool_calls[tc["index"]]["function"]["name"] += fct["name"]
+                if fct.get("arguments") is not None:
+                    tool_calls[tc["index"]]["function"]["arguments"] += fct["arguments"]
+            logprobs = choice.get("logprobs")
+            if logprobs:
+                total_logprob_entries += len(logprobs["content"])
+                check_logprob_entries(logprobs["content"])
+        assert completion_tokens is not None, "Expected a usage chunk reporting completion_tokens"
+        # token completeness: every generated token must carry logprobs, not just
+        # whichever ones happened to land on a chunk with visible delta content
+        assert total_logprob_entries == completion_tokens
+    else:
+        resp = server.make_any_request("POST", "/v1/chat/completions", data=body)
+        choice = resp["choices"][0]
+        finish_reason = choice["finish_reason"]
+        tool_calls = choice["message"].get("tool_calls") or []
+        logprobs = choice.get("logprobs")
+        assert logprobs and logprobs["content"], f'Expected logprobs in {choice}'
+        check_logprob_entries(logprobs["content"])
+
+    assert finish_reason == "tool_calls", f"Expected a tool call, got finish_reason={finish_reason}"
+    assert len(tool_calls) == 1, f"Expected exactly 1 tool call, got {tool_calls}"
+    tool_call = tool_calls[0]
+    assert tool_call["function"]["name"] == TEST_TOOL["function"]["name"]
+    actual_arguments = json.loads(tool_call["function"]["arguments"])
+    assert actual_arguments.get("success") is True, f"Unexpected arguments: {actual_arguments}"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("top_logprobs", [5, 100])
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+def test_logprobs_with_tools(stream: CompletionMode, top_logprobs: int):
+    # Regression: tools + stream + logprobs used to be rejected with a 400. It is now allowed and,
+    # matching the non-streaming path, emits per-token logprobs (including tool-call tokens) in the
+    # OpenAI-modern shape, retaining the integer token id. Per-token text can be split across
+    # `content` and `tool_calls` (or be parser-internal scaffolding with no visible text at all),
+    # so stream completeness is checked by count against the server's own `usage.completion_tokens`,
+    # rather than by reconstructing a single output string.
+    #
+    # This needs a real model: with `tool_choice: "required"`, the tiny test model used elsewhere
+    # in this file is not guaranteed to ever actually emit a tool call (see the disabled
+    # test_completion_with_required_tool_tiny_fast above, PR #22654), so it can't exercise the
+    # tool-call-argument buffering path this test is meant to catch.
+    global server
+    server.offline = False # not one of the ServerPreset models pre-fetched by load_all()
+    server.jinja = True
+    server.n_ctx = 8192
+    server.n_predict = 128
+    server.model_hf_repo = "bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M"
+    server.model_hf_file = None
+    server.chat_template_file = '../../../models/templates/meta-llama-Llama-3.2-3B-Instruct.jinja'
+    server.start(timeout_seconds=TIMEOUT_START_SLOW)
+    do_test_logprobs_with_tools(server, stream == CompletionMode.STREAMED, top_logprobs)
+
+
+def do_test_logprobs_multibyte_char(server: ServerProcess, stream: bool):
+    body = {
+        "max_tokens": 128,
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Write an example"},
+        ],
+        "tools": [TEST_TOOL_MULTIBYTE],
+        "tool_choice": "required",
+        "parallel_tool_calls": False,
+        "stream": stream,
+        "logprobs": True,
+        "top_logprobs": 5,
+        "temperature": 0.0,
+        "top_k": 1,
+        "top_p": 1.0,
+    }
+
+    # bytes from every logprobs entry, in emission order - reconstructing the generated
+    # text from these (rather than content/tool_calls deltas) catches dropped or
+    # misattributed bytes for multi-token UTF-8 characters
+    all_bytes = bytearray()
+    tool_calls: list[dict] = []
+    finish_reason = None
+
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+        total_logprob_entries = 0
+        completion_tokens = None
+        for chunk in server.make_stream_request("POST", "/v1/chat/completions", data=body):
+            if chunk.get("usage"):
+                completion_tokens = chunk["usage"]["completion_tokens"]
+            if not chunk["choices"]:
+                continue
+            choice = chunk["choices"][0]
+            if choice.get("finish_reason") is not None:
+                finish_reason = choice["finish_reason"]
+            for tc in choice["delta"].get("tool_calls", []):
+                if tc["index"] >= len(tool_calls):
+                    tool_calls.append(dict(function=dict(name="", arguments="")))
+                fct = tc["function"]
+                if fct.get("name") is not None:
+                    tool_calls[tc["index"]]["function"]["name"] += fct["name"]
+                if fct.get("arguments") is not None:
+                    tool_calls[tc["index"]]["function"]["arguments"] += fct["arguments"]
+            logprobs = choice.get("logprobs")
+            if logprobs:
+                total_logprob_entries += len(logprobs["content"])
+                for entry in logprobs["content"]:
+                    all_bytes.extend(entry["bytes"])
+        assert completion_tokens is not None, "Expected a usage chunk reporting completion_tokens"
+        assert total_logprob_entries == completion_tokens
+    else:
+        resp = server.make_any_request("POST", "/v1/chat/completions", data=body)
+        choice = resp["choices"][0]
+        finish_reason = choice["finish_reason"]
+        tool_calls = choice["message"].get("tool_calls") or []
+        logprobs = choice.get("logprobs")
+        assert logprobs and logprobs["content"], f'Expected logprobs in {choice}'
+        for entry in logprobs["content"]:
+            all_bytes.extend(entry["bytes"])
+        assert len(logprobs["content"]) == resp["usage"]["completion_tokens"]
+
+    assert finish_reason == "tool_calls", f"Expected a tool call, got finish_reason={finish_reason}"
+    assert len(tool_calls) == 1, f"Expected exactly 1 tool call, got {tool_calls}"
+    tool_call = tool_calls[0]
+    actual_arguments = json.loads(tool_call["function"]["arguments"])
+    assert actual_arguments.get("note") == f"ok {MULTIBYTE_CHAR} done", f"Unexpected arguments: {actual_arguments}"
+
+    # the logprobs bytes, reconstructed in order, must contain the multi-byte character
+    # exactly once, with no bytes lost (would fail to decode or omit the character) and
+    # none duplicated (would decode to more than one occurrence of the character)
+    reconstructed = bytes(all_bytes).decode("utf-8")
+    assert reconstructed.count(MULTIBYTE_CHAR) == 1, f"Expected exactly one occurrence of {MULTIBYTE_CHAR!r} in logprobs-reconstructed text, got: {reconstructed!r}"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+def test_logprobs_multibyte_tool_arg(stream: CompletionMode):
+    # Regression: a multi-token UTF-8 character in a tool-call argument used to drop
+    # logprobs entries for its earlier token(s). Needs a real model, same as above.
+    global server
+    server.offline = False # not one of the ServerPreset models pre-fetched by load_all()
+    server.jinja = True
+    server.n_ctx = 8192
+    server.n_predict = 128
+    server.model_hf_repo = "bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M"
+    server.model_hf_file = None
+    server.chat_template_file = '../../../models/templates/meta-llama-Llama-3.2-3B-Instruct.jinja'
+    server.start(timeout_seconds=TIMEOUT_START_SLOW)
+    do_test_logprobs_multibyte_char(server, stream == CompletionMode.STREAMED)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
 @pytest.mark.parametrize("template_name,n_predict,tools,tool_choice", [
@@ -424,6 +638,14 @@ def do_test_weather(server: ServerProcess, **kwargs):
     assert re.match('^Istanbul(( |, ?)(TR|Turkey|Türkiye))?$', location), f'Expected Istanbul for location, got {location}'
 
 
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+def test_weather_fast(stream: CompletionMode):
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    do_test_weather(server, stream=stream == CompletionMode.STREAMED, max_tokens=256, temperature=0.0, top_k=1, top_p=1.0)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
 @pytest.mark.parametrize("result_override,n_predict,hf_repo,template_override", [
@@ -518,6 +740,14 @@ def do_test_calc_result(server: ServerProcess, result_override: str | None, n_pr
     else:
         assert re.match('^[\\s\\S]*?((That\'s|\\bis) (approximately )?)?\\b0\\.(5\\b|56\\b|556)', content), \
             f'Expected something like "The y coordinate is 0.56.", got {content}'
+
+
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+def test_calc_result_fast(stream: CompletionMode):
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    do_test_calc_result(server, None, 256, stream=stream == CompletionMode.STREAMED, temperature=0.0, top_k=1, top_p=1.0)
 
 
 @pytest.mark.slow
@@ -643,3 +873,62 @@ def do_test_hello_world(server: ServerProcess, **kwargs):
     code = actual_arguments["code"]
     assert isinstance(code, str), f"Expected code to be a string, got {type(code)}: {json.dumps(code)}"
     assert re.match(r'''print\(("[Hh]ello,? [Ww]orld!?"|'[Hh]ello,? [Ww]orld!?')\)''', re.sub(r'#.*\n?', '', code)), f'Expected hello world, got {code}'
+
+
+@pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
+def test_hello_world_fast(stream: CompletionMode):
+    global server
+    server = ServerPreset.small_test()
+    server.start()
+    do_test_hello_world(server, stream=stream == CompletionMode.STREAMED, max_tokens=256, temperature=0.0, top_k=1, top_p=1.0)
+
+
+SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "tool_search",
+        "description": "Search for available tools by keyword",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+    },
+}
+PURCHASE_FUNCTION = {
+    "name": "markItemPurchased",
+    "description": "Mark an item as purchased",
+    "parameters": {"type": "object", "properties": {"id": {"type": "string"}, "qty": {"type": "integer"}}},
+}
+
+PURCHASE_TOOL = {"type": "function", "function": PURCHASE_FUNCTION}
+
+
+def count_deferred_tokens(tools, tool_content):
+    res = server.make_request("POST", "/chat/completions/input_tokens", data={
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "Mark item abc as purchased"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "tool_search", "arguments": "{\"query\": \"purchase\"}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": tool_content},
+        ],
+    })
+    assert res.status_code == 200, res.body
+    return res.body["input_tokens"]
+
+
+def test_deferred_tool_reference():
+    """A defer_loading tool is withheld from the system prompt, a tool_reference reveals its definition"""
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/LFM3.jinja'
+    server.start()
+
+    deferred = {"type": "function", "function": {**PURCHASE_FUNCTION, "defer_loading": True}}
+    tools = [SEARCH_TOOL, deferred]
+
+    # withheld from the system prompt
+    assert count_deferred_tokens(tools, "none") == count_deferred_tokens([SEARCH_TOOL], "none")
+
+    # the reference renders like the definition sent inline
+    by_reference = count_deferred_tokens(tools, [{"type": "tool_reference", "name": "markItemPurchased"}])
+    inline = count_deferred_tokens(tools, "<additional_tools>\n" + json.dumps(PURCHASE_FUNCTION) + "\n</additional_tools>")
+    assert by_reference == inline

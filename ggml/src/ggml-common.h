@@ -74,11 +74,20 @@ typedef sycl::half2 ggml_half2;
 #if defined(GGML_COMMON_DECL)
 
 #ifndef __cplusplus
+#if !defined(__STDC_VERSION__) || (__STDC_VERSION__ < 202311L)
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
 #ifndef static_assert
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201100L)
 #define static_assert(cond, msg) _Static_assert(cond, msg)
 #else
 #define static_assert(cond, msg) struct global_scope_noop_trick
+#endif
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic pop
 #endif
 #endif
 #endif // __cplusplus
@@ -99,6 +108,15 @@ typedef sycl::half2 ggml_half2;
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
 
+#define QI_TQ1_0 (QK_K / 32)
+#define QR_TQ1_0 1
+
+#define QI_TQ2_0 (QK_K / 32)
+#define QR_TQ2_0 1
+
+#define QI_PTQ1_0 (QK_PTQ1_0 / 32)
+#define QR_PTQ1_0 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -111,6 +129,9 @@ typedef sycl::half2 ggml_half2;
 
 #define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
 #define QR_NVFP4 2
+
+#define QI_ROCMFP4 (QK_ROCMFP4 / (4 * QR_ROCMFP4))
+#define QR_ROCMFP4 2
 
 #define QI5_0 (QK5_0 / (4 * QR5_0))
 #define QR5_0 2
@@ -198,6 +219,11 @@ typedef struct {
 } block_q4_0;
 static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "wrong q4_0 block size/padding");
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnested-anon-types"
+#endif
+
 #define QK4_1 32
 typedef struct {
     GGML_EXTENSION union {
@@ -225,6 +251,23 @@ typedef struct {
     uint8_t qs[QK_NVFP4/2];           // packed 4-bit E2M1 values (32 bytes)
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
+
+#define QK_ROCMFP4 32
+// AMD-tuned compact layout: 16 bytes of packed E2M1-derived 4-bit codes, then
+// one unsigned E4M3 scale byte per 16-weight half block.
+typedef struct {
+    uint8_t qs[QK_ROCMFP4/2];
+    uint8_t e[2];
+} block_rocmfp4;
+static_assert(sizeof(block_rocmfp4) == QK_ROCMFP4/2 + 2*sizeof(uint8_t), "wrong rocmfp4 block size/padding");
+
+// Speed-focused layout: same 32 packed ROCmFP4 nibbles, but one UE4M3 scale
+// for the whole block.
+typedef struct {
+    uint8_t qs[QK_ROCMFP4/2];
+    uint8_t e;
+} block_rocmfp4_fast;
+static_assert(sizeof(block_rocmfp4_fast) == QK_ROCMFP4/2 + sizeof(uint8_t), "wrong rocmfp4 fast block size/padding");
 
 #define QK5_0 32
 typedef struct {
@@ -286,6 +329,15 @@ typedef struct {
     ggml_half d;
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
+
+// Same trit packing as TQ1_0, with one scale per 128 weights instead of per 256
+#define QK_PTQ1_0 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5]; // 5 elements per byte (3^5 = 243 < 256)
+    uint8_t qh[QK_PTQ1_0 / 64];                       // 4 elements per byte
+    ggml_half d;
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
 
 //
 // Super-block quantization structures
@@ -354,6 +406,10 @@ typedef struct {
     uint8_t qs[QK_K/2];           // quants, low 4 bits
 } block_q5_K;
 static_assert(sizeof(block_q5_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2 + QK_K/8, "wrong q5_K block size/padding");
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 // 6-bit quantization
 // weight is represented as x = a * q
@@ -1128,10 +1184,59 @@ GGML_TABLE_BEGIN(int8_t, kvalues_fp4, 16)
 GGML_TABLE_END()
 #define kvalues_mxfp4 kvalues_fp4
 
+// ROCmFP4 uses an E2M1-derived value set with the largest level retuned from
+// 12 to 10, plus dual half-block UE4M3 scales. Keeping this separate from
+// MXFP4 lets the experimental Strix Halo format evolve without changing stock
+// MXFP4/NVFP4 behavior.
+GGML_TABLE_BEGIN(int8_t, kvalues_rocmfp4, 16)
+    0, 1, 2, 3, 4, 6, 8, 10, 0, -1, -2, -3, -4, -6, -8, -10,
+GGML_TABLE_END()
+
+// ROCmFP4 UE4M3 "half-scale" values for the finite scale bytes 0x00..0x7e (127
+// entries): the subnormal run (byte>>3 == 0, value M*2^-10) followed by 15
+// normal exponent groups (value (8+M)*2^(e-10), e=1..15). This is the single
+// source of truth shared by both materializations of the table: the CPU
+// quantizer scale-search table (ggml-quants.c) and the opt-in GPU
+// constant-memory LUT (ggml-cuda/common.cuh). Each backend stamps its own
+// storage-qualified array from this list so the two can never drift.
+#define GGML_ROCMFP4_SCALE_UE4M3_HALF_LIST \
+    (0) * 0x1p-10f, (1) * 0x1p-10f, (2) * 0x1p-10f, (3) * 0x1p-10f, \
+    (4) * 0x1p-10f, (5) * 0x1p-10f, (6) * 0x1p-10f, (7) * 0x1p-10f, \
+    (8 + 0) * 0x1p-10f, (8 + 1) * 0x1p-10f, (8 + 2) * 0x1p-10f, (8 + 3) * 0x1p-10f, \
+    (8 + 4) * 0x1p-10f, (8 + 5) * 0x1p-10f, (8 + 6) * 0x1p-10f, (8 + 7) * 0x1p-10f, \
+    (8 + 0) * 0x1p-9f, (8 + 1) * 0x1p-9f, (8 + 2) * 0x1p-9f, (8 + 3) * 0x1p-9f, \
+    (8 + 4) * 0x1p-9f, (8 + 5) * 0x1p-9f, (8 + 6) * 0x1p-9f, (8 + 7) * 0x1p-9f, \
+    (8 + 0) * 0x1p-8f, (8 + 1) * 0x1p-8f, (8 + 2) * 0x1p-8f, (8 + 3) * 0x1p-8f, \
+    (8 + 4) * 0x1p-8f, (8 + 5) * 0x1p-8f, (8 + 6) * 0x1p-8f, (8 + 7) * 0x1p-8f, \
+    (8 + 0) * 0x1p-7f, (8 + 1) * 0x1p-7f, (8 + 2) * 0x1p-7f, (8 + 3) * 0x1p-7f, \
+    (8 + 4) * 0x1p-7f, (8 + 5) * 0x1p-7f, (8 + 6) * 0x1p-7f, (8 + 7) * 0x1p-7f, \
+    (8 + 0) * 0x1p-6f, (8 + 1) * 0x1p-6f, (8 + 2) * 0x1p-6f, (8 + 3) * 0x1p-6f, \
+    (8 + 4) * 0x1p-6f, (8 + 5) * 0x1p-6f, (8 + 6) * 0x1p-6f, (8 + 7) * 0x1p-6f, \
+    (8 + 0) * 0x1p-5f, (8 + 1) * 0x1p-5f, (8 + 2) * 0x1p-5f, (8 + 3) * 0x1p-5f, \
+    (8 + 4) * 0x1p-5f, (8 + 5) * 0x1p-5f, (8 + 6) * 0x1p-5f, (8 + 7) * 0x1p-5f, \
+    (8 + 0) * 0x1p-4f, (8 + 1) * 0x1p-4f, (8 + 2) * 0x1p-4f, (8 + 3) * 0x1p-4f, \
+    (8 + 4) * 0x1p-4f, (8 + 5) * 0x1p-4f, (8 + 6) * 0x1p-4f, (8 + 7) * 0x1p-4f, \
+    (8 + 0) * 0x1p-3f, (8 + 1) * 0x1p-3f, (8 + 2) * 0x1p-3f, (8 + 3) * 0x1p-3f, \
+    (8 + 4) * 0x1p-3f, (8 + 5) * 0x1p-3f, (8 + 6) * 0x1p-3f, (8 + 7) * 0x1p-3f, \
+    (8 + 0) * 0x1p-2f, (8 + 1) * 0x1p-2f, (8 + 2) * 0x1p-2f, (8 + 3) * 0x1p-2f, \
+    (8 + 4) * 0x1p-2f, (8 + 5) * 0x1p-2f, (8 + 6) * 0x1p-2f, (8 + 7) * 0x1p-2f, \
+    (8 + 0) * 0x1p-1f, (8 + 1) * 0x1p-1f, (8 + 2) * 0x1p-1f, (8 + 3) * 0x1p-1f, \
+    (8 + 4) * 0x1p-1f, (8 + 5) * 0x1p-1f, (8 + 6) * 0x1p-1f, (8 + 7) * 0x1p-1f, \
+    (8 + 0) * 0x1p+0f, (8 + 1) * 0x1p+0f, (8 + 2) * 0x1p+0f, (8 + 3) * 0x1p+0f, \
+    (8 + 4) * 0x1p+0f, (8 + 5) * 0x1p+0f, (8 + 6) * 0x1p+0f, (8 + 7) * 0x1p+0f, \
+    (8 + 0) * 0x1p+1f, (8 + 1) * 0x1p+1f, (8 + 2) * 0x1p+1f, (8 + 3) * 0x1p+1f, \
+    (8 + 4) * 0x1p+1f, (8 + 5) * 0x1p+1f, (8 + 6) * 0x1p+1f, (8 + 7) * 0x1p+1f, \
+    (8 + 0) * 0x1p+2f, (8 + 1) * 0x1p+2f, (8 + 2) * 0x1p+2f, (8 + 3) * 0x1p+2f, \
+    (8 + 4) * 0x1p+2f, (8 + 5) * 0x1p+2f, (8 + 6) * 0x1p+2f, (8 + 7) * 0x1p+2f, \
+    (8 + 0) * 0x1p+3f, (8 + 1) * 0x1p+3f, (8 + 2) * 0x1p+3f, (8 + 3) * 0x1p+3f, \
+    (8 + 4) * 0x1p+3f, (8 + 5) * 0x1p+3f, (8 + 6) * 0x1p+3f, (8 + 7) * 0x1p+3f, \
+    (8 + 0) * 0x1p+4f, (8 + 1) * 0x1p+4f, (8 + 2) * 0x1p+4f, (8 + 3) * 0x1p+4f, \
+    (8 + 4) * 0x1p+4f, (8 + 5) * 0x1p+4f, (8 + 6) * 0x1p+4f
+
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
-#if defined(GGML_COMMON_IMPL_C)
+#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
 GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,

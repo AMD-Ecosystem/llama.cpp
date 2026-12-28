@@ -11,17 +11,23 @@ on:
       - master
       - gfx11 # ROCm fork-local, DO NOT UPSTREAM
 
+cache-mode: none
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   model-naming:
-    # ROCm fork-local: upstream uses [self-hosted, fast] runners that don't
-    # exist in this fork. DO NOT UPSTREAM this runner change.
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
     steps:
       - uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
       - name: Check model naming conventions
         run: |
           python3 - << 'EOF'

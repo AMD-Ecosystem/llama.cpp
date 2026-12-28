@@ -4,11 +4,11 @@
 #include "chat.h"
 #include "common.h"
 #include "log.h"
-#include "nlohmann/json.hpp"
 #include "peg-parser.h"
 
 #include <algorithm>
 #include <cctype>
+#include <numeric>
 #include <ostream>
 #include <sstream>
 
@@ -17,7 +17,7 @@
 #define ANSI_ORANGE "\033[1m\x1b[38;5;214m"
 #define ANSI_RED    "\033[1m\x1b[38;5;196m"
 
-using json = nlohmann::ordered_json;
+using json = common_json;
 
 namespace autoparser {
 
@@ -124,16 +124,16 @@ static std::vector<std::function<void(const common_chat_template & tmpl, autopar
               analysis.tools.format.section_end    = "";
               analysis.tools.format.per_call_start = "<TOOLCALL>";
               analysis.tools.format.per_call_end   = "</TOOLCALL>";
+              analysis.tools.format.tools_array_wrapped = true;
               analysis.content.mode                = content_mode::PLAIN;
               analysis.content.start               = "";
               analysis.content.end                 = "";
               analysis.reasoning.mode              = reasoning_mode::TAG_BASED;
-              analysis.reasoning.start             = "<think>\n\n";
+              analysis.reasoning.start             = "<think>\n";
               analysis.reasoning.end               = "</think>";
               analysis.assistant_start             = "<SPECIAL_11>Assistant";
               analysis.user_start                  = "<SPECIAL_11>User";
               analysis.preserved_tokens.clear();
-              analysis.preserved_tokens.push_back("<SPECIAL_12>");
               analysis.preserved_tokens.push_back("<SPECIAL_11>");
               analysis.preserved_tokens.push_back("</think>");
               analysis.preserved_tokens.push_back("<TOOLCALL>");
@@ -173,6 +173,34 @@ static std::vector<std::function<void(const common_chat_template & tmpl, autopar
               LOG_DBG(ANSI_ORANGE "[Patch: JSON name/parameters tool instruction]\n" ANSI_RESET);
           }
       },
+      // Laguna (poolside) - the v4 chat template renders reasoning and tool-arg
+      // delimiters with formatting whitespace ("<think>\n", "</arg_value>\n") that
+      // the model does not emit, so the inferred delimiters carry a spurious
+      // newline and never match the model output. Trim to the bare tag. (v8
+      // renders without the whitespace, so this is a no-op there.)
+      [](const common_chat_template & tmpl, autoparser & analysis) -> void {
+          if (tmpl.src.find("laguna_glm_thinking") != std::string::npos) {
+              analysis.reasoning.start              = trim_whitespace(analysis.reasoning.start);
+              analysis.reasoning.end                = trim_whitespace(analysis.reasoning.end);
+              analysis.tools.arguments.value_prefix = trim_whitespace(analysis.tools.arguments.value_prefix);
+              analysis.tools.arguments.value_suffix = trim_whitespace(analysis.tools.arguments.value_suffix);
+              analysis.tools.arguments.separator    = trim_whitespace(analysis.tools.arguments.separator);
+              analysis.tools.arguments.tolerate_intertag_whitespace = true;
+              // The CONTROL/eot </assistant> token only halts generation when emitted as the
+              // single token; after tool calls the model can spell it out as text tokens.
+              // A literal stop string catches it either way.
+              analysis.additional_stops.push_back("</assistant>");
+              LOG_DBG(ANSI_ORANGE "[Patch: Laguna]\n" ANSI_RESET);
+          }
+      },
+      // Bailing V3
+      [](const common_chat_template & tmpl, autoparser & analysis) -> void {
+          if (tmpl.src.find("Bailing V3 chat template") != std::string::npos) {
+              analysis.tools.arguments.value_suffix = trim_whitespace(analysis.tools.arguments.value_suffix);
+              analysis.tools.arguments.tolerate_intertag_whitespace = true;
+              LOG_DBG(ANSI_ORANGE "[Patch: Bailing V3]\n" ANSI_RESET);
+          }
+      },
 
     });
 
@@ -199,25 +227,42 @@ static json user_msg = json{
     { "content", USER_MSG }
 };
 
-static json build_tool_call(const std::string & name, const json & args, const std::string & id = CALL_ID_001) {
+static json build_tool_call(const common_chat_template & tmpl, const std::string & name, const json & args, const std::string & id = CALL_ID_001) {
+    const json arguments = tmpl.original_caps().supports_object_arguments ? args : json(args.dump());
     return json{
-        { "id",       id                                              },
-        { "type",     "function"                                      },
-        { "function", json{ { "name", name }, { "arguments", args } } }
+        { "id",       id                                                   },
+        { "type",     "function"                                           },
+        { "function", json{ { "name", name }, { "arguments", arguments } } }
     };
 }
 
-static json first_tool_call_zero_args         = build_tool_call(FUN_FIRST, json::object(), CALL_ID_001);
-static json first_tool_call_one_arg           = build_tool_call(FUN_FIRST, {{ ARG_FIRST, "XXXX" }}, CALL_ID_001);
-static json first_tool_call_one_arg_other_val = build_tool_call(FUN_FIRST, {{ ARG_FIRST, "YYYY" }}, CALL_ID_001);
-static json first_tool_call_other_arg         = build_tool_call(FUN_FIRST, {{ ARG_SECOND, "YYYY" }}, CALL_ID_001);
+static json first_tool_call_zero_args(const common_chat_template & tmpl) {
+    return build_tool_call(tmpl, FUN_FIRST, json::object(), CALL_ID_001);
+}
 
-static json first_tool_call =
-    build_tool_call(FUN_FIRST, json{{ ARG_FIRST,  "XXXX" }, { ARG_SECOND, "YYYY" }}, CALL_ID_001);
-static json second_tool_call =
-    build_tool_call(FUN_SECOND, json{ { ARG_FIRST,  "XXXX" }, { ARG_SECOND, "YYYY" }}, CALL_ID_002);
-static json first_tool_call_alt_id =
-    build_tool_call(FUN_FIRST, json{{ ARG_FIRST,  "XXXX" }, { ARG_SECOND, "YYYY" }}, CALL_ID_999);
+static json first_tool_call_one_arg(const common_chat_template & tmpl) {
+    return build_tool_call(tmpl, FUN_FIRST, json{{ ARG_FIRST, "XXXX" }}, CALL_ID_001);
+}
+
+static json first_tool_call_one_arg_other_val(const common_chat_template & tmpl) {
+    return build_tool_call(tmpl, FUN_FIRST, json{{ ARG_FIRST, "YYYY" }}, CALL_ID_001);
+}
+
+static json first_tool_call_other_arg(const common_chat_template & tmpl) {
+    return build_tool_call(tmpl, FUN_FIRST, json{{ ARG_SECOND, "YYYY" }}, CALL_ID_001);
+}
+
+static json first_tool_call(const common_chat_template & tmpl) {
+    return build_tool_call(tmpl, FUN_FIRST, json{{ ARG_FIRST, "XXXX" }, { ARG_SECOND, "YYYY" }}, CALL_ID_001);
+}
+
+static json second_tool_call(const common_chat_template & tmpl) {
+    return build_tool_call(tmpl, FUN_SECOND, json{{ ARG_FIRST, "XXXX" }, { ARG_SECOND, "YYYY" }}, CALL_ID_002);
+}
+
+static json first_tool_call_alt_id(const common_chat_template & tmpl) {
+    return build_tool_call(tmpl, FUN_FIRST, json{{ ARG_FIRST, "XXXX" }, { ARG_SECOND, "YYYY" }}, CALL_ID_999);
+}
 
 template <typename T>
 static std::string mode_to_str(T mode) {
@@ -259,6 +304,7 @@ void autoparser::analyze_template(const common_chat_template & tmpl) {
     LOG_DBG("per_call_end: '%s'\n", tools.format.per_call_end.c_str());
     LOG_DBG("func_name_prefix: '%s'\n", tools.function.name_prefix.c_str());
     LOG_DBG("func_name_suffix: '%s'\n", tools.function.name_suffix.c_str());
+    LOG_DBG("func_args_separator: '%s'\n", tools.function.args_separator.c_str());
     LOG_DBG("func_close: '%s'\n", tools.function.close.c_str());
     LOG_DBG("call_id_prefix: '%s'\n", tools.call_id.prefix.c_str());
     LOG_DBG("call_id_suffix: '%s'\n", tools.call_id.suffix.c_str());
@@ -302,6 +348,7 @@ void autoparser::collect_preserved_tokens() {
     add_token(tools.format.per_call_end);
     add_token(tools.function.name_prefix);
     add_token(tools.function.name_suffix);
+    add_token(tools.function.args_separator);
     add_token(tools.function.close);
     add_token(tools.arguments.start);
     add_token(tools.arguments.end);
@@ -595,7 +642,7 @@ void analyze_reasoning::compare_reasoning_scope() {
         { "content",           nullptr                                                                      },
         { "reasoning_content", THINKING_CONTENT                                                             },
         { "tool_calls",
-         json::array({ build_tool_call(FUN_FIRST, json{ { ARG_FIRST, "VVVV" }, { ARG_SECOND, "XXXX" } }) }) }
+         json::array({ build_tool_call(*tmpl, FUN_FIRST, json{ { ARG_FIRST, "VVVV" }, { ARG_SECOND, "XXXX" } }) }) }
     };
 
     template_params params;
@@ -656,7 +703,7 @@ analyze_content::analyze_content(const common_chat_template & tmpl, const analyz
     json assistant_with_tools = json{
         { "role",       "assistant" },
         { "content",    ""          },
-        { "tool_calls", json::array({ build_tool_call("test_func", json{ { "arg1", "value1" } }) }) }
+        { "tool_calls", json::array({ build_tool_call(tmpl, "test_func", json{ { "arg1", "value1" } }) }) }
     };
 
     json assistant_with_reasoning = json{
@@ -767,9 +814,9 @@ void analyze_tools::analyze_tool_calls(const analyze_reasoning & reasoning, bool
     };
 
     json assistant_with_tools = json{
-        { "role",       "assistant"                      },
-        { "content",    ""                               },
-        { "tool_calls", json::array({ first_tool_call }) }
+        { "role",       "assistant"                             },
+        { "content",    ""                                      },
+        { "tool_calls", json::array({ first_tool_call(*tmpl) }) }
     };
 
     template_params params;
@@ -857,15 +904,15 @@ void analyze_tools::analyze_tool_call_format(const std::string &       haystack,
 
 void analyze_tools::analyze_json_native_parallel_calls() {
     json assistant_one_tool = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call }) }
+        { "role",       "assistant"                             },
+        { "content",    ""                                      },
+        { "tool_calls", json::array({ first_tool_call(*tmpl) }) }
     };
 
     json assistant_two_tools = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call, second_tool_call }) }
+        { "role",       "assistant"                                                      },
+        { "content",    ""                                                               },
+        { "tool_calls", json::array({ first_tool_call(*tmpl), second_tool_call(*tmpl) }) }
     };
 
     template_params params;
@@ -899,7 +946,7 @@ void analyze_tools::analyze_tool_call_format_json_native(const std::string & cle
     int  json_end       = clean_haystack.find_last_of('}');
     std::string cut     = clean_haystack.substr(json_start, json_end - json_start + 1);
     json call_struct    = json::parse(cut);
-    auto register_field = [&](const std::string & prefix, const nlohmann::detail::iteration_proxy_value<json::iterator> & subel) {
+    auto register_field = [&](const std::string & prefix, const common_json_entry & subel) {
         if (subel.value().is_string() && std::string(subel.value()).find("call0000") != std::string::npos) {
             format.id_field = !prefix.empty() ? prefix + "." + subel.key() : subel.key();
         } else if (subel.value().is_string() && std::string(subel.value()) == fun_name_needle) {
@@ -1016,15 +1063,15 @@ void analyze_tools::analyze_tool_call_format_non_json(const std::string & clean_
 
 void analyze_tools::check_per_call_markers() {
     json assistant_one_tool = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call }) }
+        { "role",       "assistant"                             },
+        { "content",    ""                                      },
+        { "tool_calls", json::array({ first_tool_call(*tmpl) }) }
     };
 
     json assistant_two_tools = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call, second_tool_call }) }
+        { "role",       "assistant"                                                      },
+        { "content",    ""                                                               },
+        { "tool_calls", json::array({ first_tool_call(*tmpl), second_tool_call(*tmpl) }) }
     };
 
     template_params params;
@@ -1051,6 +1098,23 @@ void analyze_tools::check_per_call_markers() {
         format.section_start.clear();
         format.section_end.clear();
     }
+
+    if (!format.per_call_end.empty()) {
+        auto count_occurrences = [](const std::string & haystack, const std::string & needle) {
+            size_t count = 0;
+            for (size_t pos = haystack.find(needle); pos != std::string::npos;
+                 pos = haystack.find(needle, pos + needle.size())) {
+                count++;
+            }
+            return count;
+        };
+        size_t calls_one = count_occurrences(one_vs_two->output_A, format.per_call_end);
+        size_t calls_two = count_occurrences(one_vs_two->output_B, format.per_call_end);
+        if (calls_one > 0 && calls_one == calls_two) {
+            format.section_end = format.per_call_end;
+            format.per_call_end.clear();
+        }
+    }
 }
 
 void analyze_tools::extract_function_markers() {
@@ -1060,15 +1124,15 @@ void analyze_tools::extract_function_markers() {
     };
 
     json assistant_foofoo = json{
-        { "role",       "assistant"                      },
-        { "content",    ""                               },
-        { "tool_calls", json::array({ first_tool_call }) }
+        { "role",       "assistant"                             },
+        { "content",    ""                                      },
+        { "tool_calls", json::array({ first_tool_call(*tmpl) }) }
     };
 
     json assistant_barbar = json{
-        { "role",       "assistant"                       },
-        { "content",    ""                                },
-        { "tool_calls", json::array({ second_tool_call }) }
+        { "role",       "assistant"                              },
+        { "content",    ""                                       },
+        { "tool_calls", json::array({ second_tool_call(*tmpl) }) }
     };
 
     template_params params;
@@ -1132,6 +1196,17 @@ void analyze_tools::extract_function_markers() {
             auto suf_result = suffix_parser.parse_and_extract(diff.suffix);
             if (suf_result.result.success()) {
                 function.name_suffix += suf_result.tags["ext"];
+
+                auto arg_start = [&](common_peg_parser_builder &p) {
+                    return p.marker() + p.space() + p.choice({ p.literal(ARG_FIRST), p.literal(ARG_SECOND) });
+                };
+                auto sep_parser = build_tagged_peg_parser([&](common_peg_parser_builder &p) {
+                    return p.tag("sep", p.zero_or_more(p.negate(arg_start(p)) + p.any())) + arg_start(p);
+                });
+                auto sep_result = sep_parser.parse_and_extract(diff.suffix.substr(suf_result.tags["ext"].size()));
+                if (sep_result.result.success()) {
+                    function.args_separator = trim_whitespace(sep_result.tags["sep"]);
+                }
             }
         }
 
@@ -1192,15 +1267,15 @@ void analyze_tools::analyze_arguments() {
 
 void analyze_tools::extract_argument_name_markers() {
     json assistant_first_arg = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call_one_arg }) }
+        { "role",       "assistant"                                     },
+        { "content",    ""                                              },
+        { "tool_calls", json::array({ first_tool_call_one_arg(*tmpl) }) }
     };
 
     json assistant_second_arg = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call_other_arg }) }
+        { "role",       "assistant"                                       },
+        { "content",    ""                                                },
+        { "tool_calls", json::array({ first_tool_call_other_arg(*tmpl) }) }
     };
 
     template_params params;
@@ -1266,15 +1341,15 @@ void analyze_tools::extract_argument_name_markers() {
 
 void analyze_tools::extract_argument_value_markers() {
     json assistant_val_X = json{
-        { "role",       "assistant"                              },
-        { "content",    ""                                       },
-        { "tool_calls", json::array({ first_tool_call_one_arg }) }
+        { "role",       "assistant"                                     },
+        { "content",    ""                                              },
+        { "tool_calls", json::array({ first_tool_call_one_arg(*tmpl) }) }
     };
 
     json assistant_val_Y = json{
-        { "role",       "assistant"                                        },
-        { "content",    ""                                                 },
-        { "tool_calls", json::array({ first_tool_call_one_arg_other_val }) }
+        { "role",       "assistant"                                               },
+        { "content",    ""                                                        },
+        { "tool_calls", json::array({ first_tool_call_one_arg_other_val(*tmpl) }) }
     };
 
     template_params params;
@@ -1331,15 +1406,15 @@ void analyze_tools::extract_argument_value_markers() {
 
 void analyze_tools::extract_argument_separator() {
     json assistant_one_arg = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call_one_arg }) }
+        { "role",       "assistant"                                     },
+        { "content",    ""                                              },
+        { "tool_calls", json::array({ first_tool_call_one_arg(*tmpl) }) }
     };
 
     json assistant_two_args = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call }) }
+        { "role",       "assistant"                             },
+        { "content",    ""                                      },
+        { "tool_calls", json::array({ first_tool_call(*tmpl) }) }
     };
 
     template_params params;
@@ -1366,15 +1441,15 @@ void analyze_tools::extract_argument_separator() {
 
 void analyze_tools::extract_args_markers() {
     json assistant_no_args = json{
-        { "role",       "assistant"},
-        { "content",    ""         },
-        { "tool_calls", json::array({ first_tool_call_zero_args }) }
+        { "role",       "assistant"                                       },
+        { "content",    ""                                                },
+        { "tool_calls", json::array({ first_tool_call_zero_args(*tmpl) }) }
     };
 
     json assistant_with_args = json{
-        { "role",       "assistant"},
-        { "content",    ""         },
-        { "tool_calls", json::array({ first_tool_call_one_arg }) }
+        { "role",       "assistant"                                     },
+        { "content",    ""                                              },
+        { "tool_calls", json::array({ first_tool_call_one_arg(*tmpl) }) }
     };
 
     template_params params;
@@ -1427,15 +1502,15 @@ void analyze_tools::extract_args_markers() {
 
 void analyze_tools::extract_call_id_markers() {
     json assistant_id1 = json{
-        { "role",       "assistant" },
-        { "content",    ""                               },
-        { "tool_calls", json::array({ first_tool_call }) }
+        { "role",       "assistant"                             },
+        { "content",    ""                                      },
+        { "tool_calls", json::array({ first_tool_call(*tmpl) }) }
     };
 
     json assistant_id2 = json{
-        { "role",       "assistant" },
-        { "content",    ""          },
-        { "tool_calls", json::array({ first_tool_call_alt_id }) }
+        { "role",       "assistant"                                    },
+        { "content",    ""                                             },
+        { "tool_calls", json::array({ first_tool_call_alt_id(*tmpl) }) }
     };
 
     template_params params;

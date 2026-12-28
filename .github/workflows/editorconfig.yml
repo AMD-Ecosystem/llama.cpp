@@ -11,15 +11,17 @@ on:
       - master
       - gfx11 # ROCm fork-local, DO NOT UPSTREAM
 
+cache-mode: none
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   editorconfig:
-    # ROCm fork-local: upstream uses [self-hosted, fast] runners that don't
-    # exist in this fork. DO NOT UPSTREAM this runner change.
-    runs-on: ubuntu-24.04
+    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
     steps:
       - uses: actions/checkout@v6
       - uses: editorconfig-checker/action-editorconfig-checker@840e866d93b8e032123c23bac69dece044d4d84c # v2.2.0

@@ -7,12 +7,18 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
-      rocm_version:
-        description: 'ROCm version to use (e.g., 7.14.0a20260608) or "latest" to auto-detect'
+      build_set:
+        description: 'Which variants to build: nightly (A: gfx11 + latest nightly), weekly (C: gfx11 + pinned ROCm 10.0.0), or all.'
         required: false
-        default: 'latest'
+        default: 'nightly'
+        type: choice
+        options: [nightly, weekly, all]
+      rocm_version:
+        description: 'Override ROCm version for ALL built variants (e.g. 10.0.0a20260730). Empty = per-variant version.'
+        required: false
+        default: ''
       create_release:
-        description: 'Publish a dated GitHub Release (b<YYYYMMDD>) with the built binaries. Set true only for the nightly dispatch.'
+        description: 'Publish a dated per-variant GitHub Release (<base>-YYYYMMDD). Set true only for cron dispatches.'
         required: false
         default: 'false'
       roofline:
@@ -20,34 +26,86 @@ on:
         required: false
         default: 'true'
 
-# Tracks the latest multiarch ROCm nightly (auto-detected). The earlier pin to
-# 7.14.0a20260608 worked around a libhsa-runtime64 regression (build 1b2a555677)
-# that segfaulted in GpuAgent::InitDma on the gfx115x runners; that issue
-# (https://github.com/ROCm/TheRock/issues/5763) is now resolved. Pass an explicit
-# rocm_version (e.g. 7.14.0a20260608) to pin a specific nightly again.
+# Two build variants (see the `setup` job matrix). Each publishes a DATED,
+# persistent release tag (<base>-YYYYMMDD) so older builds stay downloadable for
+# issue repro; prune old releases manually if storage becomes a concern.
+#   A  gfx11 + latest nightly ROCm -> gfx11-rocm-nightly-YYYYMMDD  (nightly)
+#   C  gfx11 + pinned ROCm 10.0.0 -> gfx11-rocm-100-YYYYMMDD      (weekly)
 #
-# Nightly is driven externally (GitHub cron only fires from the default branch).
-# On a host you control, with `gh` authenticated (token scope: repo + workflow):
-#   0 13 * * *  gh workflow run build-gfx11-rocm.yml --repo ROCm/llama.cpp --ref gfx11 -f rocm_version=latest
+# ROCm versions resolve at nightly.repo.amd.com/rocm/core/tarball/.
+# Pinned/minor versions absent there use rocm.nightlies.amd.com/tarball-multi-arch/:
+#   latest              -> highest therock-dist-linux-multiarch-*.tar.gz overall
+#   10.0.0a20260730     -> final available TheRock build of ROCm 10.0.0, pinned
+# An explicit rocm_version input overrides the version for every variant.
+#
+# push/PR build only variant A's shape (triggering ref + latest) and never release.
+# The pinned ROCm variant builds via external cron (GitHub cron only fires from the default
+# branch). On a host you control, with `gh` authenticated (token scope: repo + workflow):
+#   # nightly (variant A)
+#   7 13 * * *  gh workflow run build-gfx11-rocm.yml --repo AMD-Ecosystem/llama.cpp --ref gfx11 -f build_set=nightly -f create_release=true
+#   # weekly Thursday (variant C), ready ahead of weekend regressions
+#   7  9 * * 4  gh workflow run build-gfx11-rocm.yml --repo AMD-Ecosystem/llama.cpp --ref gfx11 -f build_set=weekly  -f create_release=true
 
 env:
-  ROCM_VERSION: ${{ github.event.inputs.rocm_version || 'latest' }}
   # Default ON so push/PR/cron (non-dispatch) runs keep roofline, matching prior
   # always-on behavior; a workflow_dispatch can pass 'false' for a lean build.
   ROOFLINE: ${{ github.event.inputs.roofline || 'true' }}
 
 jobs:
-  build-ubuntu:
+  setup:
     runs-on: ubuntu-24.04
-    # Single multiarch build: one fat binary covering all current CI arches,
-    # sourced from TheRock's multiarch tarball (arch-neutral host + per-arch
-    # Tensile DBs). gfx1100-1103 (RDNA3 desktop + Hawk Point/Phoenix 760M/780M),
-    # gfx1150/1151/1153 (RDNA3.5 Strix APUs).
-    env:
-      GPU_TARGETS: gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1153
     outputs:
-      rocm_version: ${{ steps.set-outputs.outputs.rocm_version }}
-      llamacpp_commit_hash: ${{ steps.set-outputs.outputs.llamacpp_commit_hash }}
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+    - name: Compute build matrix
+      id: set-matrix
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BUILD_SET: ${{ github.event.inputs.build_set || 'nightly' }}
+        ROCM_OVERRIDE: ${{ github.event.inputs.rocm_version || '' }}
+      run: |
+        # Variant definitions. ref="" means "the ref that triggered this run"
+        # (used for push/PR so CI builds the pushed code, not gfx11 tip).
+        # rocm_channel is overridden wholesale when ROCM_OVERRIDE is set.
+        # Each variant publishes a DATED, persistent release tag (<base>-YYYYMMDD)
+        # so older nightlies stay reproducible; prune manually if storage grows.
+        d="$(date -u +%Y%m%d)"
+        a_ch="latest"; c_ch="10.0.0a20260730"
+        if [ -n "$ROCM_OVERRIDE" ]; then
+          a_ch="$ROCM_OVERRIDE"; c_ch="$ROCM_OVERRIDE"
+        fi
+        A="{\"variant\":\"A\",\"ref\":\"\",\"rocm_channel\":\"$a_ch\",\"tag\":\"gfx11-rocm-nightly-$d\"}"
+        C="{\"variant\":\"C\",\"ref\":\"gfx11\",\"rocm_channel\":\"$c_ch\",\"tag\":\"gfx11-rocm-100-$d\"}"
+
+        if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          case "$BUILD_SET" in
+            nightly) entries="$A" ;;
+            weekly)  entries="$C" ;;
+            all)     entries="$A,$C" ;;
+            *)       echo "Unknown build_set: $BUILD_SET" >&2; exit 1 ;;
+          esac
+        else
+          # push / pull_request: single leg, triggering ref (ref=""), latest ROCm.
+          entries="$A"
+        fi
+
+        matrix="{\"include\":[$entries]}"
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+        echo "Build matrix: $matrix"
+
+  build-ubuntu:
+    needs: setup
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    # Single multiarch build per variant: one fat binary covering all current CI
+    # arches, sourced from TheRock's multiarch tarball (arch-neutral host +
+    # per-arch Tensile DBs). gfx1100-1103 (RDNA3 desktop + Hawk Point/Phoenix
+    # 760M/780M), gfx1150/1151/1152/1153 (RDNA3.5 Strix APUs).
+    env:
+      GPU_TARGETS: gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153
+      ROCM_VERSION: ${{ matrix.rocm_channel }}
 
     steps:
     - name: Free disk space
@@ -56,6 +114,11 @@ jobs:
 
     - name: Checkout repository
       uses: actions/checkout@v4
+      with:
+        # Empty ref (variant A on push/PR) checks out the triggering ref; variant C
+        # pins gfx11 explicitly. Full history so rev-parse is meaningful.
+        ref: ${{ matrix.ref }}
+        fetch-depth: 0
 
     - name: Set up Node.js (for llama-ui build from source)
       uses: actions/setup-node@v6
@@ -85,16 +148,67 @@ jobs:
 
     - name: Download and extract multiarch ROCm directly to /opt/rocm
       run: |
-        rocm_version="${{ env.ROCM_VERSION }}"
-        base_url="https://rocm.nightlies.amd.com/tarball-multi-arch"
+        rocm_channel="${{ env.ROCM_VERSION }}"
+        rocm_version="$rocm_channel"
+        base_url="https://nightly.repo.amd.com/rocm/core/tarball"
+        legacy_url="https://rocm.nightlies.amd.com/tarball-multi-arch"
+        if [ "$rocm_version" != "latest" ] && [[ ! "$rocm_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+          # Older pinned builds remain in the legacy index.
+          code=$(curl -sIL -o /dev/null -w '%{http_code}' "$base_url/therock-dist-linux-multiarch-${rocm_version}.tar.gz") || {
+            echo "Cannot probe $base_url (HTTP $code)" >&2
+            exit 1
+          }
+          case "$code" in
+            200) ;;
+            404) base_url="$legacy_url" ;;
+            *) echo "Cannot probe $base_url (HTTP $code)" >&2; exit 1 ;;
+          esac
+        fi
 
+        # Channel resolution:
+        #   latest        -> highest multiarch tarball overall
+        #   X.Y             -> highest tarball on that minor line. Matched on the
+        #                      "multiarch-X.Y." prefix.
+        #   X.Y.Z(a|rc)N  -> pinned full version, used verbatim (no detection)
+        detect=false
+        version_prefix=""
         if [ "$rocm_version" = "latest" ]; then
-          echo "Auto-detecting latest multiarch ROCm version"
+          detect=true
+        elif [[ "$rocm_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+          detect=true
+          version_prefix="therock-dist-linux-multiarch-${rocm_version}."
+        fi
+
+        if [ "$detect" = true ]; then
+          echo "Auto-detecting multiarch ROCm version (channel: $rocm_version)"
           # The multiarch host serves an HTML index (not S3 XML); scrape the
-          # multiarch tarball names from it.
-          files=$(curl -s "$base_url/" \
+          # multiarch tarball names, then (for a X.Y channel) keep only that line.
+          index=$(curl -fsSL "$base_url/") || {
+            echo "Cannot read $base_url/" >&2
+            exit 1
+          }
+          files=$(printf '%s\n' "$index" \
             | grep -oE 'therock-dist-linux-multiarch-[0-9]+\.[0-9]+\.[0-9]+(a|rc)[0-9]+\.tar\.gz' \
             | sort -u)
+          if [ -n "$version_prefix" ]; then
+            files=$(printf '%s\n' "$files" | grep -F "$version_prefix" || true)
+            if [ -z "$files" ]; then
+              base_url="$legacy_url"
+              index=$(curl -fsSL "$base_url/") || {
+                echo "Cannot read $base_url/" >&2
+                exit 1
+              }
+              files=$(printf '%s\n' "$index" \
+                | grep -oE 'therock-dist-linux-multiarch-[0-9]+\.[0-9]+\.[0-9]+(a|rc)[0-9]+\.tar\.gz' \
+                | sort -u)
+              files=$(printf '%s\n' "$files" | grep -F "$version_prefix" || true)
+            fi
+          fi
+
+          if [ -z "$files" ]; then
+            echo "No multiarch tarballs found for channel '$rocm_version'" >&2
+            exit 1
+          fi
 
           latest_file=""
           latest_major=0
@@ -153,12 +267,27 @@ jobs:
           fi
         fi
 
+        if [ "$rocm_channel" = "latest" ]; then
+          if [[ ! "$rocm_version" =~ a([0-9]{4})([0-9]{2})([0-9]{2})$ ]]; then
+            echo "Cannot determine nightly build date: $rocm_version" >&2
+            exit 1
+          fi
+          build_date="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+          build_epoch=$(date -u -d "$build_date" +%s)
+          today_epoch=$(date -u -d "$(date -u +%F)" +%s)
+          age_days=$(( (today_epoch - build_epoch) / 86400 ))
+          if [ "$age_days" -lt 0 ] || [ "$age_days" -gt 7 ]; then
+            echo "ROCm nightly $rocm_version is $age_days days old; expected 0-7 days" >&2
+            exit 1
+          fi
+        fi
+
         rocm_url="$base_url/therock-dist-linux-multiarch-${rocm_version}.tar.gz"
         echo "DETECTED_ROCM_VERSION=$rocm_version" >> $GITHUB_ENV
 
         # The multiarch tarball (~11.5 GB) ships device code for ALL 26 GPU
         # arches: every arch's .kpack plus per-arch rocBLAS/hipBLASLt Tensile DBs.
-        # This consumer build only needs the 7 RDNA3/3.5 arches in GPU_TARGETS and
+        # This consumer build only needs the 8 RDNA3/3.5 arches in GPU_TARGETS and
         # uses the GEMM (Tensile) path, which works without .kpack files. So we
         # stream-extract and prune at the tar level: drop ALL .kpack, and drop the
         # Tensile DBs of every arch not in our target set. This keeps the runner
@@ -167,7 +296,7 @@ jobs:
         # names, hence the leading "./".
         drop_arches="gfx900 gfx906 gfx908 gfx90a gfx942 gfx950 \
           gfx1010 gfx1011 gfx1012 gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036 \
-          gfx1152 gfx1200 gfx1201"
+          gfx1200 gfx1201"
         excludes=(--exclude='./.kpack' --exclude='./.kpack/*')
         for a in $drop_arches; do
           excludes+=("--exclude=./lib/*/library/${a}")
@@ -177,7 +306,8 @@ jobs:
 
         echo "Streaming multiarch ROCm from: $rocm_url (pruning .kpack + non-target arches)"
         sudo mkdir -p /opt/rocm
-        curl -sL "$rocm_url" | sudo tar --use-compress-program=gzip -xf - \
+        set -o pipefail
+        curl -fL "$rocm_url" | sudo tar --use-compress-program=gzip -xf - \
           -C /opt/rocm --strip-components=1 "${excludes[@]}"
 
         echo "Retained rocBLAS Tensile arch dirs:"
@@ -219,7 +349,9 @@ jobs:
       # so PRs read but don't thrash the shared store.
       uses: ggml-org/ccache-action@v1.2.21
       with:
-        key: gfx11-rocm-multiarch
+        # Per-variant key: the two variants use different ROCm compilers, so a
+        # shared key would thrash. Keep each on its own store.
+        key: gfx11-rocm-multiarch-${{ matrix.variant }}
         evict-old-files: 7d
         save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/gfx11' }}
 
@@ -240,6 +372,8 @@ jobs:
           -DGPU_TARGETS="$gpu_targets" \
           -DBUILD_SHARED_LIBS=ON \
           -DLLAMA_BUILD_TESTS=OFF \
+          -DLLAMA_BUILD_UI=ON \
+          -DLLAMA_USE_PREBUILT_UI=OFF \
           -DGGML_HIP=ON \
           -DGGML_OPENMP=OFF \
           -DGGML_CUDA_FORCE_CUBLAS=OFF \
@@ -252,6 +386,7 @@ jobs:
           -DCMAKE_SYSTEM_NAME=Linux
 
         cmake --build . -j $(nproc)
+        test -s ui/apps/chat/dist/index.html
 
     - name: Copy ROCm core libs to build directory
       run: |
@@ -290,6 +425,12 @@ jobs:
         cp -v /opt/rocm/lib/librocsolver.so* "$build_bin_path/" 2>/dev/null || echo "librocsolver.so* not found"
         cp -v /opt/rocm/lib/libroctx64.so* "$build_bin_path/" 2>/dev/null || echo "libroctx64.so* not found"
         cp -v /opt/rocm/lib/libhipblaslt.so* "$build_bin_path/" 2>/dev/null || echo "libhipblaslt.so* not found"
+        # liborigami is a hard DT_NEEDED of libhipblaslt as of ROCm 7.15 (new
+        # hipBLASLt kernel-selection lib). Omitting it makes llama-bench/llama-server
+        # fail to load (liborigami.so.1: cannot open shared object file). The
+        # transitive-closure backstop below would also catch it, but keep the
+        # explicit copy so the intent is greppable alongside the other hipblaslt libs.
+        cp -v /opt/rocm/lib/liborigami.so* "$build_bin_path/" 2>/dev/null || echo "liborigami.so* not found"
         cp -v /opt/rocm/lib/rocm_sysdeps/lib/librocm_sysdeps_liblzma.so* "$build_bin_path/" 2>/dev/null || echo "librocm_sysdeps_liblzma.so* not found"
         cp -v /opt/rocm/lib/librocprofiler-register.so* "$build_bin_path/" 2>/dev/null || echo "librocprofiler-register.so* not found"
         # Roofline builds dlopen librocprofiler-sdk.so.1 at runtime (ggml-cuda-roofline.cpp);
@@ -322,6 +463,44 @@ jobs:
           || cp -v "$(gcc -print-file-name=libatomic.so.1)" "$build_bin_path/" 2>/dev/null \
           || echo "libatomic.so.1 not found"
 
+        # Transitive-closure backstop for the hand-maintained copy list above.
+        # A ROCm bump can add a new DT_NEEDED to a bundled lib (e.g. 7.15 added
+        # liborigami.so.1 to libhipblaslt); if it isn't in the list, the release
+        # ships broken. Here we ldd every bundled binary against the release dir
+        # and, for any "=> not found" dep that exists somewhere under
+        # /opt/rocm/lib, copy it in — repeating until no new libs are pulled in.
+        # Only ROCm-provided deps are auto-bundled; genuinely external libs
+        # (libc/libm/... provided by the runner) are left alone.
+        echo "Resolving remaining ROCm deps via ldd closure..."
+        rocm_lib_roots="/opt/rocm/lib /opt/rocm/lib/rocm_sysdeps/lib /opt/rocm/lib/llvm/lib"
+        for pass in 1 2 3 4 5; do
+          added=0
+          # Collect unresolved sonames across all bundled binaries in one sweep.
+          missing="$(cd "$build_bin_path" && \
+            for f in *.so* llama-*; do
+              [ -f "$f" ] && [ ! -L "$f" ] || continue
+              LD_LIBRARY_PATH=. ldd "$f" 2>/dev/null
+            done | awk '/=> not found/ {print $1}' | sort -u)"
+          [ -z "$missing" ] && { echo "  pass $pass: closure complete"; break; }
+          for soname in $missing; do
+            # Already bundled? (a previous pass may have added it)
+            [ -e "$build_bin_path/$soname" ] && continue
+            src=""
+            for root in $rocm_lib_roots; do
+              cand="$(find "$root" -maxdepth 1 -name "$soname" 2>/dev/null | head -1)"
+              [ -n "$cand" ] && { src="$cand"; break; }
+            done
+            if [ -n "$src" ]; then
+              # Copy the real file and recreate the soname symlink chain.
+              cp -vL "$src" "$build_bin_path/$soname"
+              added=1
+            else
+              echo "  pass $pass: $soname not found under /opt/rocm — leaving to system loader"
+            fi
+          done
+          [ "$added" -eq 0 ] && { echo "  pass $pass: no ROCm-resolvable deps left"; break; }
+        done
+
         echo "Finished copying required ROCm libraries"
 
     - name: Set RPATH for portable distribution
@@ -333,6 +512,52 @@ jobs:
           [ -f "$file" ] && [ ! -L "$file" ] && patchelf --set-rpath '$ORIGIN' "$file" 2>/dev/null || true
         done
 
+    - name: Write build metadata into artifact
+      run: |
+        # Per-variant provenance travels inside the artifact so downstream matrix
+        # jobs (test-gfx, create-release) read it without fragile matrix outputs.
+        rocm_version="${DETECTED_ROCM_VERSION:-${{ env.ROCM_VERSION }}}"
+        built_sha=$(git rev-parse HEAD)
+        {
+          echo "variant=${{ matrix.variant }}"
+          echo "ref=${{ matrix.ref }}"
+          echo "tag=${{ matrix.tag }}"
+          echo "rocm_channel=${{ matrix.rocm_channel }}"
+          echo "rocm_version=$rocm_version"
+          echo "llamacpp_commit_hash=${LLAMACPP_COMMIT_HASH}"
+          echo "llamacpp_commit_sha=$built_sha"
+        } > build/bin/build-meta.txt
+        echo "=== build-meta.txt ==="; cat build/bin/build-meta.txt
+
+    - name: Verify bundled binaries have no unresolved deps
+      run: |
+        # GPU-free packaging gate. With RPATH=$ORIGIN set, ldd resolves bundled
+        # libs from this dir and true system libs from default paths; anything
+        # still "not found" means the artifact would fail to load at runtime.
+        # This is exactly the failure that shipped in b20260724 (libhipblaslt
+        # gained NEEDED liborigami.so.1 which wasn't bundled) — llama-cli happened
+        # to load but llama-bench/llama-server did not. Fail the build here so a
+        # missing dep can never reach a release again.
+        cd build/bin
+        status=0
+        for f in *.so* llama-*; do
+          [ -f "$f" ] && [ ! -L "$f" ] || continue
+          missing="$(ldd "$f" 2>/dev/null | awk '/=> not found/ {print $1}')"
+          if [ -n "$missing" ]; then
+            status=1
+            echo "❌ $f has unresolved dependencies:"
+            echo "$missing" | sed 's/^/     /'
+          fi
+        done
+        if [ "$status" -ne 0 ]; then
+          echo ""
+          echo "One or more bundled binaries have unresolved shared-library deps."
+          echo "Add the missing lib(s) to the 'Copy ROCm core libs' step (or ensure"
+          echo "the ldd-closure backstop can find them under /opt/rocm/lib)."
+          exit 1
+        fi
+        echo "✅ All bundled binaries resolve their dependencies."
+
     - name: List build artifacts (including ROCm files)
       run: |
         cd build/bin
@@ -342,23 +567,22 @@ jobs:
     - name: Upload build artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: llama-ubuntu-rocm-multiarch-x64
+        # Variant-suffixed so the two legs don't collide on one artifact name.
+        name: llama-ubuntu-rocm-multiarch-x64-${{ matrix.variant }}
         path: build/bin/
         retention-days: 30
 
-    - name: Set job outputs
-      id: set-outputs
-      run: |
-        rocm_version="${DETECTED_ROCM_VERSION:-${{ env.ROCM_VERSION }}}"
-        echo "rocm_version=$rocm_version" >> $GITHUB_OUTPUT
-        echo "llamacpp_commit_hash=${LLAMACPP_COMMIT_HASH}" >> $GITHUB_OUTPUT
-        echo "Final rocm_version: $rocm_version"
-        echo "Final llamacpp_commit_hash: ${LLAMACPP_COMMIT_HASH}"
-
   test-gfx:
-    needs: build-ubuntu
-    if: needs.build-ubuntu.result == 'success'
-    # Single hardware test of the multiarch artifact on gfx1151. This is the
+    needs: [setup, build-ubuntu]
+    # TEMPORARILY DISABLED: the linux-gfx1151-gpu-rocm self-hosted runner is
+    # offline, so this job sits queued indefinitely and blocks create-release.
+    # Re-enable by restoring `needs.build-ubuntu.result == 'success'` once the
+    # runner is back online.
+    if: false && needs.build-ubuntu.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    # Per-variant hardware test of the multiarch artifact on gfx1151. This is the
     # end-to-end safety net for the Tensile-only multiarch package: a real
     # llama-cli inference exercising the rocBLAS/hipBLASLt GEMM path on-device.
     runs-on: linux-gfx1151-gpu-rocm
@@ -370,7 +594,7 @@ jobs:
     - name: Download build artifacts
       uses: actions/download-artifact@v4
       with:
-        name: llama-ubuntu-rocm-multiarch-x64
+        name: llama-ubuntu-rocm-multiarch-x64-${{ matrix.variant }}
         path: llama-binaries
 
     - name: Download test model
@@ -498,81 +722,161 @@ jobs:
           exit 1
         fi
 
+    - name: Run llama-bench load check
+      run: |
+        # llama-cli above links hipBLASLt lazily, so it can load even when a
+        # hipBLASLt dependency is missing from the bundle. llama-bench (and
+        # llama-server) load hipBLASLt eagerly — this is the exact split that
+        # let b20260724 pass the cli test but ship a broken bench/server. Run a
+        # tiny llama-bench so a missing hipBLASLt dep fails the HW test too, not
+        # just the GPU-free packaging gate in the build job.
+        llama_bench_path="./llama-binaries/llama-bench"
+        model_path="Qwen3-0.6B-Q4_0.gguf"
+        chmod +x "$llama_bench_path"
+        if [ ! -f "$llama_bench_path" ]; then
+          echo "llama-bench not found at: $llama_bench_path"
+          exit 1
+        fi
+        echo "Running minimal llama-bench (pp8/tg8, 1 rep) on gfx1151..."
+        set +e
+        timeout 180 "$llama_bench_path" -m "$model_path" -ngl 99 -p 8 -n 8 -r 1 > bench_output.txt 2>&1
+        exit_code=$?
+        set -e
+        echo "=== LLAMA-BENCH OUTPUT ==="
+        cat bench_output.txt || echo "(empty)"
+        echo "=== END OUTPUT ==="
+        if [ $exit_code -ne 0 ]; then
+          echo "❌ llama-bench exited with code $exit_code"
+          echo "Checking for missing library dependencies..."
+          ldd "$llama_bench_path" || echo "ldd command failed"
+          rm -f bench_output.txt
+          exit 1
+        fi
+        rm -f bench_output.txt
+        echo "✅ llama-bench loaded and ran (hipBLASLt dependency chain resolved)"
+
   create-release:
-    needs: [build-ubuntu, test-gfx]
+    needs: [setup, build-ubuntu]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    # Publish only on the nightly dispatch (external cron passes
-    # -f create_release=true). Push/PR and manual runs never release.
-    # Require the build to succeed and the gfx1151 hardware test to pass.
+    strategy:
+      fail-fast: false
+      # Each variant publishes to its own dated tag independently.
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    # Publish only on cron/dispatch that sets create_release=true. Push/PR never
+    # release. Require the build to succeed. NOTE: the gfx1151 hardware-test gate
+    # (test-gfx in needs + needs.test-gfx.result == 'success') is TEMPORARILY
+    # REMOVED while the self-hosted runner is offline and test-gfx is disabled
+    # above. Restore both when the runner returns.
     if: |
       always() &&
       needs.build-ubuntu.result == 'success' &&
-      needs.test-gfx.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
       github.event.inputs.create_release == 'true'
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
 
-    - name: Download all build artifacts
+    - name: Download this variant's build artifact
       uses: actions/download-artifact@v4
       with:
-        path: ./all-artifacts
+        name: llama-ubuntu-rocm-multiarch-x64-${{ matrix.variant }}
+        path: ./artifact
 
-    - name: Generate dated release tag
-      id: generate-tag
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
+    - name: Read build metadata
+      id: meta
       run: |
-        # Date tag mirrors the ROCm nightly scheme (e.g. b20260609 for the
-        # 7.14.0a20260609-era build). One release per UTC day.
-        TAG="b$(date -u '+%Y%m%d')"
-        echo "tag=${TAG}" >> $GITHUB_OUTPUT
-
-        if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-          echo "Release $TAG already exists; skipping creation."
-          echo "tag_exists=true" >> $GITHUB_OUTPUT
-        else
-          echo "Release $TAG does not exist; will create."
-          echo "tag_exists=false" >> $GITHUB_OUTPUT
+        meta="./artifact/build-meta.txt"
+        if [ ! -f "$meta" ]; then
+          echo "ERROR: build-meta.txt missing from artifact" >&2
+          exit 1
         fi
-        echo "Release tag: $TAG"
+        # Re-export the recorded provenance as step outputs.
+        while IFS='=' read -r k v; do
+          [ -n "$k" ] && echo "$k=$v" >> "$GITHUB_OUTPUT"
+        done < "$meta"
+        echo "=== build-meta.txt ==="; cat "$meta"
 
-    - name: Create multiarch archive
-      if: steps.generate-tag.outputs.tag_exists == 'false'
+    - name: Package release archive
       run: |
-        TAG="${{ steps.generate-tag.outputs.tag }}"
-        root="$PWD"
-        artifact_dir="./all-artifacts/llama-ubuntu-rocm-multiarch-x64"
+        TAG="${{ matrix.tag }}"
         archive="llama-${TAG}-ubuntu-rocm-multiarch-x64"
-        if [ -d "$artifact_dir" ]; then
-          echo "Creating ${archive}.tar.gz"
-          tar -czf "$root/${archive}.tar.gz" -C "$artifact_dir" .
-        else
-          echo "ERROR: artifact dir not found: $artifact_dir"
+        # Artifact transfer dereferences symlinks; restore duplicate libraries as hardlinks.
+        python3 - <<'PY'
+        import hashlib
+        import os
+        from pathlib import Path
+        import re
+        import shutil
+
+        root = Path("artifact")
+        targets = {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153"}
+        for library in (root / "rocblas/library", root / "hipblaslt/library"):
+            if not library.is_dir():
+                continue
+            for entry in library.iterdir():
+                arches = set(re.findall(r"gfx[0-9a-f]+(?=[_.-]|$)", entry.name))
+                if arches and arches.isdisjoint(targets):
+                    if entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
+        seen = {}
+        for entry in sorted(root.glob("*.so*")):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            with entry.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").digest()
+            key = (entry.stat().st_size, digest)
+            if key in seen:
+                entry.unlink()
+                os.link(seen[key], entry)
+            else:
+                seen[key] = entry
+        PY
+        # build-meta.txt is shipped inside the tarball as provenance; keep it.
+        echo "Creating ${archive}.tar.gz from ./artifact"
+        tar -czf "${archive}.tar.gz" -C ./artifact .
+        size=$(stat -c %s "${archive}.tar.gz")
+        if [ "$size" -ge 2147483648 ]; then
+          echo "Release archive is $size bytes; GitHub requires less than 2 GiB" >&2
           exit 1
         fi
         ls -la *.tar.gz
 
-    - name: Create GitHub Release
-      if: steps.generate-tag.outputs.tag_exists == 'false'
+    - name: Publish dated release
       env:
         GITHUB_TOKEN: ${{ github.token }}
+        TAG: ${{ matrix.tag }}
+        ROCM_VERSION: ${{ steps.meta.outputs.rocm_version }}
+        LLAMACPP_COMMIT_HASH: ${{ steps.meta.outputs.llamacpp_commit_hash }}
+        BUILT_SHA: ${{ steps.meta.outputs.llamacpp_commit_sha }}
+        SRC_REF: ${{ matrix.ref }}
       run: |
-        TAG="${{ steps.generate-tag.outputs.tag }}"
-        ROCM_VERSION="${{ needs.build-ubuntu.outputs.rocm_version }}"
-        LLAMACPP_COMMIT_HASH="${{ needs.build-ubuntu.outputs.llamacpp_commit_hash }}"
+        # Dated, persistent tag (<base>-YYYYMMDD): older builds stay downloadable
+        # for issue repro; prune manually if storage becomes a concern. If a same-
+        # day tag already exists (a re-run), replace it so the day reflects the
+        # latest build at the exact commit this variant built.
+        if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          echo "Deleting existing same-day release/tag $TAG (re-run)"
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+        fi
+
+        display_ref="${SRC_REF:-${GITHUB_REF_NAME}}"
+        archive="llama-${TAG}-ubuntu-rocm-multiarch-x64.tar.gz"
+
         gh release create "$TAG" \
           --repo "$GITHUB_REPOSITORY" \
+          --target "$BUILT_SHA" \
           --title "$TAG" \
-          --notes "**Build**: $TAG
+          --notes "**Dated build**: $TAG (persistent; prune manually)
         **OS**: ubuntu
-        **GPU Target(s)**: gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1153 (single multiarch binary)
+        **GPU Target(s)**: gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1153 (single multiarch binary)
+        **Source ref**: $display_ref
         **ROCm Version**: $ROCM_VERSION (multiarch)
-        **Llama.cpp Commit**: $LLAMACPP_COMMIT_HASH
+        **Llama.cpp Commit**: $LLAMACPP_COMMIT_HASH ($BUILT_SHA)
         **Build Date**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
 
-        Prebuilt llama.cpp ROCm binaries — one multiarch package covering the RDNA3 gfx110X family incl. Hawk Point/Phoenix (Radeon 760M/780M) and the RDNA3.5 gfx115x APUs (gfx1150/gfx1151/gfx1153). Built from TheRock's multiarch ROCm runtime, pruned to the CI target arches (per-arch Tensile databases bundled)." \
-          *.tar.gz
+        Prebuilt llama.cpp ROCm binaries — one multiarch package covering the RDNA3 gfx110X family incl. Hawk Point/Phoenix (Radeon 760M/780M) and the RDNA3.5 gfx115x APUs (gfx1150/gfx1151/gfx1152/gfx1153). Built from TheRock's multiarch ROCm runtime, pruned to the CI target arches (per-arch Tensile databases bundled)." \
+          "$archive"

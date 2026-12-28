@@ -1,0 +1,41 @@
+#pragma once
+
+#include "common-gfx11.cuh"
+#include "mm.cuh"
+
+// Prefill matmul for quantized weights (dense Q4_K/Q6_K/Q5_0/Q8_0, MoE Q4_K/Q5_K/Q6_K/Q5_1) on RDNA3.5: fp16 activations, weights dequantized to fp16 in the kernel, fp16 WMMA.
+// Enabled by default on RDNA3.5 (set a flag to 0 to disable). Env:
+//   GGML_CUDA_MMDQ           default 1 (0 = disable dense MMDQ)
+//   GGML_CUDA_MMDQ_MIN_BATCH minimum src1 columns (tokens) to use it, default 64 for Q4_K, 32 for Q6_K
+//   GGML_CUDA_MMDQ_NO_Q6K    non-zero = keep Q6_K on the old path (default 0)
+//   GGML_CUDA_MMDQ_Q5_0      default 1 (0 = disable dense Q5_0 MMDQ incl. GLU fusion; needs GGML_CUDA_MMDQ)
+//   GGML_CUDA_MMDQ_Q8_0      default 1 (0 = disable dense Q8_0 MMDQ; needs GGML_CUDA_MMDQ), GGML_CUDA_MMDQ_Q8_0_MIN_BATCH default 576, only for >= 512 rows
+//   GGML_CUDA_MMDQ_GLU        default 1 (0 = disable fused gate + up + SWIGLU + down, dense or MoE; MoE needs GGML_CUDA_MMDQ_MOE)
+//   GGML_CUDA_MMDQ_GEGLU      default 1 (0 = disable dense GEGLU fusion)
+//   GGML_CUDA_MMDQ_FUSE_BIAS  default 1 (0 = disable fusing a following bias add into dense MMDQ)
+//   GGML_CUDA_MMDQ_SHARE_SRC1 default 1 (0 = disable reusing one f16 src1 conversion across nearby dense MMDQ matmuls)
+//   GGML_CUDA_MMDQ_SWIZZLE    >0 = group n token tiles for dense inputs exceeding 8 MiB (default 0, opt-in)
+//   GGML_CUDA_MMDQ_MOE        default 1 (0 = disable MUL_MAT_ID streaming kernel for Q4_K/Q5_K/Q6_K/Q5_1, independent of GGML_CUDA_MMDQ)
+//   GGML_CUDA_MMDQ_MOE_MIN_BATCH minimum number of tokens for it, default 16; used only with >= 16 tokens per expert on average,
+//                             >= 32 for K-quant rows shorter than 2048, GGML_CUDA_MMDQ_MOE_ALL non-zero = for every shape (tests)
+
+bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+
+// bias: [ne01] added to every column
+void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+    const float * bias = nullptr);
+
+bool ggml_cuda_should_use_mmdq_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
+
+void ggml_cuda_mul_mat_id_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+
+// glu: SWIGLU (dense or MoE) or dense GEGLU of two matching MUL_MAT/MUL_MAT_ID nodes sharing src1; down: matching MUL_MAT/MUL_MAT_ID of glu
+bool ggml_cuda_should_use_mmdq_glu(const ggml_tensor * glu, const ggml_tensor * down, int cc);
+
+void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, const ggml_tensor * down, ggml_tensor * dst);
+
+// GGML_CUDA_MMDQ_SHARE_SRC1 (default on on RDNA3.5, 0 to disable): if node i of cgraph is an mmdq matmul and later mmdq matmuls read the same src1, convert src1 to f16 once for all of them
+void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int max_j = -1);
+
+// drop the shared f16 src1 (end of the graph)
+void ggml_cuda_mmdq_src1_release(ggml_backend_cuda_context & ctx);
