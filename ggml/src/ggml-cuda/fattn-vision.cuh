@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-gfx11.cuh"
 
 // RDNA3.5 WMMA flash attention for vision encoders (no mask, no GQA, D 64/72/80); default on (GGML_CUDA_FATTN_VISION=0 to disable)
 bool ggml_cuda_flash_attn_ext_vision_supported(int cc, const ggml_tensor * dst);

@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-gfx11.cuh"
+#include "mm.cuh"
 
 // Prefill matmul for quantized weights (dense Q4_K/Q6_K/Q5_0/Q8_0, MoE Q4_K/Q5_K/Q6_K/Q5_1) on RDNA3.5: fp16 activations, weights dequantized to fp16 in the kernel, fp16 WMMA.
 // Enabled by default on RDNA3.5 (set a flag to 0 to disable). Env:

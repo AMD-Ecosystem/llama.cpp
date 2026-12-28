@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-gfx11.cuh"
+#include "mm.cuh"
 
 // Dequantize-to-float matvec for K-quant weights (decode). Skips the q8_1
 // activation quantization pass that mul_mat_vec_q requires.
