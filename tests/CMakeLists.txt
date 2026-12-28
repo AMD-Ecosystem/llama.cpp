@@ -375,6 +375,12 @@ if ((GGML_CUDA AND GGML_CUDA_GRAPHS) OR (GGML_HIP AND GGML_HIP_GRAPHS))
     llama_build_and_test(test-cuda-graph-optimize.cpp LABEL "backend" LINK ggml)
     target_include_directories(test-cuda-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     set_tests_properties(test-cuda-graph-optimize PROPERTIES ENVIRONMENT "GGML_CUDA_GRAPH_OPT=1" SKIP_RETURN_CODE 77)
+
+    if (TARGET test-cuda-fusion-boundaries)
+        llama_test(test-cuda-fusion-boundaries LABEL "backend")
+        llama_test(test-cuda-fusion-boundaries NAME test-cuda-fusion-execution LABEL "backend" ARGS --execution)
+        set_tests_properties(test-cuda-fusion-execution PROPERTIES ENVIRONMENT "GGML_CUDA_DISABLE_FUSION=0" SKIP_RETURN_CODE 77)
+    endif()
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)

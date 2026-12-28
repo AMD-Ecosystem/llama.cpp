@@ -117,7 +117,8 @@ struct ggml_cuda_concurrent_event {
                 continue;
             }
             const auto stream = stream_mapping.find(node);
-            if (stream == stream_mapping.end() || stream->second != stream_no) {
+            const int effective_stream = stream != stream_mapping.end() ? stream->second : 0;
+            if (effective_stream != stream_no) {
                 return i;
             }
         }
