@@ -2145,6 +2145,55 @@ static const ggml_tensor * ggml_cuda_mmdq_add_bias(const ggml_tensor * add, cons
     return b;
 }
 
+// Values of the attention: dense mmdq matmul (+ bias), reshaped and written to the F16 KV cache with SET_ROWS, the matmul can write the rows itself.
+// Returns the number of nodes after i that are part of it, 0 if there is no match.
+static int ggml_cuda_match_mmdq_set_rows(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_tensor ** bias, ggml_tensor ** set_rows) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || !ggml_cuda_mmdq_can_write_rows(mm->src[0]) ||
+            !ggml_cuda_should_use_mmdq(mm->src[0], mm->src[1], mm, ggml_cuda_info().devices[ctx.device].cc)) {
+        return 0;
+    }
+    const int end = std::min(cgraph->n_nodes, ggml_cuda_mmdq_share_limit(ctx, cgraph, i));
+    auto only_used_once = [&](const int j) {
+        return ggml_node_get_use_count(cgraph, j) == 1 && (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+    };
+    const ggml_tensor * cur = mm;
+    int j = i + 1;
+    if (!only_used_once(i) || j >= end) {
+        return 0;
+    }
+    *bias = nullptr;
+    if (cgraph->nodes[j]->op == GGML_OP_ADD) {
+        *bias = ggml_cuda_mmdq_add_bias(cgraph->nodes[j], mm);
+        if (!*bias || !only_used_once(j)) {
+            return 0;
+        }
+        cur = cgraph->nodes[j++];
+    }
+    while (j < end && ggml_cuda_is_view_or_reshape(cgraph->nodes[j]->op) && cgraph->nodes[j]->src[0] == cur) {
+        const ggml_tensor * view = cgraph->nodes[j];
+        if (view->data != cur->data || view->type != GGML_TYPE_F32 || !ggml_is_contiguous(view) || ggml_nelements(view) != ggml_nelements(mm) || !only_used_once(j)) {
+            return 0;
+        }
+        cur = view;
+        j++;
+    }
+    // views of the cache
+    while (j < end && ggml_cuda_is_view_or_reshape(cgraph->nodes[j]->op)) {
+        j++;
+    }
+    if (cur == mm || j >= end || !ggml_cuda_is_valid_set_rows_destination(cgraph->nodes[j])) {
+        return 0;
+    }
+    *set_rows = cgraph->nodes[j];
+    const ggml_tensor * rows = (*set_rows)->src[1];
+    if ((*set_rows)->src[0] != cur || (*set_rows)->type != GGML_TYPE_F16 || !ggml_is_matrix(*set_rows) || cur->ne[0] != mm->ne[0] || cur->ne[1] != mm->ne[1] ||
+            rows->type != GGML_TYPE_I64 || !ggml_is_contiguous(rows) || ggml_nelements(rows) != mm->ne[1]) {
+        return 0;
+    }
+    return j - i;
+}
+
 // residual operand of add for the mmdq store: same shape as prev, dst is the same buffer or does not overlap it
 static const ggml_tensor * ggml_cuda_mmdq_add_res(const ggml_tensor * add, const ggml_tensor * prev) {
     if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_MMDQ_FUSE_RES, true) || add->op != GGML_OP_ADD || (add->src[0] != prev && add->src[1] != prev)) {
@@ -2728,6 +2777,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_mul_mat_q(*cuda_ctx, mm1->src[0], mul, nullptr, mm1, nullptr, packed.get());
                 return 3;
             }
+        }
+    }
+
+    if (!scaled_mm && node->op == GGML_OP_MUL_MAT && GGML_CUDA_OPT_ENABLED(GGML_CUDA_MMDQ_FUSE_SET_ROWS, true)) {
+        const ggml_tensor * bias = nullptr;
+        ggml_tensor * set_rows   = nullptr;
+        if (const int n = ggml_cuda_match_mmdq_set_rows(*cuda_ctx, cgraph, i, &bias, &set_rows)) {
+            ggml_cuda_mmdq_src1_share(*cuda_ctx, cgraph, i, ggml_cuda_mmdq_share_limit(*cuda_ctx, cgraph, i));
+            ggml_cuda_mul_mat_dq(*cuda_ctx, node->src[0], node->src[1], set_rows, bias ? (const float *) bias->data : nullptr, nullptr,
+                (const int64_t *) set_rows->src[1]->data);
+            return n;
         }
     }
 

@@ -1058,6 +1058,40 @@ struct test_mmdq_src1_direct : public test_case {
     }
 };
 
+// Values of the attention: matmul (+ bias), reshaped to heads, flattened and written to rows of an F16 cache
+struct test_mmdq_set_rows : public test_case {
+    const ggml_type type;
+    const int64_t k, m, n;
+    const bool bias, extra_consumer;
+    test_mmdq_set_rows(ggml_type type, int64_t k, int64_t m, int64_t n, bool bias, bool extra_consumer = false)
+        : type(type), k(k), m(m), n(n), bias(bias), extra_consumer(extra_consumer) {}
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "MMDQ_SET_ROWS"; }
+    std::string vars() override { return VARS_TO_STR6(type, k, m, n, bias, extra_consumer); }
+    double max_nmse_err() override { return 5e-4; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, k, m), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n));
+        if (bias) {
+            cur = ggml_add(ctx, cur, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m));
+        }
+        ggml_tensor * heads = ggml_reshape_3d(ctx, cur, m/4, 4, n);
+        ggml_tensor * rows  = ggml_view_2d(ctx, heads, m, n, heads->nb[2], 0);
+        ggml_tensor * idxs  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n);
+        ggml_set_name(idxs, "idxs");
+        ggml_tensor * out = ggml_cast(ctx, ggml_set_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, m, n + 32), rows, idxs), GGML_TYPE_F32);
+        return extra_consumer ? ggml_add(ctx, out, ggml_sum(ctx, heads)) : out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        // the first half of the rows in order, the others in reverse order at the end of the cache
+        std::vector<int64_t> idxs(n);
+        for (int64_t i = 0; i < n; ++i) {
+            idxs[i] = i < n/2 ? i + 3 : n + 31 - (i - n/2);
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "idxs"), idxs.data(), 0, n*sizeof(int64_t));
+    }
+};
+
 struct test_16bit_ffn_bias : public test_case {
     const ggml_type type;
     const bool mixed_weights;
@@ -1517,6 +1551,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (bool glu : {false, true}) {
             test_cases.emplace_back(new test_mmv_overlap(type, 4096, glu));
             test_cases.emplace_back(new test_mmv_overlap(type, 8192, glu));
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        for (bool bias : {false, true}) {
+            test_cases.emplace_back(new test_mmdq_set_rows(type, 2560, 1024, 1024, bias));
+            test_cases.emplace_back(new test_mmdq_set_rows(type, 1536, 256, 300, bias));
+            test_cases.emplace_back(new test_mmdq_set_rows(type, 2560, 1024, 256, bias, true));
         }
     }
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0 }) {
