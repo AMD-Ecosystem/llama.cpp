@@ -694,13 +694,18 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
-            it = states.erase(it);
+            it = drop(it);
         } else {
             ++it;
         }
     }
 
     if (limit_size > 0) {
+        // the memory of an earlier call counts until it is free, so only the states dropped here can exceed the limit for a moment
+        if (size() + size_freeing + state_size_new > limit_size) {
+            wait_freed();
+        }
+
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
@@ -709,6 +714,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             pop_oldest();
         }
     }
+    free_dropped();
 
     common_state_data state_data_tgt;
     common_state_data state_data_dft;
@@ -754,7 +760,38 @@ void server_prompt_cache::flush_to_disk() {
 
 void server_prompt_cache::pop_oldest() {
     save_to_disk(states.front());
-    states.pop_front();
+    drop(states.begin());
+}
+
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::drop(std::list<server_prompt_cache_state>::iterator it) {
+    const auto next = std::next(it);
+    dropped.splice(dropped.end(), states, it);
+    return next;
+}
+
+void server_prompt_cache::wait_freed() {
+    if (freeing.valid()) {
+        freeing.get();
+    }
+    size_freeing = 0;
+}
+
+void server_prompt_cache::free_dropped() {
+    if (dropped.empty()) {
+        return;
+    }
+    wait_freed();
+    for (const auto & state : dropped) {
+        size_freeing += state.size();
+    }
+    auto list = std::make_shared<std::list<server_prompt_cache_state>>(std::move(dropped));
+    dropped.clear();
+    try {
+        freeing = std::async(std::launch::async, [list]() { list->clear(); });
+    } catch (const std::system_error &) {
+        list->clear(); // no thread
+        size_freeing = 0;
+    }
 }
 
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
@@ -874,7 +911,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         prompt = std::move(it_best->prompt);
 
-        states.erase(it_best);
+        drop(it_best);
+        free_dropped();
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
@@ -905,6 +943,8 @@ void server_prompt_cache::update() {
             pop_oldest();
         }
     }
+
+    free_dropped();
 
     SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
             states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);

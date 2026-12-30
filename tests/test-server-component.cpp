@@ -564,6 +564,59 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::remove_all(dir);
 }
 
+//
+// server_prompt_cache
+//
+
+// the memory of dropped states is freed by a worker thread, but they must be out of the cache at once
+static void test_server_prompt_cache(testing & t) {
+    const size_t MiB   = 1024*1024;
+    const size_t limit = 8*MiB;
+
+    for (int round = 0; round < 3; round++) {
+        server_prompt_cache cache(8, 0);
+
+        for (llama_token last = 1; last <= 40; last++) {
+            const size_t size = (1 + last % 3)*MiB;
+            const auto   src  = make_cache_state(20, last, 0);
+
+            auto * cur = cache.alloc(src.prompt, size, 0);
+            t.assert_true("allocated", cur != nullptr);
+            t.assert_true("within the limit", cache.size() <= limit);
+            memset(cur->data.main.data(), last, size);
+            cache.update();
+
+            size_t n_bad = 0;
+            for (const auto & state : cache.states) {
+                const auto & data = state.data.main;
+                const auto   val  = (uint8_t) state.prompt.tokens[19];
+                n_bad += data.data()[0] != val || data.data()[data.size() - 1] != val;
+            }
+            t.assert_equal("other states are intact", (size_t) 0, n_bad);
+            t.assert_true("newest state is last", cache.states.back().prompt.tokens[19] == last);
+
+            // the states dropped so far cannot be found
+            int   lcp    = 0;
+            float f_keep = 0.0f;
+            const auto oldest = make_cache_state(20, 1, 0);
+            const auto it     = cache.find_better(server_prompt(), oldest.prompt.tokens, {}, lcp, f_keep);
+            t.assert_true("found", it != cache.states.end());
+            const bool is_kept = cache.states.front().prompt.tokens[19] == 1;
+            t.assert_equal("shared tokens", is_kept ? 20 : 19, lcp);
+        }
+
+        // a longer version of a cached prompt replaces it
+        const size_t n_states = cache.states.size();
+        auto longer = make_cache_state(21, 7, 0);
+        llama_tokens toks = cache.states.back().prompt.tokens.get_text_tokens();
+        toks.push_back(7);
+        longer.prompt.tokens = server_tokens(toks, false);
+        t.assert_true("allocated", cache.alloc(longer.prompt, 1*MiB, 0) != nullptr);
+        t.assert_equal("replaced", n_states, cache.states.size());
+        // the cache is destroyed while the worker can still be busy
+    }
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -1894,6 +1947,7 @@ int main(int argc, char ** argv) {
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
+    t.test("server_prompt_cache",             test_server_prompt_cache);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);

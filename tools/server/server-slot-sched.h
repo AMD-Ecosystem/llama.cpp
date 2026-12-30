@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include <filesystem>
+#include <future>
 #include <list>
 #include <memory>
 #include <optional>
@@ -215,6 +216,16 @@ private:
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
+
+    // Takes a state out of the cache. free_dropped() then frees the memory on a worker thread: this takes many milliseconds for a long prompt,
+    // and the next prompt is waiting. There is one worker at a time, a second call waits for the first one
+    std::list<server_prompt_cache_state>::iterator drop(std::list<server_prompt_cache_state>::iterator it);
+    void free_dropped();
+    void wait_freed();
+
+    std::list<server_prompt_cache_state> dropped;
+    size_t                               size_freeing = 0; // bytes that the worker may not have freed yet
+    std::future<void>                    freeing;
 };
 
 // what the scheduler needs to know about a slot
