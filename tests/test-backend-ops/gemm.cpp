@@ -1463,6 +1463,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mmdq_mat(type, 2048, 256, 300, true, false, false, true));
     }
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 4352, 256, 1025));
+    // fewer K steps left over than workers: every segment must still get a step, or a worker waits forever
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q5_0,  896,  896,  700));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_0,  896,  896, 1500));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 1152, 4304, 3328, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  768,  768,  800, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_16bit_ffn_bias(GGML_TYPE_F16, 300, 1280, GGML_GLU_OP_SWIGLU, 0, true, false, false, false, true, true, false, 3420));
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (int64_t n : {65, 128, 258}) {
             for (ggml_glu_op op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {

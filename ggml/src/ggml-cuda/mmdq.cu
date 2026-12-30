@@ -645,9 +645,11 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
     const int     ntiles  = ntiles_t*ntiles_o;
     const int     nrounds = ntiles/nw;
     const int64_t nleft   = (int64_t) (ntiles - nrounds*nw)*nsteps;
+    // at most one segment per step: an empty segment would never set the flag that the first piece of its tile waits for
+    const int     nseg    = (int) min((int64_t) nw, nleft);
     const int     seg     = nw - 1 - (int) blockIdx.x;
-    int           s_cur   = (int) (seg*nleft/nw);
-    const int     s_end   = (int) ((seg + 1)*nleft/nw);
+    int           s_cur   = seg < nseg ? (int) (seg*nleft/nseg)       : 0;
+    const int     s_end   = seg < nseg ? (int) ((seg + 1)*nleft/nseg) : 0;
 
     // work item: K steps [k_lo, k_hi) of one tile
     int it   = 0;
@@ -835,7 +837,7 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
             continue;
         }
         if (!last) {
-            for (int g = seg + 1; g < nw && (int) (g*nleft/nw) < tile_end; ++g) {
+            for (int g = seg + 1; g < nseg && (int) (g*nleft/nseg) < tile_end; ++g) {
                 while (__scoped_atomic_load_n(args.flags + g, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0) {
                     __builtin_amdgcn_s_sleep(1);
                 }
