@@ -1372,7 +1372,18 @@ static constexpr mmdq_tile_cfg mmdq_tile_cfgs[4] = {
     { 128,  64, 0.79f },
 };
 
-static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu, const int first, const bool can_use_part = true) {
+static float mmdq_tile_time(const mmdq_tile_cfg & c, const float tiles_t, const int ncols_x, const int rows, const int ncu) {
+    const float ntiles = tiles_t*((rows + c.bo - 1)/c.bo);
+    const float area   = (float) c.bt*c.bo;
+    float t = 2.0f*ntiles*area*ncols_x/(c.rate*37e6f); // us
+    if (ntiles < ncu) {
+        t += (ncu/ntiles)*area*8.0f/100e3f; // write + read of the partial sums of one tile
+    }
+    return t;
+}
+
+static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu, const int first, const bool can_use_part = true,
+        float * time = nullptr) {
     int   best   = first;
     float best_t = 0.0f;
     for (int i = first; i < 4; ++i) {
@@ -1381,18 +1392,36 @@ static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_
         const float tiles_t = can_use_part && mmdq_use_part(ncols_x, nrows_x, ncols_y, c.bt) ?
             ncols_y/c.bt + (float) ((ncols_y % c.bt + 15)/16 + MMDQ_TAIL_COST)/(c.bt/16 + MMDQ_TAIL_COST) :
             (ncols_y + c.bt - 1)/c.bt;
-        const float ntiles = tiles_t*((rows + c.bo - 1)/c.bo);
-        const float area   = (float) c.bt*c.bo;
-        float t = 2.0f*ntiles*area*ncols_x/(c.rate*37e6f); // us
-        if (ntiles < ncu) {
-            t += (ncu/ntiles)*area*8.0f/100e3f; // write + read of the partial sums of one tile
-        }
+        const float t = mmdq_tile_time(c, tiles_t, ncols_x, rows, ncu);
         if (i == first || t < best_t) {
             best   = i;
             best_t = t;
         }
     }
+    if (time) {
+        *time = best_t;
+    }
     return best;
+}
+
+// Number of tokens at the end that one tile with 192 tokens takes after the other tiles are done, 0 if this is not faster.
+// If the rest after the tiles with 256 tokens is 129 to 192, a second tile with 128 tokens would be mostly empty.
+static constexpr mmdq_tile_cfg mmdq_tile_last = { 192, 128, 0.96f };
+
+static int mmdq_last_tokens(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu) {
+    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_LAST_TILE", true);
+    const int n_last = ncols_y % 256;
+    if (!enabled || n_last <= 128 || n_last > mmdq_tile_last.bt) {
+        return 0;
+    }
+    float t_all  = 0.0f;
+    float t_main = 0.0f;
+    mmdq_pick_tile(ncols_x, nrows_x, ncols_y, glu, ncu, 0, true, &t_all);
+    if (ncols_y > n_last) {
+        mmdq_pick_tile(ncols_x, nrows_x, ncols_y - n_last, glu, ncu, 0, true, &t_main);
+        t_main += 10.0f; // the second kernel starts when the first one is done
+    }
+    return t_main + mmdq_tile_time(mmdq_tile_last, 1.0f, ncols_x, glu ? 2*nrows_x : nrows_x, ncu) < t_all ? n_last : 0;
 }
 
 template <ggml_type type, int glu>
@@ -1404,6 +1433,27 @@ static void mul_mat_dq_switch(
     }
     // GGML_CUDA_MMDQ_CFG=0-3 forces one tile shape
     static const int cfg_env = mmdq_env_int("GGML_CUDA_MMDQ_CFG", -1);
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+        const int n_last = cfg_env >= 0 ? 0 : mmdq_last_tokens(ncols_x, nrows_x, ncols_y, mmdq_is_glu(glu), mmdq_num_workers(mmdq_ctx->device));
+        if (n_last > 0) {
+            const int64_t n_main = ncols_y - n_last;
+            if (n_main > 0) {
+                mul_mat_dq_switch<type, glu>(x, y, dst, ncols_x, nrows_x, n_main, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
+            }
+            mmdq_epi_args epi_last = epi;
+            if (glu == MMDQ_OUT_F16_ROWS) {
+                epi_last.dst_rows += n_main;
+            } else if (epi.dst_h) {
+                epi_last.dst_h += n_main*stride_col_dst;
+            }
+            if (epi.res) {
+                epi_last.res += n_main*epi.stride_col_res;
+            }
+            mul_mat_dq_launch<type, glu, mmdq_tile_last.bt, mmdq_tile_last.bo, 4, 2>(x, y + n_main*stride_col_y, dst ? dst + n_main*stride_col_dst : nullptr,
+                ncols_x, nrows_x, n_last, stride_row_x, stride_col_dst, epi_last, stream, stride_col_y);
+            return;
+        }
+    }
     // the raw F32 rows of the larger tiles do not fit into the registers
     constexpr int first = type == GGML_TYPE_F32 ? 2 : 0;
     const int cfg = std::max(first, cfg_env >= 0 ? cfg_env : mmdq_pick_tile(ncols_x, nrows_x, ncols_y, mmdq_is_glu(glu), mmdq_num_workers(mmdq_ctx->device), first,
