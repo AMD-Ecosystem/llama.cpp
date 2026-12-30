@@ -203,6 +203,13 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
+// Causal contexts: the entry also sees later entries of its sequence up to pos_max, in the layers that llama_set_causal_attn(ctx, false) makes
+// non-causal. With pos_max = last position of its image, an image decodes in one batch with the text around it as if it was decoded on its own
+// with non-causal attention. All entries up to pos_max must be in the same ubatch:
+// decode fails if the batch has more than one sequence, more than n_ubatch entries, or ends before pos_max.
+LLAMA_API bool llama_batch_ext_set_attn_pos_max(struct llama_batch_ext * batch, int32_t idx, llama_pos pos_max);
+LLAMA_API bool llama_supports_attn_pos_max(const struct llama_context * ctx);
+
 // Leave the embeddings of a batch on their device: entries added with llama_batch_ext_add_embd_src() are rows of src, a contiguous F32 matrix with
 // rows of the model's input width. Decode queues the copies behind the work already queued on backend, so src can still be in the making.
 // All embeddings of the batch must come from src. Its data must not be overwritten before these copies are done.

@@ -1160,6 +1160,7 @@ struct common_batch {
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        llama_pos    attn_pos_max = -1; // see llama_batch_ext_set_attn_pos_max()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      embd_src_row = -1; // see add_embd_src(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none

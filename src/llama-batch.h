@@ -63,6 +63,7 @@ struct llama_ubatch {
     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
+    llama_pos    *  attn_pos_max; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_pos_max()
 
     struct data_t {
         std::vector<llama_token>    token;
@@ -81,6 +82,7 @@ struct llama_ubatch {
         std::vector<int32_t>        span;
         std::vector<int32_t>        span_type;
         std::vector<int32_t>        attn_scope;
+        std::vector<llama_pos>      attn_pos_max;
 
         // the embeddings are these rows of a device tensor, see llama_batch_ext_set_embd_src(). embd is not NULL then, but must not be read
         const ggml_tensor *         embd_src         = nullptr;
@@ -142,6 +144,7 @@ struct llama_batch_ext {
         bool         output = false; // TODO: have dedicated output flags
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        llama_pos    attn_pos_max = -1; // see llama_batch_ext_set_attn_pos_max()
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
@@ -183,6 +186,7 @@ struct llama_batch_ext {
     bool set_span(int32_t idx, int32_t span);
     bool set_span_type(int32_t span, int32_t type);
     bool set_attn_scope(int32_t idx, int32_t scope);
+    bool set_attn_pos_max(int32_t idx, llama_pos pos_max);
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -203,6 +207,10 @@ public:
     uint32_t get_n_used()    const;
 
     bool     has_spans()   const;
+
+    // false if an entry could end up in another ubatch than the later entries that it sees, see llama_batch_ext_set_attn_pos_max()
+    bool     attn_pos_max_fits(uint32_t n_ubatch) const;
+
     uint32_t get_n_spans() const;
 
     // the array of output indices in the order they were encountered during the ubatch splitting
@@ -278,6 +286,7 @@ private:
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
+    std::vector<llama_pos>      attn_pos_max; // empty if no entry has one
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;

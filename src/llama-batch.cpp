@@ -313,6 +313,10 @@ bool llama_batch_allocr::init(
             attn_scope.resize(n_tok, 0);
             attn_scope[i] = tok.attn_scope;
         }
+        if (tok.attn_pos_max >= 0) {
+            attn_pos_max.resize(n_tok, -1);
+            attn_pos_max[i] = tok.attn_pos_max;
+        }
     }
 
     // a span is one run of entries in one sequence
@@ -431,6 +435,7 @@ bool llama_batch_allocr::init(
             /*.span         =*/ span.empty() ? nullptr : span.data(),
             /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
             /*.attn_scope   =*/ attn_scope.empty() ? nullptr : attn_scope.data(),
+            /*.attn_pos_max =*/ attn_pos_max.empty() ? nullptr : attn_pos_max.data(),
             /*.data         =*/ {},
         };
 
@@ -659,6 +664,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.span         =*/ nullptr,
         /*.span_type    =*/ nullptr,
         /*.attn_scope   =*/ nullptr,
+        /*.attn_pos_max =*/ nullptr,
         /*.data         =*/ std::move(udata),
     };
 
@@ -683,6 +689,26 @@ uint32_t llama_batch_allocr::get_n_used() const {
 
 bool llama_batch_allocr::has_spans() const {
     return !span.empty();
+}
+
+bool llama_batch_allocr::attn_pos_max_fits(const uint32_t n_ubatch) const {
+    if (attn_pos_max.empty()) {
+        return true;
+    }
+    if ((uint32_t) batch.n_tokens > n_ubatch) {
+        return false;
+    }
+    llama_pos pos_last = -1; // of the batch
+    llama_pos pos_max  = -1; // that has to be visible
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        // batches with several sequences can be split at any entry
+        if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0]) {
+            return false;
+        }
+        pos_last = std::max(pos_last, batch.pos[i]);
+        pos_max  = std::max(pos_max, attn_pos_max[i]);
+    }
+    return pos_max <= pos_last;
 }
 
 uint32_t llama_batch_allocr::get_n_spans() const {
@@ -981,6 +1007,7 @@ void llama_batch_allocr::clear() {
     n_spans = 0;
     span_type   .clear();
     attn_scope  .clear();
+    attn_pos_max.clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -1056,6 +1083,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->span      .resize(span.empty() ? 0 : n_tokens);
     udata->span_type .resize(span.empty() ? 0 : n_tokens);
     udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
+    udata->attn_pos_max.resize(attn_pos_max.empty() ? 0 : n_tokens);
 
     if (embd_on_device) {
         udata->embd_src         = embd_src;
@@ -1107,6 +1135,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         if (!attn_scope.empty()) {
             udata->attn_scope[i] = attn_scope[idxs[i]];
         }
+        if (!attn_pos_max.empty()) {
+            udata->attn_pos_max[i] = attn_pos_max[idxs[i]];
+        }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
@@ -1155,6 +1186,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
+        /*.attn_pos_max =*/ udata->attn_pos_max.empty() ? nullptr : udata->attn_pos_max.data(),
         /*.data         =*/ std::move(udata),
     };
 
@@ -1597,6 +1629,14 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
     return true;
 }
 
+bool llama_batch_ext::set_attn_pos_max(int32_t idx, llama_pos pos_max) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || pos_max < 0) {
+        return false;
+    }
+    tokens[idx].attn_pos_max = pos_max;
+    return true;
+}
+
 // llama_batch_ext C API
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
@@ -1701,6 +1741,10 @@ int32_t llama_batch_ext_add_embd_src(llama_batch_ext * batch, llama_seq_id seq_i
         return -2;
     }
     return idx;
+}
+
+bool llama_batch_ext_set_attn_pos_max(llama_batch_ext * batch, int32_t idx, llama_pos pos_max) {
+    return batch->set_attn_pos_max(idx, pos_max);
 }
 
 // llama_batch_compat

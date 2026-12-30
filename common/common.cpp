@@ -2826,6 +2826,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
         }
+        if (t.attn_pos_max >= 0 && !llama_batch_ext_set_attn_pos_max(res, idx, t.attn_pos_max)) {
+            GGML_ABORT("%s: failed to set the last visible position of the entry at index %d\n", __func__, i);
+        }
     }
 
     return res;

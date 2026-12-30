@@ -1711,6 +1711,9 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // last visible position of each token if it is past the token itself, nullptr if there is none, see llama_batch_ext_set_attn_pos_max()
+    const llama_pos * pos_max;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1841,7 +1844,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 if (causal) {
                     // mask future tokens
-                    if (p0 > p1) {
+                    if (p0 > p1 && !(args.pos_max && p0 <= args.pos_max[iq])) {
                         goto skip;
                     }
 
@@ -1955,6 +1958,10 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         // n_tps == n_tokens_per_stream
         const int64_t n_tps = n_tokens/n_stream;
 
+        // the layers that see the rest of an image, same rule as below
+        const bool non_causal = hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_ALL ||
+            (hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY && swa_type != LLAMA_SWA_TYPE_NONE);
+
         // see llama_non_causal_type
         // only the SWA cache (or the SWA layers of a single cache) become non-causal
         if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
@@ -1978,6 +1985,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.pos_max          =*/ non_causal ? ubatch->attn_pos_max : nullptr,
         };
 
         if (dst->type == GGML_TYPE_F16) {

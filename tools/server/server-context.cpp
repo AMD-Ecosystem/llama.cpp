@@ -163,6 +163,7 @@ struct server_batch {
         int32_t span = 0;
         int32_t span_type = 0;
         int32_t attn_scope = 0;
+        llama_pos attn_pos_max = -1;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
     };
     std::vector<token> tokens;
@@ -171,6 +172,9 @@ struct server_batch {
 
     // track if given slot can be batched with slots already in the batch
     server_slot * slot_batched = nullptr;
+
+    // the batch has an image that must not be split over two ubatches, other slots have to wait for the next batch
+    bool exclusive = false;
 
     // embedding entries, they can be mixed with tokens if the context supports it
     std::vector<float> embd; // n_embd per row
@@ -239,6 +243,7 @@ struct server_batch {
         embd_src          = {};
         view.clear();
         slot_batched      = nullptr;
+        exclusive         = false;
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
     }
@@ -303,6 +308,7 @@ struct server_batch {
             view.tokens.back().span       = t.span;
             view.tokens.back().span_type  = t.span_type;
             view.tokens.back().attn_scope = t.attn_scope;
+            view.tokens.back().attn_pos_max = t.attn_pos_max;
         }
     }
 };
@@ -1127,6 +1133,9 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
     const size_t n_embd   = batch.n_embd;
     const llama_pos pos_0 = slot.prompt.tokens.pos_next();
 
+    // without memory or with a non-causal context the whole batch is non-causal already
+    const bool non_causal = mtmd_decode_use_non_causal(slot.mctx, chunk) && llama_supports_attn_pos_max(slot.ctx_tgt);
+
     if (embd) {
         batch.embd.reserve(batch.embd.size() + n_tokens*n_embd);
     }
@@ -1145,6 +1154,10 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
             batch.add_embd_src(slot.id, embd_row + (int32_t) i, pos, slot.need_embd(), /* is_prompt */ true);
         if (!ok) {
             return false;
+        }
+        if (non_causal) {
+            batch.exclusive = true;
+            batch.tokens.back().attn_pos_max = pos_0 + (llama_pos) n_tokens - 1;
         }
     }
     return true;
@@ -4393,7 +4406,7 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.exclusive || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -5043,6 +5056,9 @@ private:
         }
         const auto & input_tokens = slot.task->tokens;
         const size_t idx_cur = slot.prompt.n_tokens();
+        // an image with non-causal attention must not be split over two ubatches
+        const bool fits_ubatch = llama_supports_attn_pos_max(ctx_tgt) && !mtmd_decode_use_mrope(mctx) &&
+            batch.size() == 0 && slot.task->n_tokens() - slot.prompt.n_tokens() <= (int32_t) llama_n_ubatch(ctx_tgt);
         bool has_media = false;
         for (size_t i = idx_cur; i < (size_t) slot.task->n_tokens(); ) {
             if (input_tokens[i] != LLAMA_TOKEN_NULL) {
@@ -5050,7 +5066,7 @@ private:
                 continue;
             }
             const auto & chunk = input_tokens.find_chunk(i);
-            if (mtmd_decode_use_non_causal(mctx, chunk.get())) {
+            if (mtmd_decode_use_non_causal(mctx, chunk.get()) && !fits_ubatch) {
                 return false;
             }
             has_media = true;

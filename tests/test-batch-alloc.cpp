@@ -562,6 +562,24 @@ static void test_mixed(testing & t) {
         t.assert_equal(1, ub.data->embd_src_rows[0]);
     });
 
+    t.test("attn_pos_max_in_one_ubatch", [&](testing & t) {
+        const auto fits = [&](llama_pos pos_max, llama_seq_id seq_last, uint32_t n_ubatch) {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
+            bb.add_tok(3, 0, 0, false);
+            const int32_t i0 = bb.add(1, {0}, false);
+            bb.add(2, {0}, false);
+            bb.add_tok(5, 3, seq_last, true);
+            t.assert_true(bb.b.set_attn_pos_max(i0, pos_max));
+            llama_batch_allocr ba(1, true);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            return ba.attn_pos_max_fits(n_ubatch);
+        };
+        t.assert_true("fits", fits(2, 0, 4));
+        t.assert_true("ubatch too small", !fits(2, 0, 3));
+        t.assert_true("two sequences", !fits(2, 1, 4));
+        t.assert_true("ends before pos_max", !fits(4, 0, 4));
+    });
+
     t.test("rejects_entry_with_both", [&](testing & t) {
         // token + embd on one entry is the MTP layout
         batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);

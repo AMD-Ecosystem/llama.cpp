@@ -2549,6 +2549,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (!balloc->attn_pos_max_fits(cparams.n_ubatch)) {
+        LLAMA_LOG_ERROR("%s: entries that see later entries need a batch with one sequence and all of these entries in one ubatch (n_ubatch = %u, n_tokens = %u)\n",
+                __func__, cparams.n_ubatch, n_tokens_all);
+        return -1;
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty() || !embd_span.empty()) {
@@ -5087,6 +5093,11 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
+}
+
+bool llama_supports_attn_pos_max(const llama_context * ctx) {
+    const auto type = ctx->get_model().hparams.non_causal_type;
+    return llama_get_memory(ctx) && ctx->get_causal_attn() && (type == LLAMA_NON_CAUSAL_TYPE_ALL || type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY);
 }
 
 bool llama_get_causal_attn(const llama_context * ctx) {
