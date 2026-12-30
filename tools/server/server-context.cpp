@@ -426,6 +426,9 @@ struct server_slot {
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
+    // the checkpoint of the prompt is made after the first token is sent, see can_checkpoint_late()
+    bool ckpt_pending = false;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -518,6 +521,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        ckpt_pending   = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -4854,12 +4858,15 @@ private:
                     do_checkpoint = do_checkpoint && params_base.cache_prompt;
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
+                    // the checkpoint before the last tokens is made after the first token is sent, if possible
+                    const bool do_checkpoint_late = do_checkpoint && can_checkpoint_late(slot);
+                    slot.ckpt_pending = do_checkpoint_late;
+
                     bool added_mixed = false;
                     if (input_tokens.has_mtmd) {
-                        // a checkpoint is made before the last few tokens, see below
-                        const int32_t n_last = do_checkpoint ? 4 : 0;
+                        const int32_t n_last = do_checkpoint && !do_checkpoint_late ? n_ckpt_last : 0;
                         const bool all = use_mixed_batch() && !slot.can_split();
-                        if (all || (!wait_shared && alora_scale <= 0 && can_add_prompt_mixed(slot, n_last))) {
+                        if (all || (!wait_shared && alora_scale <= 0 && can_add_prompt_mixed(slot, do_checkpoint, n_last))) {
                             if (!add_prompt_mixed(slot, all ? 0 : n_last)) {
                                 return;
                             }
@@ -4966,7 +4973,8 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (is_ckpt_worth(slot, pos) &&
+                                    (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
                                 break;
                             }
                         }
@@ -4974,13 +4982,16 @@ private:
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
-                        //  - 4
+                        //  - 4, unless it is made after the first token
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const int checkpoint_offsets[] = {n_ckpt_last + n_ubatch, n_ckpt_last};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (offset == n_ckpt_last && do_checkpoint_late) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
@@ -5068,9 +5079,45 @@ private:
         return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
     }
 
+    // tokens at the end of the prompt that the last checkpoint does not cover, a new prompt often differs there
+    static constexpr int32_t n_ckpt_last = 4;
+
+    static bool is_text(const server_tokens & tokens, const size_t begin, const size_t end) {
+        for (size_t i = begin; i < end; i++) {
+            if (tokens[i] == LLAMA_TOKEN_NULL) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The cells of a sliding window stay in the cache until later ubatches need the room. If the rest of the prompt fits into this batch and its last
+    // n_ckpt_last tokens into one ubatch, the state before these tokens can be saved after the prompt too: without them, or with them if the restore
+    // removes them. A recurrent state cannot be cut back
+    bool can_checkpoint_late(const server_slot & slot) const {
+        if (n_swa == 0 || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || ctx_dft || spec) {
+            return false;
+        }
+        const int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t n_rest   = slot.task->n_tokens() - slot.prompt.n_tokens();
+        const int32_t n_end    = batch.size() + n_rest;
+        if (n_rest < n_ckpt_last || slot.task->n_tokens() == n_ckpt_last || n_end > (int32_t) llama_n_batch(ctx_tgt)) {
+            return false;
+        }
+        const bool same_ubatch = n_end <= n_ubatch || (params_base.kv_unified && (n_end - 1) % n_ubatch + 1 >= n_ckpt_last);
+        return same_ubatch && is_text(slot.task->tokens, slot.task->n_tokens() - n_ckpt_last, slot.task->n_tokens());
+    }
+
+    // a checkpoint costs a decode, which is more than the evaluation of a few tokens
+    static bool is_ckpt_worth(const server_slot & slot, const int32_t n_tokens) {
+        const auto & checkpoints = slot.prompt.checkpoints;
+        return n_tokens - (checkpoints.empty() ? 0 : checkpoints.back()->n_tokens) >= 32;
+    }
+
     // a causal prompt with images whose rest fits in the batch does not need one decode per chunk
-    // n_last: tokens at the end that are left for the next batch, to make a checkpoint before them. Needs all other checkpoints of the prompt behind it
-    bool can_add_prompt_mixed(const server_slot & slot, const int32_t n_last) const {
+    // do_checkpoint: all checkpoints of the prompt except the last one must be behind it
+    // n_last: tokens at the end that are left for the next batch, to make a checkpoint before them
+    bool can_add_prompt_mixed(const server_slot & slot, const bool do_checkpoint, const int32_t n_last) const {
         static const bool enabled = [] { const char * e = getenv("LLAMA_SERVER_MTMD_MIXED"); return !e || atoi(e) != 0; }();
         if (!enabled || !supports_mixed_batch || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.spec || slot.ctx_dft || is_enc_dec ||
                 slot.n_tokens_split >= 0) {
@@ -5082,14 +5129,11 @@ private:
         if (idx_cur >= idx_end || batch.size() + idx_end - idx_cur > llama_n_batch(ctx_tgt)) {
             return false;
         }
-        if (n_last > 0) {
-            if ((int32_t) idx_cur < slot.task->params.message_spans.last_user_message_pos() || idx_end - idx_cur > llama_n_ubatch(ctx_tgt)) {
+        if (do_checkpoint) {
+            const int32_t last_user_pos = slot.task->params.message_spans.last_user_message_pos();
+            if (((int32_t) idx_cur < last_user_pos && is_ckpt_worth(slot, last_user_pos)) || idx_end - idx_cur > llama_n_ubatch(ctx_tgt) ||
+                    !is_text(input_tokens, idx_end, slot.task->n_tokens())) {
                 return false;
-            }
-            for (size_t i = idx_end; i < (size_t) slot.task->n_tokens(); i++) {
-                if (input_tokens[i] == LLAMA_TOKEN_NULL) {
-                    return false;
-                }
             }
         }
         // an image with non-causal attention must not be split over two ubatches
@@ -5370,6 +5414,9 @@ private:
             // retry with half the batch size to try to find a free slot in the KV cache
             if (!try_clear_idle_slots()) {
                 n_batch /= 2;
+                for (auto & slot : slots) {
+                    slot.ckpt_pending = false; // the last tokens of the prompt can be split now, see can_checkpoint_late()
+                }
             }
 
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
@@ -5534,7 +5581,18 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
-            if (!process_token(result, slot)) {
+            const bool has_next = process_token(result, slot);
+
+            if (slot.ckpt_pending) {
+                // the first token is sent. The state has the last tokens of the prompt too, they are removed when the checkpoint is restored
+                slot.ckpt_pending = false;
+                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                if (pos_min >= 0) {
+                    create_checkpoint(slot, n_ckpt_last, pos_min, slot.prompt.tokens.pos_next() - 1 - n_ckpt_last);
+                }
+            }
+
+            if (!has_next) {
                 // release slot because of stop condition
                 slot.print_timings();
                 send_final_response(slot);
