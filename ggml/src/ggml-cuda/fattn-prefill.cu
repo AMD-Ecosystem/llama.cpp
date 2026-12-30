@@ -117,10 +117,11 @@ flash_attn_ext_rows(const fr_args a) {
     constexpr int NT   = NW*32;
     constexpr int BR   = NR*16;    // rows per block
     constexpr int NST  = BK/16;    // 16-key steps
-    constexpr int PD   = D/NS;     // head dim per wave
+    constexpr int DP   = (D + 15)/16*16; // head dim in LDS and in the WMMAs, zero-filled from D on
+    constexpr int PD   = DP/NS;    // head dim per wave
     constexpr int NC   = PD/16;    // 16-dim chunks per wave
     constexpr int NCH  = D/8;      // 16 byte units per K/V row
-    constexpr int KP   = D + 8;    // LDS row pitches, padded against bank conflicts
+    constexpr int KP   = DP + 8;   // LDS row pitches, padded against bank conflicts
     constexpr int VP   = BK == 16 ? 16 : BK + 16;
     constexpr int KU   = BK*NCH;   // load units of the K tile, of V: two keys each
     constexpr int VU   = BK/2*NCH;
@@ -130,7 +131,7 @@ flash_attn_ext_rows(const fr_args a) {
     constexpr float max_slack = 8.0f;
 
     __shared__ __align__(16) _Float16 kt[BK][KP];
-    __shared__ __align__(16) _Float16 vt[D][VP];
+    __shared__ __align__(16) _Float16 vt[DP][VP];
     __shared__ __align__(16) float    sx[NS > 1 ? NW*NST*256 : 4];
 
     const int thread = threadIdx.x;
@@ -218,7 +219,7 @@ flash_attn_ext_rows(const fr_args a) {
         for (int c = 0; c < NC; ++c) {
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                x[c][k] = ((const fr_f4 *) qr)[c*4 + k];
+                x[c][k] = (chunk0 + c)*16 + k*4 < D ? ((const fr_f4 *) qr)[c*4 + k] : fr_f4{};
             }
         }
 #pragma unroll
@@ -331,6 +332,14 @@ flash_attn_ext_rows(const fr_args a) {
             }
         }
     };
+
+    if constexpr (DP > D) {
+        static_assert(DP - D == 8 && NS == 1 && BK == 64);
+        if (thread < 64) {
+            *(fr_u4 *) &kt[thread][D] = fr_u4{};
+            *(fr_u4 *) &vt[vt_row(D + thread/8)][thread % 8*8] = fr_u4{};
+        }
+    }
 
     float rmax = -INFINITY;
     float rsum = 0.0f;
@@ -523,7 +532,10 @@ flash_attn_ext_rows(const fr_args a) {
                 for (int j = 0; j < NC; ++j) {
                     float v = acc[j][e]*inv;
                     asm volatile("" : "+v"(v)); // round to f32 first, as when the output is converted later
-                    o[NC*(2*e + hl) + j] = (_Float16) v;
+                    const int d = NC*(2*e + hl) + j;
+                    if (DP == D || d < D) {
+                        o[d] = (_Float16) v;
+                    }
                 }
             }
         } else {
@@ -532,7 +544,10 @@ flash_attn_ext_rows(const fr_args a) {
             for (int e = 0; e < 8; ++e) {
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
-                    o[NC*(2*e + hl) + j] = acc[j][e]*inv;
+                    const int d = NC*(2*e + hl) + j;
+                    if (DP == D || d < D) {
+                        o[d] = acc[j][e]*inv;
+                    }
                 }
             }
         }
@@ -555,7 +570,7 @@ bool ggml_cuda_flash_attn_ext_rows_supported(const int cc, const ggml_tensor * d
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     return enabled && GGML_CUDA_CC_IS_RDNA3_5(cc) && K->nb[1] < (1u << 24) && V->nb[1] < (1u << 24) &&
-        (Q->ne[0] == 64 || Q->ne[0] == 80 || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512);
+        (Q->ne[0] == 64 || Q->ne[0] == 72 || Q->ne[0] == 80 || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512);
 }
 
 size_t ggml_cuda_flash_attn_ext_rows_cls_size(const ggml_tensor * dst) {
@@ -614,6 +629,7 @@ void ggml_cuda_flash_attn_ext_rows(ggml_tensor * dst, uint8_t * cls, const bool 
     flash_attn_ext_rows<D_, NS_, NR_, BK_><<<dim3((a.nq*a.gqa + (NR_)*16 - 1)/((NR_)*16)*a.nkvh, Q->ne[3], 1), (NS_)*(NR_)*32, 0, stream>>>(a)
     switch (D) {
         case  64: FR_LAUNCH( 64, 1, 8, 64); break;
+        case  72: FR_LAUNCH( 72, 1, 8, 64); break;
         case  80: FR_LAUNCH( 80, 1, 8, 64); break;
         case 128: FR_LAUNCH(128, 1, 8, 64); break;
         case 256: FR_LAUNCH(256, 2, 4, 16); break;
