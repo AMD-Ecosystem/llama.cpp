@@ -219,6 +219,8 @@ struct test_gated_delta_net : public test_case {
 
     const ggml_type type_qkv; // type of q, k and v
 
+    const int64_t n_tail; // > 0: also output the state before the last n_tail tokens
+
     std::string vars() override {
         std::string s = VARS_TO_STR12(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, correlated, padded_v, padded_q, permuted_k);
         if (g_min != -20.0f) {
@@ -226,6 +228,9 @@ struct test_gated_delta_net : public test_case {
         }
         if (type_qkv != type) {
             s += "," + VAR_TO_STR(type_qkv);
+        }
+        if (n_tail > 0) {
+            s += "," + VAR_TO_STR(n_tail);
         }
         return s;
     }
@@ -240,10 +245,10 @@ struct test_gated_delta_net : public test_case {
     test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
             int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f,
-            ggml_type type_qkv = GGML_TYPE_F32)
+            ggml_type type_qkv = GGML_TYPE_F32, int64_t n_tail = 0)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min),
-          type_qkv(type_qkv) {}
+          type_qkv(type_qkv), n_tail(n_tail) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q;
@@ -298,7 +303,8 @@ struct test_gated_delta_net : public test_case {
             k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
             k = ggml_cpy(ctx, k, k_permuted);
         }
-        ggml_tensor * out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * out   = n_tail > 0 ? ggml_gated_delta_net_tail(ctx, q, k, v, g, beta, state, n_tail) :
+            ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
         return out;
     }
 
@@ -986,6 +992,13 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 3));
     }
 
+    // the state before the last tokens as a second state output
+    for (int64_t T : {5, 12, 68, 132, 412, 1024}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2, false, false, false, false, false, false, -2.0f, GGML_TYPE_F32, 4));
+    }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 100, 1, 1, false, true,  false, false, false, false, -2.0f, GGML_TYPE_F32,  4)); // KDA
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 412, 1, 1, false, false, false, false, false, false, -2.0f, GGML_TYPE_BF16, 4));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4,  64, 200, 1, 1, false, false, false, false, false, false, -2.0f, GGML_TYPE_F32, 70));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 2048, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 4096, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 8192, 1));

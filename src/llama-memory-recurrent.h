@@ -66,6 +66,15 @@ public:
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+
+    // see llama_batch_ext_set_keep_state(). The tensors are outputs of the last graph, clear before the next one
+    struct kept_state {
+        llama_seq_id seq_id = -1; // -1 if there is none
+        llama_pos    pos    = -1; // of the last token in it
+        std::vector<ggml_tensor *> r;
+        std::vector<ggml_tensor *> s;
+    };
+    kept_state kept;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
@@ -148,6 +157,9 @@ private:
     size_t size_r_bytes() const;
     size_t size_s_bytes() const;
     size_t size_p_bytes() const;
+
+    // a state in tensors outside of the memory, written with LLAMA_STATE_SEQ_FLAGS_KEPT in the format of one cell
+    void state_write_kept(llama_io_write_i & io) const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;

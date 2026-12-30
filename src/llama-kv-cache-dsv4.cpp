@@ -172,6 +172,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         /*.span_type    =*/ nullptr,
         /*.attn_scope   =*/ nullptr,
         /*.attn_pos_max =*/ nullptr,
+        /*.n_keep_tail  =*/ 0,
         /*.data         =*/ data,
     };
 

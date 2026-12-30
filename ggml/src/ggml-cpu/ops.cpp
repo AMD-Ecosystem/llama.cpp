@@ -11366,6 +11366,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_tensor * src_n_rep = dst->src[9];
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
+    const int64_t n_tail = ggml_get_op_params_i32(dst, 3); // see ggml_gated_delta_net_tail
 
     // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
     constexpr bool convert_qkv = !std::is_same_v<T, float>;
@@ -11534,6 +11535,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                                      (iv3 * H + iv1) * S_v * S_v;
                     memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
                 }
+            }
+
+            if (n_tail > 0 && t == n_tokens - n_tail - 1) {
+                memcpy(state_out_base + state_size_per_snap + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
             }
         }
     }

@@ -2544,6 +2544,18 @@ extern "C" {
             struct ggml_tensor  * n_rep,
             bool                  keep);
 
+    // without pending tokens. The state before the last n_tail tokens follows the final state in the output, 0 < n_tail < n_tokens
+    // op param 1 is set as with a replay, so that backends that do not know op param 3 (n_tail) reject the op
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_tail(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int64_t               n_tail);
+
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
     // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.

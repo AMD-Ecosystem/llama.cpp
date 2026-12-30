@@ -945,6 +945,7 @@ struct llm_graph_params {
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
+            ubatch.n_keep_tail  == other.ubatch.n_keep_tail &&
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
@@ -1086,6 +1087,10 @@ public:
     std::vector<ggml_tensor *> t_candidates;
 
     std::vector<ggml_tensor *> t_sampling_all;
+
+    // recurrent state before the last ubatch.n_keep_tail tokens, one row of the memory per layer, nullptr for other layers
+    std::vector<ggml_tensor *> t_keep_r;
+    std::vector<ggml_tensor *> t_keep_s;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;

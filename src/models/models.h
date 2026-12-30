@@ -52,6 +52,9 @@ struct llm_build_delta_net_base : public llm_graph_context {
     // meta backend cannot carry through a reshape, so it keeps the time-major layout of upstream there.
     bool conv_state_channels_major() const;
 
+    // output with the state of one cell before the last ubatch.n_keep_tail tokens, see llama_batch_ext_set_keep_state()
+    void build_keep_state(std::vector<ggml_tensor *> & keep, ggml_tensor * state, const ggml_tensor * states_all, int il);
+
     ggml_tensor * build_conv_state(
             llm_graph_input_rs * inp,
             ggml_tensor *        conv_states_all,

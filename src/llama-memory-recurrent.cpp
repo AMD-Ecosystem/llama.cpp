@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-batch.h"
+#include "llama-ext.h"
 #include "llama-model.h"
 
 #include <algorithm>
@@ -844,7 +845,13 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 }
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    GGML_UNUSED(flags);
+    if (flags & LLAMA_STATE_SEQ_FLAGS_KEPT) {
+        if (seq_id < 0 || kept.seq_id != seq_id) {
+            throw std::runtime_error("no state was kept for this sequence");
+        }
+        state_write_kept(io);
+        return;
+    }
 
     if (io.layout_only()) {
         io.write(&rs_replay, sizeof(rs_replay));
@@ -958,6 +965,38 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
 
     if (n_rs_seq != 0) {
         set_rs_idx(seq_id, 0);
+    }
+}
+
+void llama_memory_recurrent::state_write_kept(llama_io_write_i & io) const {
+    // same order as state_write_meta() and state_write_data() for one cell
+    const uint32_t cell_count = 1;
+    const uint32_t n_seq_id   = 0;
+    const uint32_t s_trans    = 0;
+    const uint32_t n_layer    = hparams.n_layer();
+
+    io.write(&cell_count, sizeof(cell_count));
+    io.write(&kept.pos,   sizeof(kept.pos));
+    io.write(&n_seq_id,   sizeof(n_seq_id));
+    io.write(&s_trans,    sizeof(s_trans));
+    io.write(&n_layer,    sizeof(n_layer));
+
+    for (const auto & [all, rows] : { std::make_pair(&r_l, &kept.r), std::make_pair(&s_l, &kept.s) }) {
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if ((*all)[il] == nullptr) {
+                continue;
+            }
+            ggml_tensor * row = il < rows->size() ? (*rows)[il] : nullptr;
+
+            const int32_t  type_i   = (int32_t) (*all)[il]->type;
+            const uint64_t size_row = (*all)[il]->nb[1];
+            if (row == nullptr || row->type != (*all)[il]->type || ggml_nbytes(row) != size_row) {
+                throw std::runtime_error("the kept state is incomplete");
+            }
+            io.write(&type_i,   sizeof(type_i));
+            io.write(&size_row, sizeof(size_row));
+            io.write_tensor(row, 0, size_row);
+        }
     }
 }
 

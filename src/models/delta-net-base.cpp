@@ -33,7 +33,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
 
     // output carries the final state. state s is 4D [S_v, S_v, H_v, n_seqs].
-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
+    const int64_t n_tail = ubatch.n_keep_tail;
+    ggml_tensor * result = n_tail > 0 ? ggml_gated_delta_net_tail(ctx0, q, k, v, g, b, s, n_tail) :
+        ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
     ggml_tensor * output = ggml_view_4d(ctx0, result,
             S_v, H_v, n_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -48,6 +50,17 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
             ggml_row_size(result->type, S_v * H_v * n_tokens * n_seqs));
 
     return {output, new_state};
+}
+
+void llm_build_delta_net_base::build_keep_state(std::vector<ggml_tensor *> & keep, ggml_tensor * state, const ggml_tensor * states_all, int il) {
+    GGML_ASSERT(ggml_nelements(state) == states_all->ne[0]);
+    // a copy that nothing else in the graph overwrites, it is read after the decode
+    ggml_tensor * cur = ggml_cast(ctx0, state, states_all->type);
+    ggml_set_output(cur);
+    cb(cur, "keep_state", il);
+    ggml_build_forward_expand(gf, cur);
+    keep.resize(hparams.n_layer(), nullptr);
+    keep[il] = cur;
 }
 
 bool llm_build_delta_net_base::conv_state_channels_major() const {
@@ -66,6 +79,15 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     if (cparams.rs_replay) {
         // the replay builder assembles the columns channels first, which is the layout of this builder: take them as they are
         return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il, nullptr, 0, /*channels_major=*/true);
+    }
+
+    if (ubatch.n_keep_tail > 0) {
+        // the columns of the last tokens before the tail, as the store below makes them from the end
+        const int64_t n_conv = conv_kernel_size - 1;
+        const int64_t n_head = ubatch.n_seq_tokens - ubatch.n_keep_tail;
+        GGML_ASSERT(n_seqs == 1 && n_head >= n_conv && n_conv*conv_channels == conv_states_all->ne[0]);
+        ggml_tensor * keep = ggml_view_2d(ctx0, qkv_mixed, conv_channels, n_conv, qkv_mixed->nb[1], (n_head - n_conv)*qkv_mixed->nb[1]);
+        build_keep_state(res->t_keep_r, conv_state_channels_major() ? keep : ggml_transpose(ctx0, keep), conv_states_all, il);
     }
 
     ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
@@ -339,6 +361,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
             ggml_cpy(ctx0, new_state,
                 ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
                     kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+
+    if (ubatch.n_keep_tail > 0) {
+        // the state before the tail follows the final state
+        build_keep_state(res->t_keep_s, ggml_view_1d(ctx0, new_state->view_src, hparams.n_embd_s(), new_state->view_offs + ggml_nbytes(new_state)),
+            ssm_states_all, il);
+    }
 
     return output;
 }

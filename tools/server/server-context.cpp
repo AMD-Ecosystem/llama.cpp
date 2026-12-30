@@ -173,8 +173,11 @@ struct server_batch {
     // track if given slot can be batched with slots already in the batch
     server_slot * slot_batched = nullptr;
 
-    // the batch has an image that must not be split over two ubatches, other slots have to wait for the next batch
+    // the batch has an image that must not be split over two ubatches, or keeps a state: other slots have to wait for the next batch
     bool exclusive = false;
+
+    // see llama_batch_ext_set_keep_state()
+    int32_t idx_keep_state = -1;
 
     // embedding entries, they can be mixed with tokens if the context supports it
     std::vector<float> embd; // n_embd per row
@@ -244,6 +247,7 @@ struct server_batch {
         view.clear();
         slot_batched      = nullptr;
         exclusive         = false;
+        idx_keep_state    = -1;
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
     }
@@ -309,6 +313,9 @@ struct server_batch {
             view.tokens.back().span_type  = t.span_type;
             view.tokens.back().attn_scope = t.attn_scope;
             view.tokens.back().attn_pos_max = t.attn_pos_max;
+        }
+        if (idx_keep_state >= off && idx_keep_state < off + n_tokens) {
+            view.idx_keep_state = idx_keep_state - off;
         }
     }
 };
@@ -428,6 +435,7 @@ struct server_slot {
 
     // the checkpoint of the prompt is made after the first token is sent, see can_checkpoint_late()
     bool ckpt_pending = false;
+    bool ckpt_kept    = false; // from the state that the decode kept, see can_keep_state()
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -522,6 +530,7 @@ struct server_slot {
 
         spec_is_replay = false;
         ckpt_pending   = false;
+        ckpt_kept      = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1267,6 +1276,7 @@ private:
     // set to llama_model_n_swa(model)
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
+    bool supports_keep_state  = false; // see can_keep_state()
     bool supports_mixed_batch = false; // text tokens and image embeddings in one batch, see can_add_prompt_mixed()
 
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
@@ -1646,6 +1656,11 @@ private:
             char arch[64] = {};
             llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
             supports_mixed_batch = llama_get_memory(ctx_tgt) && llama_get_causal_attn(ctx_tgt) && llama_arch_supports_mixed_batch(llama_arch_from_string(arch));
+        }
+
+        {
+            const char * env = getenv("LLAMA_SERVER_KEEP_STATE"); // 0: a separate decode for the last tokens of a prompt
+            supports_keep_state = llama_supports_keep_state(ctx_tgt) && (!env || atoi(env) != 0);
         }
 
         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
@@ -3108,7 +3123,7 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, llama_state_seq_flags flags = 0) {
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -3172,7 +3187,7 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state_staging);
+        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | flags, state_staging);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -4861,6 +4876,7 @@ private:
                     // the checkpoint before the last tokens is made after the first token is sent, if possible
                     const bool do_checkpoint_late = do_checkpoint && can_checkpoint_late(slot);
                     slot.ckpt_pending = do_checkpoint_late;
+                    slot.ckpt_kept    = do_checkpoint_late && can_keep_state(slot);
 
                     bool added_mixed = false;
                     if (input_tokens.has_mtmd) {
@@ -4985,7 +5001,9 @@ private:
                         //  - 4, unless it is made after the first token
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            const int checkpoint_offsets[] = {n_ckpt_last + n_ubatch, n_ckpt_last};
+                            // the rest after the first one is a whole ubatch if the last checkpoint does not need a decode
+                            const bool one_ubatch = supports_keep_state || (n_swa > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+                            const int checkpoint_offsets[] = {one_ubatch ? n_ubatch : n_ckpt_last + n_ubatch, n_ckpt_last};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
@@ -5022,6 +5040,11 @@ private:
 
                         // extract the logits only for the last token
                         batch.set_output(batch.size() - 1, true);
+
+                        if (slot.ckpt_kept) {
+                            batch.exclusive      = true;
+                            batch.idx_keep_state = batch.size() - n_ckpt_last;
+                        }
 
                         // and at the answer of each packed question
                         for (const int32_t pos : slot.task->decision.label_pos) {
@@ -5092,9 +5115,12 @@ private:
     }
 
     // The cells of a sliding window stay in the cache until later ubatches need the room. If the rest of the prompt fits into this batch and its last
-    // n_ckpt_last tokens into one ubatch, the state before these tokens can be saved after the prompt too: without them, or with them if the restore
-    // removes them. A recurrent state cannot be cut back
+    // n_ckpt_last tokens into one ubatch, the state before these tokens can be saved after the prompt too, with cells that the restore removes.
+    // A recurrent state cannot be cut back, the decode has to keep the state before these tokens
     bool can_checkpoint_late(const server_slot & slot) const {
+        if (can_keep_state(slot)) {
+            return true;
+        }
         if (n_swa == 0 || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || ctx_dft || spec) {
             return false;
         }
@@ -5106,6 +5132,25 @@ private:
         }
         const bool same_ubatch = n_end <= n_ubatch || (params_base.kv_unified && (n_end - 1) % n_ubatch + 1 >= n_ckpt_last);
         return same_ubatch && is_text(slot.task->tokens, slot.task->n_tokens() - n_ckpt_last, slot.task->n_tokens());
+    }
+
+    // a decode keeps a state only if it has nothing but the rest of this prompt, see llama_batch_ext_set_keep_state()
+    bool can_keep_state(const server_slot & slot) const {
+        if (!supports_keep_state || ctx_dft || spec || batch.size() > 0 || slot.task->n_tokens_shared > 0 || slot.n_tokens_split >= 0 || lora_all_alora(slot.lora)) {
+            return false;
+        }
+        const int32_t n_prompt = slot.task->n_tokens();
+        const int32_t n_rest   = n_prompt - slot.prompt.n_tokens();
+        if (n_rest < LLAMA_KEEP_STATE_MIN_TOKENS + n_ckpt_last || n_rest > (int32_t) llama_n_ubatch(ctx_tgt) || !is_text(slot.task->tokens, n_prompt - n_ckpt_last, n_prompt)) {
+            return false;
+        }
+        // together with the prompts of other slots, one decode for all of them and a second one for the last tokens is faster
+        for (const auto & other : slots) {
+            if (other.id != slot.id && other.is_processing() && other.state != SLOT_STATE_GENERATING) {
+                return false;
+            }
+        }
+        return is_text(slot.task->tokens, slot.prompt.n_tokens(), n_prompt) || can_add_prompt_mixed(slot, true, 0);
     }
 
     // a checkpoint costs a decode, which is more than the evaluation of a few tokens
@@ -5587,8 +5632,12 @@ private:
                 // the first token is sent. The state has the last tokens of the prompt too, they are removed when the checkpoint is restored
                 slot.ckpt_pending = false;
                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-                if (pos_min >= 0) {
-                    create_checkpoint(slot, n_ckpt_last, pos_min, slot.prompt.tokens.pos_next() - 1 - n_ckpt_last);
+                const auto pos_max = slot.prompt.tokens.pos_next() - 1 - n_ckpt_last;
+                if (slot.ckpt_kept) {
+                    // the only position of a recurrent state is its last one
+                    create_checkpoint(slot, n_ckpt_last, pos_max, pos_max, LLAMA_STATE_SEQ_FLAGS_KEPT);
+                } else if (pos_min >= 0) {
+                    create_checkpoint(slot, n_ckpt_last, pos_min, pos_max);
                 }
             }
 

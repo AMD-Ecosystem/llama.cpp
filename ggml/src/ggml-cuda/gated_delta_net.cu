@@ -463,7 +463,8 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
 
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
     const ggml_tensor * v = dst->src[2];
-    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || dst->src[0]->type != GGML_TYPE_F32) {
+    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || ggml_get_op_params_i32(dst, 3) != 0 ||
+            dst->src[0]->type != GGML_TYPE_F32) {
         return false;
     }
     if (dst->src[6] != nullptr) {
@@ -700,6 +701,46 @@ static void ggml_cuda_op_gated_delta_net_t(
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
         const ggml_cuda_gated_delta_net_prologue * pro = nullptr) {
+    // see ggml_gated_delta_net_tail: the tokens before the tail write the extra state, the tail starts from it, as in two ubatches
+    if (const int64_t n_tail = ggml_get_op_params_i32(dst, 3)) {
+        const ggml_tensor * v = dst->src[2];
+        const int64_t n_head = v->ne[2] - n_tail;
+        const int64_t n_attn = v->ne[0]*v->ne[1]; // per token
+        const int64_t n_state = v->ne[0]*n_attn;
+        GGML_ASSERT(v->ne[3] == 1 && pro == nullptr);
+
+        float * state_final = (float *) dst->data + n_attn*v->ne[2];
+        float * state_mid   = state_final + n_state;
+
+        for (int part = 0; part < 2; ++part) {
+            const int64_t n0 = part == 0 ? 0 : n_head;
+            const int64_t n  = part == 0 ? n_head : n_tail;
+
+            ggml_tensor src[6];
+            ggml_tensor sub = *dst;
+            for (int i = 0; i < 6; ++i) {
+                src[i] = *dst->src[i];
+                sub.src[i] = &src[i];
+                if (i < 5) {
+                    src[i].ne[2] = n;
+                    src[i].data  = (char *) src[i].data + n0*src[i].nb[2];
+                }
+            }
+            if (part == 1) {
+                src[5].data = state_mid;
+            }
+            ggml_set_op_params_i32(&sub, 1, 0);
+            ggml_set_op_params_i32(&sub, 3, 0);
+            sub.ne[1] = n + v->ne[0];
+            sub.data  = (float *) dst->data + n0*n_attn;
+
+            ggml_cuda_gated_delta_net_fused_cache out = {};
+            out.data = part == 0 ? state_mid : cache ? cache->data : state_final;
+            ggml_cuda_op_gated_delta_net_impl(ctx, &sub, &out);
+        }
+        return;
+    }
+
     switch (dst->src[0]->type) {
         case GGML_TYPE_F32:
             ggml_cuda_op_gated_delta_net_t<float>(ctx, dst, cache, pro);

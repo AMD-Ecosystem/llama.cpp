@@ -1176,6 +1176,7 @@ struct common_batch {
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
+    int32_t idx_keep_state = -1; // see llama_batch_ext_set_keep_state(), -1 if none
     llama_batch_ext_ptr batch;
 
     // source of the add_embd_src() entries, set it before get(), see llama_batch_ext_set_embd_src()

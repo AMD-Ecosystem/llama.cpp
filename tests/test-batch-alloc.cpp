@@ -580,6 +580,29 @@ static void test_mixed(testing & t) {
         t.assert_true("ends before pos_max", !fits(4, 0, 4));
     });
 
+    t.test("keep_state_in_one_ubatch", [&](testing & t) {
+        const auto keep_tail = [&](int32_t n_tokens, int32_t idx, llama_seq_id seq_last, uint32_t n_ubatch) {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
+            for (int32_t i = 0; i < n_tokens; ++i) {
+                const bool last = i == n_tokens - 1;
+                bb.add_tok(1 + i % 5, i, last ? seq_last : 0, last);
+            }
+            t.assert_true(bb.b.set_keep_state(idx));
+            llama_batch_allocr ba(1, true);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            t.assert_true(ba.has_keep_state());
+            if (!ba.keep_state_fits(n_ubatch)) {
+                return -1;
+            }
+            ba.split_reset();
+            return (int) ba.split_equal(n_ubatch, false, 1).n_keep_tail;
+        };
+        t.assert_equal("fits", 4, keep_tail(20, 16, 0, 20));
+        t.assert_equal("ubatch too small", -1, keep_tail(20, 16, 0, 19));
+        t.assert_equal("two sequences", -1, keep_tail(20, 16, 1, 20));
+        t.assert_equal("too few tokens before it", -1, keep_tail(20, 7, 0, 20));
+    });
+
     t.test("rejects_entry_with_both", [&](testing & t) {
         // token + embd on one entry is the MTP layout
         batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);

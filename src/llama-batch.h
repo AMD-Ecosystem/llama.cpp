@@ -64,6 +64,7 @@ struct llama_ubatch {
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
     llama_pos    *  attn_pos_max; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_pos_max()
+    uint32_t        n_keep_tail;  // the state before the last n_keep_tail tokens is kept, 0 if none, see llama_batch_ext_set_keep_state()
 
     struct data_t {
         std::vector<llama_token>    token;
@@ -187,6 +188,9 @@ struct llama_batch_ext {
     bool set_span_type(int32_t span, int32_t type);
     bool set_attn_scope(int32_t idx, int32_t scope);
     bool set_attn_pos_max(int32_t idx, llama_pos pos_max);
+    bool set_keep_state(int32_t idx);
+
+    int32_t idx_keep_state = -1; // see llama_batch_ext_set_keep_state()
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -210,6 +214,10 @@ public:
 
     // false if an entry could end up in another ubatch than the later entries that it sees, see llama_batch_ext_set_attn_pos_max()
     bool     attn_pos_max_fits(uint32_t n_ubatch) const;
+
+    // false if the batch is not one ubatch of one sequence with enough tokens before the kept state, see llama_batch_ext_set_keep_state()
+    bool     keep_state_fits(uint32_t n_ubatch) const;
+    bool     has_keep_state() const { return idx_keep_state >= 0; }
 
     uint32_t get_n_spans() const;
 
@@ -287,6 +295,7 @@ private:
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
     std::vector<llama_pos>      attn_pos_max; // empty if no entry has one
+    int32_t                     idx_keep_state = -1;
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;

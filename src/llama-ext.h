@@ -210,6 +210,14 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 LLAMA_API bool llama_batch_ext_set_attn_pos_max(struct llama_batch_ext * batch, int32_t idx, llama_pos pos_max);
 LLAMA_API bool llama_supports_attn_pos_max(const struct llama_context * ctx);
 
+// Recurrent state: keep the state of the sequence as it is before the entry idx, next to the final state. Until the next decode
+// llama_state_seq_get_size_ext() and llama_state_seq_get_data_ext() return it with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_KEPT.
+// Decode fails if the batch has more than one sequence, more than n_ubatch entries, or less than LLAMA_KEEP_STATE_MIN_TOKENS entries before idx.
+#define LLAMA_KEEP_STATE_MIN_TOKENS 8
+#define LLAMA_STATE_SEQ_FLAGS_KEPT 4
+LLAMA_API bool llama_batch_ext_set_keep_state(struct llama_batch_ext * batch, int32_t idx);
+LLAMA_API bool llama_supports_keep_state(const struct llama_context * ctx);
+
 // Leave the embeddings of a batch on their device: entries added with llama_batch_ext_add_embd_src() are rows of src, a contiguous F32 matrix with
 // rows of the model's input width. Decode queues the copies behind the work already queued on backend, so src can still be in the making.
 // All embeddings of the batch must come from src. Its data must not be overwritten before these copies are done.

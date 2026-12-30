@@ -7,6 +7,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -167,6 +169,17 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.name             =*/ "direct depthwise conv",
     /*.n_tokens_per_seq =*/ 1,
 };
+
+static llama_memory_recurrent * llama_get_memory_recurrent(const llama_context * ctx) {
+    llama_memory_t mem = ctx->get_memory();
+    if (auto * m = dynamic_cast<llama_memory_recurrent *>(mem)) {
+        return m;
+    }
+    if (auto * m = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return m->get_mem_recr();
+    }
+    return nullptr;
+}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -2555,6 +2568,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // the kept state is in the compute buffer
+    if (auto * mem_recr = llama_get_memory_recurrent(this)) {
+        mem_recr->kept = {};
+    }
+    if (balloc->has_keep_state() && (!balloc->keep_state_fits(cparams.n_ubatch) || !llama_supports_keep_state(this))) {
+        LLAMA_LOG_ERROR("%s: a state can only be kept in a batch with one sequence that fits into one ubatch, see llama_batch_ext_set_keep_state()\n", __func__);
+        return -1;
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty() || !embd_span.empty()) {
@@ -2723,6 +2745,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 case GGML_STATUS_FAILED:       return -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
+        }
+
+        if (ubatch.n_keep_tail > 0) {
+            auto & kept = llama_get_memory_recurrent(this)->kept;
+            kept.seq_id = ubatch.seq_id[0][0];
+            kept.pos    = ubatch.pos[ubatch.n_tokens - ubatch.n_keep_tail - 1];
+            kept.r      = res->t_keep_r;
+            kept.s      = res->t_keep_s;
         }
 
         // plot the computation graph in dot format (for debugging purposes)
@@ -5093,6 +5123,29 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
+}
+
+bool llama_supports_keep_state(const llama_context * ctx) {
+    const auto & model = ctx->get_model();
+    // graphs with llm_build_delta_net_base::build_conv_state() and build_recurrent_attn() in all recurrent layers
+    if (model.arch != LLM_ARCH_QWEN3NEXT && model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_QWEN35MOE) {
+        return false;
+    }
+    if (!llama_get_memory_recurrent(ctx) || ctx->get_cparams().n_rs_seq != 0 || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+    // a device without the extra state output of the gdn op would leave the op to the CPU
+    ggml_context_ptr ctx_op(ggml_init({ 16*ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * x  = ggml_new_tensor_4d(ctx_op.get(), GGML_TYPE_F32, 128, 32, 64, 1);
+    ggml_tensor * g  = ggml_new_tensor_4d(ctx_op.get(), GGML_TYPE_F32,   1, 32, 64, 1);
+    ggml_tensor * st = ggml_new_tensor_4d(ctx_op.get(), GGML_TYPE_F32, 128, 128, 32, 1);
+    ggml_tensor * op = ggml_gated_delta_net_tail(ctx_op.get(), x, x, x, g, g, st, 4);
+    for (const auto & dev : model.devices) {
+        if (!ggml_backend_dev_supports_op(dev.dev, op)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool llama_supports_attn_pos_max(const llama_context * ctx) {

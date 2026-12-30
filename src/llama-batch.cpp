@@ -1,4 +1,5 @@
 #include "llama-batch.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -297,6 +298,8 @@ bool llama_batch_allocr::init(
         }
     }
 
+    idx_keep_state = batch_inp.idx_keep_state;
+
     // kept empty if no entry has one
     for (int32_t i = 0; i < n_tok; ++i) {
         const auto & tok = batch_inp.tokens[i];
@@ -436,6 +439,7 @@ bool llama_batch_allocr::init(
             /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
             /*.attn_scope   =*/ attn_scope.empty() ? nullptr : attn_scope.data(),
             /*.attn_pos_max =*/ attn_pos_max.empty() ? nullptr : attn_pos_max.data(),
+            /*.n_keep_tail  =*/ 0,
             /*.data         =*/ {},
         };
 
@@ -665,6 +669,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.span_type    =*/ nullptr,
         /*.attn_scope   =*/ nullptr,
         /*.attn_pos_max =*/ nullptr,
+        /*.n_keep_tail  =*/ 0,
         /*.data         =*/ std::move(udata),
     };
 
@@ -709,6 +714,21 @@ bool llama_batch_allocr::attn_pos_max_fits(const uint32_t n_ubatch) const {
         pos_max  = std::max(pos_max, attn_pos_max[i]);
     }
     return pos_max <= pos_last;
+}
+
+bool llama_batch_allocr::keep_state_fits(const uint32_t n_ubatch) const {
+    if (idx_keep_state < 0) {
+        return true;
+    }
+    if ((uint32_t) batch.n_tokens > n_ubatch || idx_keep_state < LLAMA_KEEP_STATE_MIN_TOKENS || idx_keep_state >= batch.n_tokens) {
+        return false;
+    }
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 uint32_t llama_batch_allocr::get_n_spans() const {
@@ -1008,6 +1028,7 @@ void llama_batch_allocr::clear() {
     span_type   .clear();
     attn_scope  .clear();
     attn_pos_max.clear();
+    idx_keep_state = -1;
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -1084,6 +1105,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->span_type .resize(span.empty() ? 0 : n_tokens);
     udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
     udata->attn_pos_max.resize(attn_pos_max.empty() ? 0 : n_tokens);
+    uint32_t n_keep_tail = 0;
 
     if (embd_on_device) {
         udata->embd_src         = embd_src;
@@ -1138,6 +1160,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         if (!attn_pos_max.empty()) {
             udata->attn_pos_max[i] = attn_pos_max[idxs[i]];
         }
+        if (idx_keep_state >= 0 && idxs[i] == idx_keep_state) {
+            n_keep_tail = n_tokens - i;
+        }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
@@ -1187,6 +1212,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
         /*.attn_pos_max =*/ udata->attn_pos_max.empty() ? nullptr : udata->attn_pos_max.data(),
+        /*.n_keep_tail  =*/ n_keep_tail,
         /*.data         =*/ std::move(udata),
     };
 
@@ -1410,6 +1436,7 @@ void llama_batch_ext::clear() {
     state .clear();
     span_types.clear();
     n_embd = 0;
+    idx_keep_state = -1;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1637,6 +1664,14 @@ bool llama_batch_ext::set_attn_pos_max(int32_t idx, llama_pos pos_max) {
     return true;
 }
 
+bool llama_batch_ext::set_keep_state(int32_t idx) {
+    if (idx < 0 || idx >= (int32_t) tokens.size()) {
+        return false;
+    }
+    idx_keep_state = idx;
+    return true;
+}
+
 // llama_batch_ext C API
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
@@ -1745,6 +1780,10 @@ int32_t llama_batch_ext_add_embd_src(llama_batch_ext * batch, llama_seq_id seq_i
 
 bool llama_batch_ext_set_attn_pos_max(llama_batch_ext * batch, int32_t idx, llama_pos pos_max) {
     return batch->set_attn_pos_max(idx, pos_max);
+}
+
+bool llama_batch_ext_set_keep_state(llama_batch_ext * batch, int32_t idx) {
+    return batch->set_keep_state(idx);
 }
 
 // llama_batch_compat

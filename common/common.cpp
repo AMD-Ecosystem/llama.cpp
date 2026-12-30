@@ -2733,6 +2733,7 @@ void common_batch::clear() {
     tokens.clear();
     embd_src         = nullptr;
     embd_src_backend = nullptr;
+    idx_keep_state = -1;
 }
 
 int32_t common_batch::add(llama_token id, llama_pos pos, llama_seq_id seq_id, bool output) {
@@ -2882,6 +2883,10 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         if (t.attn_pos_max >= 0 && !llama_batch_ext_set_attn_pos_max(res, idx, t.attn_pos_max)) {
             GGML_ABORT("%s: failed to set the last visible position of the entry at index %d\n", __func__, i);
         }
+    }
+
+    if (idx_keep_state >= off && idx_keep_state < off + n && !llama_batch_ext_set_keep_state(res, idx_keep_state - off)) {
+        GGML_ABORT("%s: failed to keep the state before the entry at index %d\n", __func__, idx_keep_state);
     }
 
     return res;
