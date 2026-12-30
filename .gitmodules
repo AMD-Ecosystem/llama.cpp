@@ -1,0 +1,7 @@
+[submodule "third_party/rocm-libraries"]
+	path = third_party/rocm-libraries
+	url = https://github.com/ROCm/rocm-libraries.git
+	shallow = true
+	update = checkout
+	# Run: git submodule update --init --force third_party/rocm-libraries
+	# The parent gitlink checks out 5d4c7a9ca5ced26bcfab931b310baf90cfbeadb4.
