@@ -7,11 +7,13 @@
 #include "vecdotq.cuh"
 
 #include <cstdlib>
+#include <type_traits>
 
 // The structure follows the gfx11 W4A16 Triton GEMM in vLLM (Apache-2.0, rdna_hybrid_w4a16.py):
 // fp16 activations, 4-bit -> fp16 via the 0x6400 exponent trick, fp16 WMMA with fp32 accumulators.
 
 #define MMDQ_BK  64 // K per main loop step; one Q4_K/Q6_K block holds 4 steps
+#define MMDQ_TAIL_COST 5 // time for the weights of a tile with 128 tokens, in units of the time for 16 tokens. Measured with Q4_K
 #define MMDQ_MAX_WORKERS 256
 #define MMDQ_PAD  8 // halfs of LDS row padding, keeps the 16-row fragment reads free of bank conflicts
 
@@ -620,7 +622,9 @@ struct mmdq_worker_args {
 // worker with its first K steps, which adds the partial sums of the others in a fixed order (deterministic). It only waits for workers with a lower block
 // index, these start first and never wait themselves before their partial sums are written.
 // add: bit 0 = add epi.bias, bit 1 = add epi.res (compile time, a runtime check in the store loop slows Q4_K down by up to 16%)
-template <ggml_type type, int out, int add, int BT, int BO, int NWT, int NWO>
+// PART: the number of tokens is not a multiple of BT. The partly filled token tiles come last, their empty groups of 16 tokens are not computed, and the
+// segments have equal amounts of work instead of equal numbers of K steps.
+template <ggml_type type, int out, int add, int BT, int BO, int NWT, int NWO, bool PART>
 __launch_bounds__(32*NWT*NWO, 1)
 static __global__ void mul_mat_dq(const mmdq_worker_args args) {
 #if (defined(GGML_USE_HIP) && defined(RDNA3_5))
@@ -656,16 +660,50 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
     const int wo   = wave % NWO;
 
     const int     nsteps  = (ncols_x + MMDQ_BK - 1)/MMDQ_BK;
-    const int     ntiles_t = (ncols_y + BT - 1)/BT;
+    const int     ntiles_t = PART ? ncols_y/BT : (ncols_y + BT - 1)/BT; // PART: only the full ones
     const int     ntiles_o = (nrows_x + rows_per_tile - 1)/rows_per_tile;
     const int     ntiles  = ntiles_t*ntiles_o;
     const int     nrounds = ntiles/nw;
     const int64_t nleft   = (int64_t) (ntiles - nrounds*nw)*nsteps;
     // at most one segment per step: an empty segment would never set the flag that the first piece of its tile waits for
-    const int     nseg    = (int) min((int64_t) nw, nleft);
+    int           nseg    = (int) min((int64_t) nw, nleft);
     const int     seg     = nw - 1 - (int) blockIdx.x;
-    int           s_cur   = seg < nseg ? (int) (seg*nleft/nseg)       : 0;
-    const int     s_end   = seg < nseg ? (int) ((seg + 1)*nleft/nseg) : 0;
+    int           s_cur   = !PART && seg < nseg ? (int) (seg*nleft/nseg)       : 0;
+    const int     s_end   = !PART && seg < nseg ? (int) ((seg + 1)*nleft/nseg) : 0;
+
+    // PART: the sequence of the tiles left over has the full ones first, then the partly filled ones, each with nsteps steps
+    const int ntail     = (ncols_y % BT + 15)/16; // groups of 16 tokens in a partly filled tile
+    int       left_tile = 0; // next tile of this worker and its first step
+    int       left_step = 0;
+    int       left_n    = 0; // steps of this worker
+    int       g_end     = 0; // segments seg + 1 .. g_end - 1 hold the rest of the last tile of this worker
+    if (PART) {
+        // work per step in groups of 16 tokens, reading the weights costs the same for every tile
+        // 32 bit: 64 bit divisions need many registers, see mmdq_use_part
+        const uint32_t w_full    = BT/16 + MMDQ_TAIL_COST;
+        const uint32_t w_tail    = ntail + MMDQ_TAIL_COST;
+        const int      n_full    = ntiles - nrounds*nw;
+        const uint32_t work_full = (uint32_t) n_full*nsteps*w_full;
+        const uint32_t work      = work_full + (uint32_t) ntiles_o*nsteps*w_tail;
+        nseg = (int) min((uint32_t) nw, work/(n_full > 0 ? w_full : w_tail)); // at least one step each, as above
+        auto seg_start = [&](const int g) __attribute__((always_inline)) -> int {
+            const uint32_t w = (uint32_t) g*work/(uint32_t) nseg;
+            return w < work_full ? (int) (w/w_full) : n_full*nsteps + (int) ((w - work_full)/w_tail);
+        };
+        // all divisions are done here, before the accumulators take the registers
+        const int s_beg = seg < nseg ? seg_start(seg)     : 0;
+        const int s_fin = seg < nseg ? seg_start(seg + 1) : 0;
+        left_tile = nrounds*nw + s_beg/nsteps;
+        left_step = s_beg % nsteps;
+        left_n    = s_fin - s_beg;
+        g_end     = seg + 1;
+        if (left_n > 0) {
+            const int last_end = ((s_fin - 1)/nsteps + 1)*nsteps;
+            while (g_end < nseg && seg_start(g_end) < last_end) {
+                g_end++;
+            }
+        }
+    }
 
     // work item: K steps [k_lo, k_hi) of one tile
     int it   = 0;
@@ -683,6 +721,16 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
             tile = it*nw + blockIdx.x;
             k_lo = 0;
             k_hi = nsteps*MMDQ_BK;
+        } else if (PART) {
+            if (left_n <= 0) {
+                return false;
+            }
+            const int s_hi = min(nsteps, left_step + left_n);
+            tile      = left_tile++;
+            k_lo      = left_step*MMDQ_BK;
+            k_hi      = s_hi*MMDQ_BK;
+            left_n   -= s_hi - left_step;
+            left_step = 0;
         } else {
             if (s_cur >= s_end) {
                 return false;
@@ -696,11 +744,16 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
         }
         it++;
         // tiles run in groups of swizzle token tiles x all row tiles, so the activations of a group stay in cache
-        const int per_g = args.swizzle*ntiles_o;
-        const int x0    = (tile/per_g)*args.swizzle;
-        const int gx    = min(args.swizzle, ntiles_t - x0);
-        t0 = (x0 + (tile % per_g) % gx)*BT;
-        o0 = ((tile % per_g)/gx)*rows_per_tile;
+        if (PART && tile >= ntiles) {
+            t0 = ntiles_t*BT;
+            o0 = (tile - ntiles)*rows_per_tile;
+        } else {
+            const int per_g = args.swizzle*ntiles_o;
+            const int x0    = (tile/per_g)*args.swizzle;
+            const int gx    = min(args.swizzle, ntiles_t - x0);
+            t0 = (x0 + (tile % per_g) % gx)*BT;
+            o0 = ((tile % per_g)/gx)*rows_per_tile;
+        }
         y0 = (const char *) (args.y + (int64_t) t0*args.stride_col_y);
 #pragma unroll
         for (int i = 0; i < nload_x; ++i) {
@@ -793,48 +846,63 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
         MMDQ_STORE_LDS(c_lo);
         __syncthreads();
 
-        for (int k0 = c_lo; k0 < c_hi; k0 += MMDQ_BK) {
-            const bool has_next = k0 + MMDQ_BK < c_hi;
-            // prefetch the next step into registers while the WMMAs run, across items
-            if (has_next) {
-                MMDQ_LOAD_GLOBAL(k0 + MMDQ_BK);
-            } else {
-                more = next_item();
-                if (more) {
-                    MMDQ_LOAD_GLOBAL(k_lo);
-                }
-            }
-
-#pragma unroll
-            for (int kk = 0; kk < MMDQ_BK; kk += 16) {
-                mmdq_half16_t A[TT];
-                mmdq_half16_t B[TO];
-#pragma unroll
-                for (int i = 0; i < TT; ++i) {
-                    const uint4 * src = (const uint4 *) (sy + (wt*TT*16 + i*16 + lane % 16)*LDK + kk);
-                    uint4 tmp[2] = {src[0], src[1]};
-                    memcpy(&A[i], tmp, sizeof(A[i]));
-                }
-#pragma unroll
-                for (int j = 0; j < TO; ++j) {
-                    const uint4 * src = (const uint4 *) (sx + (wo*TO*16 + j*16 + lane % 16)*LDK + kk);
-                    uint4 tmp[2] = {src[0], src[1]};
-                    memcpy(&B[j], tmp, sizeof(B[j]));
-                }
-#pragma unroll
-                for (int i = 0; i < TT; ++i) {
-#pragma unroll
-                    for (int j = 0; j < TO; ++j) {
-                        mmdq_wmma<type>(acc[i][j], A[i], B[j]);
+        // TAIL: only the first nact groups of 16 tokens of this wave exist
+        auto steps = [&](auto tail_c, const int nact) __attribute__((always_inline)) {
+            constexpr bool TAIL = decltype(tail_c)::value;
+            for (int k0 = c_lo; k0 < c_hi; k0 += MMDQ_BK) {
+                const bool has_next = k0 + MMDQ_BK < c_hi;
+                // prefetch the next step into registers while the WMMAs run, across items
+                if (has_next) {
+                    MMDQ_LOAD_GLOBAL(k0 + MMDQ_BK);
+                } else {
+                    more = next_item();
+                    if (more) {
+                        MMDQ_LOAD_GLOBAL(k_lo);
                     }
                 }
-            }
 
-            if (has_next) {
-                __syncthreads();
-                MMDQ_STORE_LDS(k0 + MMDQ_BK);
-                __syncthreads();
+#pragma unroll
+                for (int kk = 0; kk < MMDQ_BK; kk += 16) {
+                    mmdq_half16_t A[TT];
+                    mmdq_half16_t B[TO];
+#pragma unroll
+                    for (int i = 0; i < TT; ++i) {
+                        if (TAIL && i >= nact) {
+                            continue;
+                        }
+                        const uint4 * src = (const uint4 *) (sy + (wt*TT*16 + i*16 + lane % 16)*LDK + kk);
+                        uint4 tmp[2] = {src[0], src[1]};
+                        memcpy(&A[i], tmp, sizeof(A[i]));
+                    }
+#pragma unroll
+                    for (int j = 0; j < TO; ++j) {
+                        const uint4 * src = (const uint4 *) (sx + (wo*TO*16 + j*16 + lane % 16)*LDK + kk);
+                        uint4 tmp[2] = {src[0], src[1]};
+                        memcpy(&B[j], tmp, sizeof(B[j]));
+                    }
+#pragma unroll
+                    for (int i = 0; i < TT; ++i) {
+                        if (TAIL && i >= nact) {
+                            continue;
+                        }
+#pragma unroll
+                        for (int j = 0; j < TO; ++j) {
+                            mmdq_wmma<type>(acc[i][j], A[i], B[j]);
+                        }
+                    }
+                }
+
+                if (has_next) {
+                    __syncthreads();
+                    MMDQ_STORE_LDS(k0 + MMDQ_BK);
+                    __syncthreads();
+                }
             }
+        };
+        if (PART && c_t0 + BT > ncols_y) {
+            steps(std::true_type{}, max(0, min(TT, ntail - wt*TT)));
+        } else {
+            steps(std::false_type{}, TT);
         }
 
         if (!first) {
@@ -853,7 +921,7 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
             continue;
         }
         if (!last) {
-            for (int g = seg + 1; g < nseg && (int) (g*nleft/nseg) < tile_end; ++g) {
+            for (int g = seg + 1; PART ? g < g_end : g < nseg && (int) (g*nleft/nseg) < tile_end; ++g) {
                 while (__scoped_atomic_load_n(args.flags + g, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0) {
                     __builtin_amdgcn_s_sleep(1);
                 }
@@ -1213,6 +1281,39 @@ static int mmdq_num_workers(const int device) {
 // context that runs the current dense matmul, for the partial sums and flags of the workers
 static thread_local ggml_backend_cuda_context * mmdq_ctx = nullptr;
 
+// Skip the empty part of the last token tiles? Only pays off if it is a large part of the matmul: measured with 64 to 1024 tokens.
+// Tiles with 256 tokens gain nothing, there the weights take most of the time.
+static bool mmdq_use_part(const int64_t ncols_x, const int64_t nrows_x, const int ncols_y, const int bt) {
+    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_PART", true);
+    if (!enabled || bt != 128 || ncols_y % bt == 0 || ncols_y/bt + (ncols_y % bt + 15)/16 >= 8) {
+        return false;
+    }
+    // the workers divide their work with 32 bit arithmetic
+    const int64_t tiles_o = 2*nrows_x/64 + 1; // smallest tile, GLU
+    const int64_t steps   = ncols_x/MMDQ_BK + 1;
+    return (tiles_o + MMDQ_MAX_WORKERS)*steps*(128/16 + MMDQ_TAIL_COST)*MMDQ_MAX_WORKERS <= UINT32_MAX;
+}
+
+template <ggml_type type, int out, int BT, int BO, int NWT, int NWO, bool PART>
+static void mul_mat_dq_launch_add(const mmdq_worker_args & args, cudaStream_t stream) {
+    constexpr int nthreads = 32*NWT*NWO;
+    if constexpr (out == MMDQ_OUT_NONE) {
+        switch ((args.epi.bias ? 1 : 0) | (args.epi.res ? 2 : 0)) {
+            case 1: mul_mat_dq<type, 0, 1, BT, BO, NWT, NWO, PART><<<args.nworkers, nthreads, 0, stream>>>(args); return;
+            case 2: mul_mat_dq<type, 0, 2, BT, BO, NWT, NWO, PART><<<args.nworkers, nthreads, 0, stream>>>(args); return;
+            case 3: mul_mat_dq<type, 0, 3, BT, BO, NWT, NWO, PART><<<args.nworkers, nthreads, 0, stream>>>(args); return;
+            default: break;
+        }
+    }
+    if constexpr (out == MMDQ_OUT_F16_ROWS) {
+        if (args.epi.bias) {
+            mul_mat_dq<type, out, 1, BT, BO, NWT, NWO, PART><<<args.nworkers, nthreads, 0, stream>>>(args);
+            return;
+        }
+    }
+    mul_mat_dq<type, out, 0, BT, BO, NWT, NWO, PART><<<args.nworkers, nthreads, 0, stream>>>(args);
+}
+
 template <ggml_type type, int out, int BT, int BO, int NWT, int NWO>
 static void mul_mat_dq_launch(
         const char * x, const half * y, float * dst, const int ncols_x, const int nrows_x, const int ncols_y,
@@ -1221,6 +1322,7 @@ static void mul_mat_dq_launch(
     constexpr int rows_per_tile = mmdq_is_glu(out) ? BO/2 : BO;
     const int ntiles = ((ncols_y + BT - 1)/BT)*((nrows_x + rows_per_tile - 1)/rows_per_tile);
     const int nsteps = (ncols_x + MMDQ_BK - 1)/MMDQ_BK;
+    const bool part_tile = mmdq_use_part(ncols_x, nrows_x, ncols_y, BT);
     const int ncu    = mmdq_num_workers(mmdq_ctx->device);
     // at least 4 steps per worker
     const int nworkers = (int) std::min<int64_t>(ncu, std::max<int64_t>(1, (int64_t) ntiles*nsteps/4));
@@ -1231,7 +1333,7 @@ static void mul_mat_dq_launch(
         CUDA_CHECK(cudaMemset(flags, 0, MMDQ_MAX_WORKERS*sizeof(uint32_t)));
     }
     ggml_cuda_pool_alloc<float> part(mmdq_ctx->pool());
-    if (ntiles % nworkers != 0) {
+    if (part_tile || ntiles % nworkers != 0) {
         part.alloc((size_t) nworkers*BT*BO);
     }
     const mmdq_worker_args args = { x, y, dst, part.ptr, flags, ncols_x, nrows_x, ncols_y, nworkers, mmdq_swizzle_cfg(),
@@ -1242,22 +1344,13 @@ static void mul_mat_dq_launch(
         GGML_LOG_INFO("mmdq: type=%s out=%d k=%d m=%d n=%d tile=%dx%d tiles=%d workers=%d\n",
             ggml_type_name(type), out, ncols_x, nrows_x, ncols_y, BT, BO, ntiles, nworkers);
     }
-    constexpr int nthreads = 32*NWT*NWO;
-    if constexpr (out == MMDQ_OUT_NONE) {
-        switch ((epi.bias ? 1 : 0) | (epi.res ? 2 : 0)) {
-            case 1: mul_mat_dq<type, 0, 1, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args); return;
-            case 2: mul_mat_dq<type, 0, 2, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args); return;
-            case 3: mul_mat_dq<type, 0, 3, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args); return;
-            default: break;
-        }
-    }
-    if constexpr (out == MMDQ_OUT_F16_ROWS) {
-        if (epi.bias) {
-            mul_mat_dq<type, out, 1, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args);
+    if constexpr (BT == 128) {
+        if (part_tile) {
+            mul_mat_dq_launch_add<type, out, BT, BO, NWT, NWO, true>(args, stream);
             return;
         }
     }
-    mul_mat_dq<type, out, 0, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args);
+    mul_mat_dq_launch_add<type, out, BT, BO, NWT, NWO, false>(args, stream);
 }
 
 struct mmdq_tile_cfg {
@@ -1280,7 +1373,10 @@ static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_
     for (int i = first; i < 4; ++i) {
         const mmdq_tile_cfg & c = mmdq_tile_cfgs[i];
         const int   rows   = glu ? 2*nrows_x : nrows_x;
-        const float ntiles = (float) ((ncols_y + c.bt - 1)/c.bt)*((rows + c.bo - 1)/c.bo);
+        const float tiles_t = mmdq_use_part(ncols_x, nrows_x, ncols_y, c.bt) ?
+            ncols_y/c.bt + (float) ((ncols_y % c.bt + 15)/16 + MMDQ_TAIL_COST)/(c.bt/16 + MMDQ_TAIL_COST) :
+            (ncols_y + c.bt - 1)/c.bt;
+        const float ntiles = tiles_t*((rows + c.bo - 1)/c.bo);
         const float area   = (float) c.bt*c.bo;
         float t = 2.0f*ntiles*area*ncols_x/(c.rate*37e6f); // us
         if (ntiles < ncu) {
