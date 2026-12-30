@@ -4840,16 +4840,23 @@ private:
                     do_checkpoint = do_checkpoint && params_base.cache_prompt;
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
-                    if (input_tokens.has_mtmd && ((use_mixed_batch() && !slot.can_split()) || (!do_checkpoint && !wait_shared && alora_scale <= 0 && can_add_prompt_mixed(slot)))) {
-                        if (!add_prompt_mixed(slot)) {
-                            return;
+                    bool added_mixed = false;
+                    if (input_tokens.has_mtmd) {
+                        // a checkpoint is made before the last few tokens, see below
+                        const int32_t n_last = do_checkpoint ? 4 : 0;
+                        const bool all = use_mixed_batch() && !slot.can_split();
+                        if (all || (!wait_shared && alora_scale <= 0 && can_add_prompt_mixed(slot, n_last))) {
+                            if (!add_prompt_mixed(slot, all ? 0 : n_last)) {
+                                return;
+                            }
+                            added_mixed = true;
                         }
                     }
 
                     bool has_mtmd = false;
 
                     // check if we should process the mtmd chunk
-                    while (true) {
+                    while (!added_mixed) {
                         auto cur_token_idx = slot.prompt.n_tokens();
                         if (
                             cur_token_idx >= slot.task->n_tokens() ||
@@ -4899,7 +4906,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (!added_mixed && slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5048,17 +5055,32 @@ private:
     }
 
     // a causal prompt with images whose rest fits in the batch does not need one decode per chunk
-    bool can_add_prompt_mixed(const server_slot & slot) const {
+    // n_last: tokens at the end that are left for the next batch, to make a checkpoint before them. Needs all other checkpoints of the prompt behind it
+    bool can_add_prompt_mixed(const server_slot & slot, const int32_t n_last) const {
         static const bool enabled = [] { const char * e = getenv("LLAMA_SERVER_MTMD_MIXED"); return !e || atoi(e) != 0; }();
         if (!enabled || !supports_mixed_batch || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.spec || slot.ctx_dft || is_enc_dec ||
-                slot.n_tokens_split >= 0 || batch.size() + slot.task->n_tokens() - slot.prompt.n_tokens() > llama_n_batch(ctx_tgt)) {
+                slot.n_tokens_split >= 0) {
             return false;
         }
         const auto & input_tokens = slot.task->tokens;
         const size_t idx_cur = slot.prompt.n_tokens();
+        const size_t idx_end = slot.task->n_tokens() - n_last;
+        if (idx_cur >= idx_end || batch.size() + idx_end - idx_cur > llama_n_batch(ctx_tgt)) {
+            return false;
+        }
+        if (n_last > 0) {
+            if ((int32_t) idx_cur < slot.task->params.message_spans.last_user_message_pos() || idx_end - idx_cur > llama_n_ubatch(ctx_tgt)) {
+                return false;
+            }
+            for (size_t i = idx_end; i < (size_t) slot.task->n_tokens(); i++) {
+                if (input_tokens[i] == LLAMA_TOKEN_NULL) {
+                    return false;
+                }
+            }
+        }
         // an image with non-causal attention must not be split over two ubatches
         const bool fits_ubatch = llama_supports_attn_pos_max(ctx_tgt) && !mtmd_decode_use_mrope(mctx) &&
-            batch.size() == 0 && slot.task->n_tokens() - slot.prompt.n_tokens() <= (int32_t) llama_n_ubatch(ctx_tgt);
+            batch.size() == 0 && idx_end - idx_cur <= llama_n_ubatch(ctx_tgt);
         bool has_media = false;
         for (size_t i = idx_cur; i < (size_t) slot.task->n_tokens(); ) {
             if (input_tokens[i] != LLAMA_TOKEN_NULL) {
@@ -5075,14 +5097,14 @@ private:
         return has_media;
     }
 
-    // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
+    // add the rest of the prompt except the last n_last tokens to the batch, the mtmd chunks are added as embeddings next to the text tokens
     // the caller makes sure that it fits in the batch
     // returns false on error, the slot is then released
-    bool add_prompt_mixed(server_slot & slot) {
+    bool add_prompt_mixed(server_slot & slot, const int32_t n_last) {
         const auto & input_tokens = slot.task->tokens;
         const auto n_tokens_prev = batch.size();
 
-        while (slot.prompt.n_tokens() < slot.task->n_tokens()) {
+        while (slot.prompt.n_tokens() < slot.task->n_tokens() - n_last) {
             const auto cur_token_idx = slot.prompt.n_tokens();
             const llama_token cur_tok = input_tokens[cur_token_idx];
 
