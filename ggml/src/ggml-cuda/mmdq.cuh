@@ -42,8 +42,8 @@ bool ggml_cuda_should_use_mmdq_16bit(const ggml_tensor * w, int64_t n, int cc);
 void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * w_up, const void * y, int64_t stride_y,
     int64_t n, ggml_unary_op act, const float * bias, const float * bias_up, const float * res, void * dst, int64_t stride_dst);
 
-// converts src1 of mm and writes mm (+ bias + res) to dst
-void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const float * bias, const float * res, float * dst);
+// converts src1 of mm (once if ggml_cuda_mmdq_src1_share found more readers) and writes mm (+ bias + res) to dst, or half(mm + bias) to dst16
+void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const float * bias, const float * res, float * dst, half * dst16 = nullptr);
 
 // row stride of temporary 16-bit activations with ne0 values per row: padded if packed rows alias in the cache
 int64_t ggml_cuda_mmdq_row_stride(const ggml_backend_cuda_context & ctx, int64_t ne0);
@@ -66,6 +66,15 @@ void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgrap
 // If node idx is only read by dense mmdq matmuls (directly or through one reshape), which convert it to f16: returns the shared f16 rows for them, *stride values apart.
 // The caller writes these rows instead of the node. nullptr if there is any other reader. GGML_CUDA_MMDQ_DIRECT_SRC1=0 disables it. max_j: as above
 half * ggml_cuda_mmdq_src1_direct(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int idx, int max_j, int64_t * stride);
+
+// same for readers that the caller has checked: starts the shared rows of x (type F16 or BF16) with n_readers readers, the last one is node last_idx
+half * ggml_cuda_mmdq_src1_begin_direct(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_type type, int n_readers, int last_idx, int64_t * stride);
+
+bool ggml_cuda_mmdq_direct_src1_enabled();
+
+// 16 bit rows of x for one reader: the shared ones, or converted to local. Call done after the matmul is launched and local is freed
+const half * ggml_cuda_mmdq_src1_get(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_type type, ggml_cuda_pool_alloc<half> & local, int64_t * stride);
+void ggml_cuda_mmdq_src1_done(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_type type);
 
 // drop the shared f16 src1 (end of the graph)
 void ggml_cuda_mmdq_src1_release(ggml_backend_cuda_context & ctx);

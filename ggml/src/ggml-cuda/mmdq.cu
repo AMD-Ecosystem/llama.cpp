@@ -559,6 +559,7 @@ enum mmdq_out {
     MMDQ_OUT_GELU_BIAS   = 3, // gelu(x + bias)
     MMDQ_OUT_SWIGLU_BIAS = 4, // silu(gate + bias)*(up + bias_up)
     MMDQ_OUT_GEGLU_BIAS  = 5, // gelu(gate + bias)*(up + bias_up)
+    MMDQ_OUT_F16_BIAS    = 6, // half(x + bias), F16 for all weight types
     MMDQ_OUT_F16_ROWS    = 7, // dst_h[dst_rows[t]][o] = half(x + bias), bias optional
 };
 
@@ -887,18 +888,24 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
                         epi.dst_h[t_dst*args.stride_col_dst + o] = __float2half(v);
                     } else if constexpr (out != MMDQ_OUT_NONE) {
                         float u = acc[i][j + (glu ? 1 : 0)][l];
-                        if constexpr (out == MMDQ_OUT_GELU_BIAS || out == MMDQ_OUT_SWIGLU_BIAS || out == MMDQ_OUT_GEGLU_BIAS) {
+                        if constexpr (out == MMDQ_OUT_GELU_BIAS || out == MMDQ_OUT_SWIGLU_BIAS || out == MMDQ_OUT_GEGLU_BIAS || out == MMDQ_OUT_F16_BIAS) {
                             v += epi.bias[o];
                         }
                         if constexpr (out == MMDQ_OUT_SWIGLU_BIAS || out == MMDQ_OUT_GEGLU_BIAS) {
                             u += epi.bias_up[o];
                         }
-                        v = out == MMDQ_OUT_SWIGLU || out == MMDQ_OUT_SWIGLU_BIAS ? ggml_cuda_op_silu_single(v) : ggml_cuda_op_gelu_single(v);
+                        if constexpr (out == MMDQ_OUT_F16_BIAS) {
+#if defined(GGML_USE_HIP)
+                            asm volatile("" : "+v"(v)); // round to F32 first, as when the output is converted later
+#endif
+                        } else {
+                            v = out == MMDQ_OUT_SWIGLU || out == MMDQ_OUT_SWIGLU_BIAS ? ggml_cuda_op_silu_single(v) : ggml_cuda_op_gelu_single(v);
+                        }
                         if constexpr (glu) {
                             v *= u;
                         }
                         const int64_t idx = (int64_t) t*args.stride_col_dst + o;
-                        if constexpr (type == GGML_TYPE_BF16) {
+                        if constexpr (type == GGML_TYPE_BF16 && out != MMDQ_OUT_F16_BIAS) {
                             ((nv_bfloat16 *) epi.dst_h)[idx] = ggml_cuda_cast<nv_bfloat16>(v);
                         } else {
                             epi.dst_h[idx] = __float2half(v);
@@ -1572,7 +1579,7 @@ void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     const int64_t stride_y = mmdq_src1_stride(ctx, src1);
 
     auto & shared = ctx.mmdq_src1;
-    const bool use_shared = shared.src1 == src1 && ctx.curr_stream_no == 0;
+    const bool use_shared = shared.src1 == src1 && shared.type == GGML_TYPE_F16 && ctx.curr_stream_no == 0;
     ggml_cuda_pool_alloc<half> src1_f16(ctx.pool());
     const half * y;
     if (use_shared) {
@@ -1624,6 +1631,8 @@ static void mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor 
         mul_mat_dq_switch<type, MMDQ_OUT_SWIGLU_BIAS>(x, h, nullptr, k, m, n, w->nb[1], stride_dst, epi, ctx.stream(), stride_y);
     } else if (w_up) {
         mul_mat_dq_switch<type, MMDQ_OUT_GEGLU_BIAS>(x, h, nullptr, k, m, n, w->nb[1], stride_dst, epi, ctx.stream(), stride_y);
+    } else if (!dst) {
+        mul_mat_dq_switch<type, MMDQ_OUT_F16_BIAS>(x, h, nullptr, k, m, n, w->nb[1], stride_dst, epi, ctx.stream(), stride_y);
     } else if (act == GGML_UNARY_OP_GELU) {
         mul_mat_dq_switch<type, MMDQ_OUT_GELU_BIAS>(x, h, nullptr, k, m, n, w->nb[1], stride_dst, epi, ctx.stream(), stride_y);
     } else {
@@ -1656,13 +1665,62 @@ void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tens
     }
 }
 
-void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const float * bias, const float * res, float * dst) {
+const half * ggml_cuda_mmdq_src1_get(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_type type, ggml_cuda_pool_alloc<half> & local, int64_t * stride) {
+    *stride = mmdq_src1_stride(ctx, x);
+    auto & shared = ctx.mmdq_src1;
+    const size_t size = *stride*x->ne[1];
+    if (shared.src1 == x && shared.type == type && ctx.curr_stream_no == 0) {
+        if (!shared.buf) {
+            shared.buf = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), size);
+            ggml_cuda_mmdq_convert_16bit(ctx, x, type, shared.buf->get(), *stride);
+        }
+        return shared.buf->get();
+    }
+    local.alloc(size);
+    ggml_cuda_mmdq_convert_16bit(ctx, x, type, local.get(), *stride);
+    return local.get();
+}
+
+void ggml_cuda_mmdq_src1_done(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_type type) {
+    auto & shared = ctx.mmdq_src1;
+    if (shared.src1 == x && shared.type == type && ctx.curr_stream_no == 0 && --shared.remaining <= 0) {
+        ggml_cuda_mmdq_src1_release(ctx);
+    }
+}
+
+void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const float * bias, const float * res, float * dst, half * dst16) {
     const ggml_tensor * w = mm->src[0];
     const ggml_tensor * x = mm->src[1];
-    const int64_t stride = ggml_cuda_mmdq_row_stride(ctx, x->ne[0]);
-    ggml_cuda_pool_alloc<half> y(ctx.pool(), stride*x->ne[1]);
-    ggml_cuda_mmdq_convert_16bit(ctx, x, w->type, y.get(), stride);
-    ggml_cuda_mul_mat_dq_16bit(ctx, w, nullptr, y.get(), stride, x->ne[1], GGML_UNARY_OP_COUNT, bias, nullptr, res, dst, mm->ne[0]);
+    mmdq_ctx = &ctx;
+    {
+        int64_t stride = 0;
+        ggml_cuda_pool_alloc<half> local(ctx.pool());
+        const half * y = ggml_cuda_mmdq_src1_get(ctx, x, w->type, local, &stride);
+        if (dst16) {
+            GGML_ASSERT(bias && !res);
+            mmdq_epi_args epi = {};
+            epi.dst_h = dst16;
+            epi.bias  = bias;
+            if (w->type == GGML_TYPE_BF16) {
+                mul_mat_dq_16bit<GGML_TYPE_BF16>(ctx, w, nullptr, y, stride, x->ne[1], GGML_UNARY_OP_COUNT, epi, nullptr, mm->ne[0]);
+            } else {
+                mul_mat_dq_16bit<GGML_TYPE_F16>(ctx, w, nullptr, y, stride, x->ne[1], GGML_UNARY_OP_COUNT, epi, nullptr, mm->ne[0]);
+            }
+        } else {
+            ggml_cuda_mul_mat_dq_16bit(ctx, w, nullptr, y, stride, x->ne[1], GGML_UNARY_OP_COUNT, bias, nullptr, res, dst, mm->ne[0]);
+        }
+    }
+    ggml_cuda_mmdq_src1_done(ctx, x, w->type);
+}
+
+// type of the shared src1 that mm reads if it is a dense mmdq matmul, COUNT otherwise
+static ggml_type mmdq_src1_type(const ggml_tensor * mm, const int cc) {
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = mm->src[1];
+    if (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) {
+        return x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && ggml_is_contiguous(x) && ggml_cuda_should_use_mmdq_16bit(w, x->ne[1], cc) ? w->type : GGML_TYPE_COUNT;
+    }
+    return ggml_cuda_should_use_mmdq(w, x, mm, cc) ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
 }
 
 void ggml_cuda_mmdq_src1_release(ggml_backend_cuda_context & ctx) {
@@ -1686,7 +1744,8 @@ void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgrap
         return;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!ggml_cuda_should_use_mmdq(node->src[0], node->src[1], node, cc) || mmdq_tensors_overlap(node, node->src[1])) {
+    const ggml_type type = mmdq_src1_type(node, cc);
+    if (type == GGML_TYPE_COUNT || mmdq_tensors_overlap(node, node->src[1])) {
         return;
     }
     const int end_j = (max_j >= 0 && max_j < cgraph->n_nodes) ? max_j : cgraph->n_nodes;
@@ -1701,25 +1760,42 @@ void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgrap
         if (!mmdq_is_view_or_noop(t) && mmdq_tensors_overlap(t, node->src[1])) {
             break;
         }
-        if (t->op == GGML_OP_MUL_MAT && t->src[1] == node->src[1] && ggml_cuda_should_use_mmdq(t->src[0], t->src[1], t, cc)) {
+        if (t->op == GGML_OP_MUL_MAT && t->src[1] == node->src[1] && mmdq_src1_type(t, cc) == type) {
             n++;
             last_idx = j;
         }
     }
     if (n > 0) {
         ctx.mmdq_src1.src1      = node->src[1];
+        ctx.mmdq_src1.type      = type;
         ctx.mmdq_src1.remaining = n + 1;
         ctx.mmdq_src1.last_idx  = last_idx;
     }
 }
 
-half * ggml_cuda_mmdq_src1_direct(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int idx, const int max_j, int64_t * stride) {
+half * ggml_cuda_mmdq_src1_begin_direct(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_type type, const int n_readers, const int last_idx, int64_t * stride) {
+    GGML_ASSERT(ctx.mmdq_src1.src1 == nullptr && ctx.curr_stream_no == 0);
+    *stride = mmdq_src1_stride(ctx, x);
+    ctx.mmdq_src1.src1      = x;
+    ctx.mmdq_src1.type      = type;
+    ctx.mmdq_src1.remaining = n_readers;
+    ctx.mmdq_src1.last_idx  = last_idx;
+    ctx.mmdq_src1.direct    = true;
+    ctx.mmdq_src1.buf       = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), *stride*x->ne[1]);
+    return ctx.mmdq_src1.buf->get();
+}
+
+bool ggml_cuda_mmdq_direct_src1_enabled() {
     static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_DIRECT_SRC1", true);
+    return enabled;
+}
+
+half * ggml_cuda_mmdq_src1_direct(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int idx, const int max_j, int64_t * stride) {
     const ggml_tensor * x = cgraph->nodes[idx];
     auto usable = [](const ggml_tensor * t) {
         return t->type == GGML_TYPE_F32 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_is_contiguous(t);
     };
-    if (!enabled || ctx.mmdq_src1.src1 != nullptr || ctx.curr_stream_no != 0 || x->view_src != nullptr || !usable(x)) {
+    if (!ggml_cuda_mmdq_direct_src1_enabled() || ctx.mmdq_src1.src1 != nullptr || ctx.curr_stream_no != 0 || x->view_src != nullptr || !usable(x)) {
         return nullptr;
     }
     const int cc    = ggml_cuda_info().devices[ctx.device].cc;
@@ -1770,13 +1846,7 @@ half * ggml_cuda_mmdq_src1_direct(ggml_backend_cuda_context & ctx, const ggml_cg
         return nullptr;
     }
 
-    *stride = mmdq_src1_stride(ctx, x);
-    ctx.mmdq_src1.src1      = x;
-    ctx.mmdq_src1.remaining = n;
-    ctx.mmdq_src1.last_idx  = last_idx;
-    ctx.mmdq_src1.direct    = true;
-    ctx.mmdq_src1.buf       = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), *stride*x->ne[1]);
-    return ctx.mmdq_src1.buf->get();
+    return ggml_cuda_mmdq_src1_begin_direct(ctx, x, GGML_TYPE_F16, n, last_idx, stride);
 }
 
 bool ggml_cuda_should_use_mmdq_glu(const ggml_tensor * glu, const ggml_tensor * down, int cc) {
@@ -1882,7 +1952,7 @@ void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int64_t stride_h = ggml_cuda_mmdq_row_stride(ctx, n_ff);
 
     auto & shared = ctx.mmdq_src1;
-    const bool use_shared = shared.src1 == x && ctx.curr_stream_no == 0;
+    const bool use_shared = shared.src1 == x && shared.type == GGML_TYPE_F16 && ctx.curr_stream_no == 0;
     ggml_cuda_pool_alloc<half> x_f16(ctx.pool());
     const half * input_f16;
     if (use_shared) {

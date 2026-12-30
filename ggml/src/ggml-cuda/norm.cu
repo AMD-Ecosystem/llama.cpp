@@ -7,9 +7,10 @@
 #include "convert.cuh"
 #include <cstdint>
 
-template <int block_size, bool do_multiply = false, bool do_add = false>
+// dst_t: type of dst, rows of the 16 bit types are dst_stride values apart
+template <int block_size, bool do_multiply = false, bool do_add = false, typename dst_t = float>
 static __global__ void norm_f32(const float * x,
-                                float *       dst,
+                                dst_t *       dst,
                                 const int     ncols,
                                 const int     nchannels,
                                 const int     nsamples,
@@ -18,7 +19,8 @@ static __global__ void norm_f32(const float * x,
                                 const int64_t stride_sample,
                                 const float   eps,
                                 const float * mul,
-                                const float * add) {
+                                const float * add,
+                                const int64_t dst_stride = 0) {
     const int nrows = gridDim.x;
     const int row   = blockIdx.x;
     const int tid   = threadIdx.x;
@@ -31,7 +33,7 @@ static __global__ void norm_f32(const float * x,
     for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
             const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
-            float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
+            dst_t       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*(std::is_same_v<dst_t, float> ? ncols : dst_stride);
 
             float2 mean_var = make_float2(0.0f, 0.0f);
 
@@ -56,7 +58,12 @@ static __global__ void norm_f32(const float * x,
                 if constexpr (do_add) {
                     v += add[col];
                 }
-                dstc[col] = v;
+                if constexpr (!std::is_same_v<dst_t, float>) {
+#if defined(GGML_USE_HIP)
+                    asm volatile("" : "+v"(v)); // round to F32 first, as when the output is converted later
+#endif
+                }
+                dstc[col] = ggml_cuda_cast<dst_t>(v);
             }
 
             if constexpr (block_size > WARP_SIZE) {
@@ -885,6 +892,23 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
         l2_clip_f32_cuda<false, false>(x_d, w_d, f_d, d_d, ne00, ne01, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, stream);
     }
 }
+
+template <typename T>
+void ggml_cuda_norm_mul_add_to_16bit(const ggml_tensor * x, const float * weight, const float * bias, T * dst, const float eps, cudaStream_t stream, const int64_t stride) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_matrix(x));
+    const dim3 blocks_num(x->ne[1], 1, 1);
+    const int ncols = x->ne[0];
+    if (ncols <= 2048) {
+        norm_f32<256, true, true, T><<<blocks_num, 256, 32*sizeof(float2), stream>>>(
+            (const float *) x->data, dst, ncols, 1, 1, x->nb[1]/sizeof(float), 0, 0, eps, weight, bias, stride);
+    } else {
+        norm_f32<1024, true, true, T><<<blocks_num, 1024, 32*sizeof(float2), stream>>>(
+            (const float *) x->data, dst, ncols, 1, 1, x->nb[1]/sizeof(float), 0, 0, eps, weight, bias, stride);
+    }
+}
+
+template void ggml_cuda_norm_mul_add_to_16bit<half>(const ggml_tensor *, const float *, const float *, half *, float, cudaStream_t, int64_t);
+template void ggml_cuda_norm_mul_add_to_16bit<nv_bfloat16>(const ggml_tensor *, const float *, const float *, nv_bfloat16 *, float, cudaStream_t, int64_t);
 
 void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul, ggml_tensor * add) {
     const ggml_tensor * src0 = dst->src[0];

@@ -2305,8 +2305,9 @@ static const float * ggml_cuda_residual_data(const ggml_tensor * add, const ggml
     return add ? (const float *) add->src[add->src[0] == prev ? 1 : 0]->data : nullptr;
 }
 
+// dry_run: launch nothing, > 0 if the input is read with ggml_cuda_mmdq_src1_get, -1 if there is a match that reads it in another way
 template <ggml_type compute_type>
-static int ggml_cuda_try_fuse_16bit_ffn(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, int norm_idx = -1) {
+static int ggml_cuda_try_fuse_16bit_ffn(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, int norm_idx = -1, const bool dry_run = false) {
     using cuda_t = std::conditional_t<compute_type == GGML_TYPE_BF16, nv_bfloat16, half>;
     if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_FFN, true) ||
             (norm_idx >= 0 && !GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_FFN_NORM, true))) {
@@ -2428,17 +2429,26 @@ static int ggml_cuda_try_fuse_16bit_ffn(ggml_backend_cuda_context & ctx, ggml_cg
                 continue;
             }
             if (ggml_cuda_use_mmdq_16bit(ctx, up) && ggml_cuda_should_use_mmdq_16bit(down->src[0], gelu->ne[1], ggml_cuda_info().devices[ctx.device].cc)) {
-                const int64_t n    = gelu->ne[1];
-                const int64_t s_in = ggml_cuda_mmdq_row_stride(ctx, up->src[1]->ne[0]);
-                const int64_t s_h  = ggml_cuda_mmdq_row_stride(ctx, gelu->ne[0]);
-                ggml_cuda_pool_alloc<cuda_t> input(ctx.pool(), s_in*n);
-                ggml_cuda_pool_alloc<cuda_t> activated(ctx.pool(), s_h*n);
-                ggml_cuda_mmdq_convert_16bit(ctx, up->src[1], compute_type, input.get(), s_in);
-                ggml_cuda_mul_mat_dq_16bit(ctx, up->src[0], nullptr, input.get(), s_in, n, GGML_UNARY_OP_GELU, (const float *) bias->src[1]->data, nullptr, nullptr,
-                    activated.get(), s_h);
-                ggml_cuda_mul_mat_dq_16bit(ctx, down->src[0], nullptr, activated.get(), s_h, n, GGML_UNARY_OP_COUNT, out ? (const float *) out->src[1]->data : nullptr,
-                    nullptr, ggml_cuda_residual_data(residual, out), cgraph->nodes[output_idx]->data, down->ne[0]);
+                if (dry_run) {
+                    return count - 1;
+                }
+                const int64_t n   = gelu->ne[1];
+                const int64_t s_h = ggml_cuda_mmdq_row_stride(ctx, gelu->ne[0]);
+                {
+                    int64_t s_in = 0;
+                    ggml_cuda_pool_alloc<half> local(ctx.pool());
+                    const half * input = ggml_cuda_mmdq_src1_get(ctx, up->src[1], compute_type, local, &s_in);
+                    ggml_cuda_pool_alloc<cuda_t> activated(ctx.pool(), s_h*n);
+                    ggml_cuda_mul_mat_dq_16bit(ctx, up->src[0], nullptr, input, s_in, n, GGML_UNARY_OP_GELU, (const float *) bias->src[1]->data, nullptr, nullptr,
+                        activated.get(), s_h);
+                    ggml_cuda_mul_mat_dq_16bit(ctx, down->src[0], nullptr, activated.get(), s_h, n, GGML_UNARY_OP_COUNT, out ? (const float *) out->src[1]->data : nullptr,
+                        nullptr, ggml_cuda_residual_data(residual, out), cgraph->nodes[output_idx]->data, down->ne[0]);
+                }
+                ggml_cuda_mmdq_src1_done(ctx, up->src[1], compute_type);
                 return count - 1;
+            }
+            if (dry_run) {
+                return -1;
             }
             ggml_cuda_pool_alloc<cuda_t> tmp(ctx.pool(), ggml_nelements(up));
             ggml_cuda_pool_alloc<cuda_t> activated(ctx.pool(), ggml_nelements(gelu));
@@ -2487,6 +2497,9 @@ static int ggml_cuda_try_fuse_16bit_ffn(ggml_backend_cuda_context & ctx, ggml_cg
             if (internal) {
                 continue;
             }
+        }
+        if (dry_run) {
+            return -1;
         }
         // Inputs except the final bias and residual are consumed before writing the graph buffer.
         if (ggml_cuda_use_mmdq_16bit(ctx, mm0) && mm0->src[0]->nb[1] == mm1->src[0]->nb[1] &&
@@ -2537,6 +2550,90 @@ static int ggml_cuda_try_fuse_16bit_ffn(ggml_backend_cuda_context & ctx, ggml_cg
         return count + prefix - 1;
     }
     return 0;
+}
+
+struct ggml_cuda_mmdq_16bit_match {
+    int           n_skip = 0; // nodes after the matmul that are part of it
+    const float * bias   = nullptr;
+    const float * res    = nullptr;
+    float       * dst    = nullptr;
+    half        * dst16  = nullptr;
+};
+
+// 16-bit matmul for the mmdq kernel with the nodes that it takes over
+static bool ggml_cuda_match_mmdq_16bit(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, ggml_cuda_mmdq_16bit_match & match) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_BIAS, true) || !ggml_cuda_should_fuse_cublas_16bit(ctx, mm) || !ggml_cuda_use_mmdq_16bit(ctx, mm) ||
+            i + 1 >= cgraph->n_nodes || !ggml_cuda_can_fuse_cublas_bias(mm, cgraph->nodes[i + 1])) {
+        return false;
+    }
+    const ggml_tensor * add = cgraph->nodes[i + 1];
+    match.bias = (const float *) add->src[1]->data;
+
+    // keys and values of an encoder: reshaped and converted to F16 for the attention
+    const ggml_op ops_f16[] = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_CPY };
+    int output_idx = i + 3;
+    if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_MMDQ_F16_DST, true) && ggml_can_fuse_subgraph(cgraph, i, 4, ops_f16, &output_idx, 1)) {
+        const ggml_tensor * cpy = cgraph->nodes[output_idx];
+        if (cgraph->nodes[i + 2]->src[0] == add && cpy->src[0] == cgraph->nodes[i + 2] &&
+                cpy->type == GGML_TYPE_F16 && ggml_is_contiguous(cpy) && ggml_nelements(cpy) == ggml_nelements(mm) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &output_idx, 1)) {
+            match.n_skip = 3;
+            match.dst16  = (half *) cpy->data;
+            return true;
+        }
+    }
+
+    const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD };
+    for (int count : { 3, 2 }) {
+        output_idx = i + count - 1;
+        if (ggml_can_fuse_subgraph(cgraph, i, count, ops, &output_idx, 1) &&
+                (count == 2 || ggml_cuda_can_fuse_cublas_residual(add, cgraph->nodes[output_idx])) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, count, &output_idx, 1)) {
+            match.n_skip = count - 1;
+            match.res    = count == 3 ? ggml_cuda_residual_data(cgraph->nodes[output_idx], add) : nullptr;
+            match.dst    = (float *) cgraph->nodes[output_idx]->data;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Like ggml_cuda_mmdq_src1_direct for readers with 16-bit weights: rows of *type for node idx if all its readers are matmuls of the mmdq kernel.
+static half * ggml_cuda_mmdq_src1_direct_16bit(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int idx, ggml_type * type, int64_t * stride) {
+    const ggml_tensor * x = cgraph->nodes[idx];
+    if (!ggml_cuda_mmdq_direct_src1_enabled() || ctx.mmdq_src1.src1 != nullptr || ctx.curr_stream_no != 0 || x->view_src != nullptr || x->type != GGML_TYPE_F32 ||
+            (x->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !ggml_is_contiguous(x)) {
+        return nullptr;
+    }
+    const int n_uses = ggml_node_get_use_count(cgraph, idx);
+    const int end    = std::min({ cgraph->n_nodes, idx + 33, ggml_cuda_mmdq_share_limit(ctx, cgraph, idx) });
+    int n = 0;
+    int last_idx = -1;
+    for (int j = idx + 1; j < end && n < n_uses; ++j) {
+        const ggml_tensor * mm = cgraph->nodes[j];
+        if (std::find(mm->src, mm->src + GGML_MAX_SRC, x) == mm->src + GGML_MAX_SRC) {
+            continue;
+        }
+        if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != x || mm->src[0] == x || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                !ggml_cuda_should_fuse_cublas_16bit(ctx, mm) || (n > 0 && mm->src[0]->type != *type)) {
+            return nullptr;
+        }
+        *type = mm->src[0]->type;
+        // same order as in ggml_cuda_try_fuse
+        const int ffn = *type == GGML_TYPE_BF16 ? ggml_cuda_try_fuse_16bit_ffn<GGML_TYPE_BF16>(ctx, cgraph, j, -1, true) :
+                                                  ggml_cuda_try_fuse_16bit_ffn<GGML_TYPE_F16>(ctx, cgraph, j, -1, true);
+        ggml_cuda_mmdq_16bit_match match;
+        if (ffn < 0 || (ffn == 0 && !ggml_cuda_match_mmdq_16bit(ctx, cgraph, j, match))) {
+            return nullptr;
+        }
+        n++;
+        last_idx = j;
+    }
+    if (n == 0 || n != n_uses) {
+        return nullptr;
+    }
+    return ggml_cuda_mmdq_src1_begin_direct(ctx, x, *type, n, last_idx, stride);
 }
 
 // try and fuse nodes and return the number of nodes to skip
@@ -2598,6 +2695,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (skipped > 0) {
             return skipped;
         }
+        ggml_cuda_mmdq_16bit_match match;
+        if (ggml_cuda_match_mmdq_16bit(*cuda_ctx, cgraph, i, match)) {
+            ggml_cuda_mmdq_src1_share(*cuda_ctx, cgraph, i, ggml_cuda_mmdq_share_limit(*cuda_ctx, cgraph, i));
+            ggml_cuda_mul_mat_dq_16bit(*cuda_ctx, node, match.bias, match.res, match.dst, match.dst16);
+            return match.n_skip;
+        }
         const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD };
         for (int count : { 3, 2 }) {
             const int output_idx = i + count - 1;
@@ -2605,11 +2708,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     ggml_cuda_can_fuse_cublas_bias(node, cgraph->nodes[i + 1]) &&
                     (count == 2 || ggml_cuda_can_fuse_cublas_residual(cgraph->nodes[i + 1], cgraph->nodes[output_idx])) &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, count, &output_idx, 1)) {
-                if (ggml_cuda_use_mmdq_16bit(*cuda_ctx, node)) {
-                    ggml_cuda_mul_mat_dq_16bit(*cuda_ctx, node, (const float *) cgraph->nodes[i + 1]->src[1]->data,
-                        count == 3 ? ggml_cuda_residual_data(cgraph->nodes[output_idx], cgraph->nodes[i + 1]) : nullptr, (float *) cgraph->nodes[output_idx]->data);
-                    return count - 1;
-                }
                 const ggml_cuda_cublas_16bit_fusion fusion = { nullptr, nullptr, cgraph->nodes[i + 1],
                     count == 3 ? cgraph->nodes[output_idx] : nullptr };
                 ggml_cuda_mul_mat_cublas_fused(*cuda_ctx, node->src[0], node->src[1], node, nullptr, nullptr, nullptr, &fusion);
@@ -3397,6 +3495,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
+        const ggml_tensor * mul = cgraph->nodes[i + 1];
+        const ggml_tensor * add = cgraph->nodes[i + 2];
+        if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc) && ggml_is_matrix(node) && ggml_are_same_shape(node, add)) {
+            ggml_type type = GGML_TYPE_COUNT;
+            int64_t stride = 0;
+            if (half * rows = ggml_cuda_mmdq_src1_direct_16bit(*cuda_ctx, cgraph, i + 2, &type, &stride)) {
+                const float * weight = (const float *) mul->src[mul->src[0] == node ? 1 : 0]->data;
+                const float * bias   = (const float *) add->src[add->src[0] == mul ? 1 : 0]->data;
+                const float   eps    = ggml_get_op_params_f32(node, 0);
+                if (type == GGML_TYPE_BF16) {
+                    ggml_cuda_norm_mul_add_to_16bit(node->src[0], weight, bias, (nv_bfloat16 *) rows, eps, cuda_ctx->stream(), stride);
+                } else {
+                    ggml_cuda_norm_mul_add_to_16bit(node->src[0], weight, bias, rows, eps, cuda_ctx->stream(), stride);
+                }
+                return 2;
+            }
+        }
         ggml_cuda_op_norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
