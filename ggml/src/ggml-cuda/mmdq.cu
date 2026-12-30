@@ -567,6 +567,19 @@ static constexpr bool mmdq_is_glu(const int out) {
     return out == MMDQ_OUT_SWIGLU || out == MMDQ_OUT_GEGLU || out == MMDQ_OUT_SWIGLU_BIAS || out == MMDQ_OUT_GEGLU_BIAS;
 }
 
+// ggml_cuda_op_gelu_single with 0.5*(1 + tanh(t)) = 1/(1 + exp(-2*t)), about a third of the instructions
+static __device__ __forceinline__ float mmdq_gelu(const float x) {
+#if defined(GGML_USE_HIP) && defined(RDNA3_5)
+    constexpr float coef_a         = 0.044715f;
+    constexpr float sqrt_2_over_pi = 0.79788456080286535587989211986876f;
+    constexpr float log2e          = 1.44269504088896340736f;
+    const float t = sqrt_2_over_pi*x*(1.0f + coef_a*x*x);
+    return x*__builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-2.0f*log2e*t));
+#else
+    return ggml_cuda_op_gelu_single(x);
+#endif
+}
+
 struct mmdq_epi_args {
     const char  * x_up;
     half        * dst_h;
@@ -899,7 +912,7 @@ static __global__ void mul_mat_dq(const mmdq_worker_args args) {
                             asm volatile("" : "+v"(v)); // round to F32 first, as when the output is converted later
 #endif
                         } else {
-                            v = out == MMDQ_OUT_SWIGLU || out == MMDQ_OUT_SWIGLU_BIAS ? ggml_cuda_op_silu_single(v) : ggml_cuda_op_gelu_single(v);
+                            v = out == MMDQ_OUT_SWIGLU || out == MMDQ_OUT_SWIGLU_BIAS ? ggml_cuda_op_silu_single(v) : mmdq_gelu(v);
                         }
                         if constexpr (glu) {
                             v *= u;
