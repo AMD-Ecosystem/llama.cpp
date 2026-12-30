@@ -1281,6 +1281,11 @@ static int mmdq_num_workers(const int device) {
 // context that runs the current dense matmul, for the partial sums and flags of the workers
 static thread_local ggml_backend_cuda_context * mmdq_ctx = nullptr;
 
+// Weights that are not quantized: image encoders, where the other order of the sums with partly filled tiles can change a few very sensitive tokens
+static constexpr bool mmdq_can_use_part(const ggml_type type) {
+    return type != GGML_TYPE_F16 && type != GGML_TYPE_BF16 && type != GGML_TYPE_F32;
+}
+
 // Skip the empty part of the last token tiles? Only pays off if it is a large part of the matmul: measured with 64 to 1024 tokens.
 // Tiles with 256 tokens gain nothing, there the weights take most of the time.
 static bool mmdq_use_part(const int64_t ncols_x, const int64_t nrows_x, const int ncols_y, const int bt) {
@@ -1322,7 +1327,7 @@ static void mul_mat_dq_launch(
     constexpr int rows_per_tile = mmdq_is_glu(out) ? BO/2 : BO;
     const int ntiles = ((ncols_y + BT - 1)/BT)*((nrows_x + rows_per_tile - 1)/rows_per_tile);
     const int nsteps = (ncols_x + MMDQ_BK - 1)/MMDQ_BK;
-    const bool part_tile = mmdq_use_part(ncols_x, nrows_x, ncols_y, BT);
+    const bool part_tile = mmdq_can_use_part(type) && mmdq_use_part(ncols_x, nrows_x, ncols_y, BT);
     const int ncu    = mmdq_num_workers(mmdq_ctx->device);
     // at least 4 steps per worker
     const int nworkers = (int) std::min<int64_t>(ncu, std::max<int64_t>(1, (int64_t) ntiles*nsteps/4));
@@ -1344,7 +1349,7 @@ static void mul_mat_dq_launch(
         GGML_LOG_INFO("mmdq: type=%s out=%d k=%d m=%d n=%d tile=%dx%d tiles=%d workers=%d\n",
             ggml_type_name(type), out, ncols_x, nrows_x, ncols_y, BT, BO, ntiles, nworkers);
     }
-    if constexpr (BT == 128) {
+    if constexpr (BT == 128 && mmdq_can_use_part(type)) {
         if (part_tile) {
             mul_mat_dq_launch_add<type, out, BT, BO, NWT, NWO, true>(args, stream);
             return;
@@ -1367,13 +1372,13 @@ static constexpr mmdq_tile_cfg mmdq_tile_cfgs[4] = {
     { 128,  64, 0.79f },
 };
 
-static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu, const int first) {
+static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu, const int first, const bool can_use_part = true) {
     int   best   = first;
     float best_t = 0.0f;
     for (int i = first; i < 4; ++i) {
         const mmdq_tile_cfg & c = mmdq_tile_cfgs[i];
         const int   rows   = glu ? 2*nrows_x : nrows_x;
-        const float tiles_t = mmdq_use_part(ncols_x, nrows_x, ncols_y, c.bt) ?
+        const float tiles_t = can_use_part && mmdq_use_part(ncols_x, nrows_x, ncols_y, c.bt) ?
             ncols_y/c.bt + (float) ((ncols_y % c.bt + 15)/16 + MMDQ_TAIL_COST)/(c.bt/16 + MMDQ_TAIL_COST) :
             (ncols_y + c.bt - 1)/c.bt;
         const float ntiles = tiles_t*((rows + c.bo - 1)/c.bo);
@@ -1401,7 +1406,8 @@ static void mul_mat_dq_switch(
     static const int cfg_env = mmdq_env_int("GGML_CUDA_MMDQ_CFG", -1);
     // the raw F32 rows of the larger tiles do not fit into the registers
     constexpr int first = type == GGML_TYPE_F32 ? 2 : 0;
-    const int cfg = std::max(first, cfg_env >= 0 ? cfg_env : mmdq_pick_tile(ncols_x, nrows_x, ncols_y, mmdq_is_glu(glu), mmdq_num_workers(mmdq_ctx->device), first));
+    const int cfg = std::max(first, cfg_env >= 0 ? cfg_env : mmdq_pick_tile(ncols_x, nrows_x, ncols_y, mmdq_is_glu(glu), mmdq_num_workers(mmdq_ctx->device), first,
+        mmdq_can_use_part(type)));
 #define MMDQ_CASE(id, BT, BO, NWT, NWO) case id: mul_mat_dq_launch<type, glu, BT, BO, NWT, NWO>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y); break
     if constexpr (first == 0) {
         switch (cfg) {
