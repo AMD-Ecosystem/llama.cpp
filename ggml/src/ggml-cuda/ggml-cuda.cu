@@ -526,6 +526,16 @@ static ggml_cuda_device_info ggml_cuda_init() {
                 info.devices[id].cc += prop.minor * 0x10;
             }
         }
+        // For FP16 matmuls on RDNA3.5 rocBLAS has kernels that also add in FP16, which gives a 10 times larger error. hipBLASLt adds in FP32.
+        // rocBLAS reads the variable at its first matmul, which comes after the devices are initialized. A value set by the user is kept
+        if (GGML_CUDA_CC_IS_RDNA3_5(info.devices[id].cc) && getenv("ROCBLAS_USE_HIPBLASLT") == nullptr) {
+#if defined(_WIN32)
+            _putenv_s("ROCBLAS_USE_HIPBLASLT", "1");
+#else
+            setenv("ROCBLAS_USE_HIPBLASLT", "1", 0);
+#endif
+            GGML_LOG_DEBUG("%s: setting ROCBLAS_USE_HIPBLASLT=1\n", __func__);
+        }
         GGML_LOG_INFO("  Device %d: %s, %s (0x%x), VMM: %s, Wave Size: %d, VRAM: %zu MiB\n",
                       id, prop.name, prop.gcnArchName, info.devices[id].cc & 0xffff,
                       device_vmm ? "yes" : "no", prop.warpSize,
