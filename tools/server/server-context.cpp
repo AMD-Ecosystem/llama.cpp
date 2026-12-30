@@ -5265,6 +5265,20 @@ private:
             }
         });
 
+        if (ret == 1 && batch.exclusive) {
+            // this batch belongs to one slot and has an image that must stay in one piece, so make room or give up on this request only
+            if (try_clear_idle_slots() || (params_base.kv_unified_preempt && params_base.kv_unified && preempt_slot(off))) {
+                return false;
+            }
+            server_slot * slot = get_slot_by_id(batch.tokens[off].id_slot);
+            SLT_ERR(*slot, "failed to find free space in the KV cache for %d tokens\n", batch.size() - off);
+            batch.truncate(off);
+            send_error(*slot, "Context size has been exceeded.");
+            slot->release();
+            slot->prompt_clear();
+            return false; // nothing left to decode
+        }
+
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
             // get a cell and no smaller batch can fit: make room by pausing a request.
