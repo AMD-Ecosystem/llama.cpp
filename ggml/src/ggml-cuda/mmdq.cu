@@ -1387,7 +1387,10 @@ static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_
     int   best   = first;
     float best_t = 0.0f;
     for (int i = first; i < 4; ++i) {
-        const mmdq_tile_cfg & c = mmdq_tile_cfgs[i];
+        mmdq_tile_cfg c = mmdq_tile_cfgs[i];
+        if (i == 1 && can_use_part && (glu || ncols_x >= 4096)) {
+            c.rate = 0.955f; // measured with quantized weights and 280 to 1920 tokens
+        }
         const int   rows   = glu ? 2*nrows_x : nrows_x;
         const float tiles_t = can_use_part && mmdq_use_part(ncols_x, nrows_x, ncols_y, c.bt) ?
             ncols_y/c.bt + (float) ((ncols_y % c.bt + 15)/16 + MMDQ_TAIL_COST)/(c.bt/16 + MMDQ_TAIL_COST) :
