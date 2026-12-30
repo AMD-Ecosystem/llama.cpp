@@ -1290,41 +1290,41 @@ static void mul_mat_dq_switch(
 template <int glu = 0>
 static void mul_mat_dq_switch_type(
         const ggml_type type, const char * x, const half * y, float * dst, const int ncols_x, const int nrows_x, const int ncols_y,
-        const int64_t stride_row_x, const int64_t stride_col_dst, cudaStream_t stream, const mmdq_epi_args & epi = {}) {
+        const int64_t stride_row_x, const int64_t stride_col_dst, cudaStream_t stream, const mmdq_epi_args & epi = {}, const int64_t stride_col_y = 0) {
     switch (type) {
         case GGML_TYPE_Q4_K:
-            mul_mat_dq_switch<GGML_TYPE_Q4_K, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+            mul_mat_dq_switch<GGML_TYPE_Q4_K, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
             break;
         case GGML_TYPE_Q6_K:
-            mul_mat_dq_switch<GGML_TYPE_Q6_K, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+            mul_mat_dq_switch<GGML_TYPE_Q6_K, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
             break;
         case GGML_TYPE_Q4_0:
-            mul_mat_dq_switch<GGML_TYPE_Q4_0, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+            mul_mat_dq_switch<GGML_TYPE_Q4_0, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
             break;
         case GGML_TYPE_IQ4_NL:
-            mul_mat_dq_switch<GGML_TYPE_IQ4_NL, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+            mul_mat_dq_switch<GGML_TYPE_IQ4_NL, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
             break;
         case GGML_TYPE_IQ4_XS:
-            mul_mat_dq_switch<GGML_TYPE_IQ4_XS, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+            mul_mat_dq_switch<GGML_TYPE_IQ4_XS, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
             break;
         case GGML_TYPE_Q5_0:
-            mul_mat_dq_switch<GGML_TYPE_Q5_0, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+            mul_mat_dq_switch<GGML_TYPE_Q5_0, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
             break;
         case GGML_TYPE_F32:
             if constexpr (!glu) {
-                mul_mat_dq_switch<GGML_TYPE_F32, 0>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+                mul_mat_dq_switch<GGML_TYPE_F32, 0>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
                 break;
             }
             [[fallthrough]];
         case GGML_TYPE_Q5_K:
             if constexpr (!glu) {
-                mul_mat_dq_switch<GGML_TYPE_Q5_K, 0>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+                mul_mat_dq_switch<GGML_TYPE_Q5_K, 0>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
                 break;
             }
             [[fallthrough]];
         case GGML_TYPE_Q8_0:
             if constexpr (!glu) {
-                mul_mat_dq_switch<GGML_TYPE_Q8_0, 0>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+                mul_mat_dq_switch<GGML_TYPE_Q8_0, 0>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
                 break;
             }
             [[fallthrough]];
@@ -1492,6 +1492,55 @@ static bool mmdq_is_view_or_noop(const ggml_tensor * t) {
         t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
 }
 
+int64_t ggml_cuda_mmdq_row_stride(const ggml_backend_cuda_context & ctx, const int64_t ne0) {
+    const ggml_cuda_row_pad_params & row_pad = ggml_cuda_info().devices[ctx.device].row_pad;
+    const bool aliases = row_pad.pad > 0 && row_pad.pad % 16 == 0 && (ne0*sizeof(half)) % row_pad.alias_stride == 0;
+    return aliases ? ne0 + (int64_t) (row_pad.pad/sizeof(half)) : ne0;
+}
+
+// packed F32 rows to padded 16-bit rows, consecutive threads work on consecutive memory
+template <typename T>
+static __global__ void mmdq_convert_padded(const float * __restrict__ x, T * __restrict__ y, const int ne0_4, const int nrows, const int stride) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= (int64_t) ne0_4*nrows) {
+        return;
+    }
+    const int row = (int) (i/ne0_4);
+    const int col = (int) (i - (int64_t) row*ne0_4);
+    const float4 v = ((const float4 *) x)[i];
+    struct alignas(4*sizeof(T)) vec4 { T v[4]; } out;
+    out.v[0] = ggml_cuda_cast<T>(v.x);
+    out.v[1] = ggml_cuda_cast<T>(v.y);
+    out.v[2] = ggml_cuda_cast<T>(v.z);
+    out.v[3] = ggml_cuda_cast<T>(v.w);
+    ((vec4 *) (y + (int64_t) row*stride))[col] = out;
+}
+
+void ggml_cuda_mmdq_convert_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * src, const ggml_type type, void * dst, const int64_t stride) {
+    const int64_t ne0   = src->ne[0];
+    const int64_t nrows = ggml_nrows(src);
+    if (stride != ne0) {
+        GGML_ASSERT(ggml_cuda_can_convert_rows_padded(src->type, src->data, ne0, ne0, stride));
+        const int64_t nblocks = (ne0/4*nrows + 255)/256;
+        if (type == GGML_TYPE_BF16) {
+            mmdq_convert_padded<<<nblocks, 256, 0, ctx.stream()>>>((const float *) src->data, (nv_bfloat16 *) dst, (int) ne0/4, (int) nrows, (int) stride);
+        } else {
+            mmdq_convert_padded<<<nblocks, 256, 0, ctx.stream()>>>((const float *) src->data, (half *) dst, (int) ne0/4, (int) nrows, (int) stride);
+        }
+    } else if (type == GGML_TYPE_BF16) {
+        ggml_get_to_bf16_cuda(src->type)(src->data, (nv_bfloat16 *) dst, ne0*nrows, ctx.stream());
+    } else {
+        ggml_get_to_fp16_cuda(src->type)(src->data, (half *) dst, ne0*nrows, ctx.stream());
+    }
+}
+
+// stride for the FP16 copy of src1: packed if the rows cannot be converted to padded ones
+static int64_t mmdq_src1_stride(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    const int64_t ne0    = src1->ne[0];
+    const int64_t stride = ggml_cuda_mmdq_row_stride(ctx, ne0);
+    return ggml_cuda_can_convert_rows_padded(src1->type, src1->data, ne0, ne0, stride) ? stride : ne0;
+}
+
 void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const float * bias, const ggml_tensor * res) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -1499,19 +1548,21 @@ void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     cudaStream_t stream = ctx.stream();
     mmdq_ctx = &ctx;
 
+    const int64_t stride_y = mmdq_src1_stride(ctx, src1);
+
     auto & shared = ctx.mmdq_src1;
     const bool use_shared = shared.src1 == src1 && ctx.curr_stream_no == 0;
     ggml_cuda_pool_alloc<half> src1_f16(ctx.pool());
     const half * y;
     if (use_shared) {
         if (!shared.buf) {
-            shared.buf = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), ne10*ne11);
-            ggml_get_to_fp16_cuda(GGML_TYPE_F32)(src1->data, shared.buf->get(), ne10*ne11, stream);
+            shared.buf = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), stride_y*ne11);
+            ggml_cuda_mmdq_convert_16bit(ctx, src1, GGML_TYPE_F16, shared.buf->get(), stride_y);
         }
         y = shared.buf->get();
     } else {
-        src1_f16.alloc(ne10*ne11);
-        ggml_get_to_fp16_cuda(GGML_TYPE_F32)(src1->data, src1_f16.get(), ne10*ne11, stream);
+        src1_f16.alloc(stride_y*ne11);
+        ggml_cuda_mmdq_convert_16bit(ctx, src1, GGML_TYPE_F16, src1_f16.get(), stride_y);
         y = src1_f16.get();
     }
 
@@ -1521,28 +1572,11 @@ void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         epi.stride_col_res = res->nb[1]/sizeof(float);
     }
     mul_mat_dq_switch_type<0>(src0->type, (const char *) src0->data, y, (float *) dst->data, ne00, ne01, ne11,
-        nb01, nb1/sizeof(float), stream, epi);
+        nb01, nb1/sizeof(float), stream, epi, stride_y);
 
     if (use_shared && --shared.remaining <= 0) {
         ggml_cuda_mmdq_src1_release(ctx);
     }
-}
-
-void ggml_cuda_mul_mat_dq_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const half * h, const int64_t ne11, ggml_tensor * dst, const ggml_tensor * res) {
-    mmdq_ctx = &ctx;
-    mmdq_epi_args epi = {};
-    if (res) {
-        epi.res            = (const float *) res->data;
-        epi.stride_col_res = res->nb[1]/sizeof(float);
-    }
-    mul_mat_dq_switch_type<0>(w->type, (const char *) w->data, h, (float *) dst->data, w->ne[0], w->ne[1], ne11,
-        w->nb[1], dst->nb[1]/sizeof(float), ctx.stream(), epi);
-}
-
-int64_t ggml_cuda_mmdq_row_stride(const ggml_backend_cuda_context & ctx, const int64_t ne0) {
-    const ggml_cuda_row_pad_params & row_pad = ggml_cuda_info().devices[ctx.device].row_pad;
-    const bool aliases = row_pad.pad > 0 && row_pad.pad % 16 == 0 && (ne0*sizeof(half)) % row_pad.alias_stride == 0;
-    return aliases ? ne0 + (int64_t) (row_pad.pad/sizeof(half)) : ne0;
 }
 
 template <ggml_type type>
@@ -1585,23 +1619,6 @@ void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tens
         mul_mat_dq_16bit<GGML_TYPE_BF16>(ctx, w, w_up, y, stride_y, n, act, epi, (float *) dst, stride_dst);
     } else {
         mul_mat_dq_16bit<GGML_TYPE_F16>(ctx, w, w_up, y, stride_y, n, act, epi, (float *) dst, stride_dst);
-    }
-}
-
-void ggml_cuda_mmdq_convert_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * src, const ggml_type type, void * dst, const int64_t stride) {
-    const int64_t ne0   = src->ne[0];
-    const int64_t nrows = ggml_nrows(src);
-    if (stride != ne0) {
-        GGML_ASSERT(ggml_cuda_can_convert_rows_padded(src->type, src->data, ne0, ne0, stride));
-        if (type == GGML_TYPE_BF16) {
-            ggml_cuda_convert_rows_padded(src->data, (nv_bfloat16 *) dst, ne0, nrows, ne0, stride, ctx.stream());
-        } else {
-            ggml_cuda_convert_rows_padded(src->data, (half *) dst, ne0, nrows, ne0, stride, ctx.stream());
-        }
-    } else if (type == GGML_TYPE_BF16) {
-        ggml_get_to_bf16_cuda(src->type)(src->data, (nv_bfloat16 *) dst, ne0*nrows, ctx.stream());
-    } else {
-        ggml_get_to_fp16_cuda(src->type)(src->data, (half *) dst, ne0*nrows, ctx.stream());
     }
 }
 
@@ -1758,31 +1775,34 @@ void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
     cudaStream_t stream = ctx.stream();
     mmdq_ctx = &ctx;
 
+    const int64_t stride_x = mmdq_src1_stride(ctx, x);
+    const int64_t stride_h = ggml_cuda_mmdq_row_stride(ctx, n_ff);
+
     auto & shared = ctx.mmdq_src1;
     const bool use_shared = shared.src1 == x && ctx.curr_stream_no == 0;
     ggml_cuda_pool_alloc<half> x_f16(ctx.pool());
     const half * input_f16;
     if (use_shared) {
         if (!shared.buf) {
-            shared.buf = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), ne10*ne11);
-            ggml_get_to_fp16_cuda(GGML_TYPE_F32)(x->data, shared.buf->get(), ne10*ne11, stream);
+            shared.buf = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), stride_x*ne11);
+            ggml_cuda_mmdq_convert_16bit(ctx, x, GGML_TYPE_F16, shared.buf->get(), stride_x);
         }
         input_f16 = shared.buf->get();
     } else {
-        x_f16.alloc(ne10*ne11);
-        ggml_get_to_fp16_cuda(GGML_TYPE_F32)(x->data, x_f16.get(), ne10*ne11, stream);
+        x_f16.alloc(stride_x*ne11);
+        ggml_cuda_mmdq_convert_16bit(ctx, x, GGML_TYPE_F16, x_f16.get(), stride_x);
         input_f16 = x_f16.get();
     }
 
     {
-        ggml_cuda_pool_alloc<half> h_f16(ctx.pool(), n_ff*ne11);
+        ggml_cuda_pool_alloc<half> h_f16(ctx.pool(), stride_h*ne11);
         // Compile-time activation keeps the existing SwiGLU store loop unchanged.
         if (ggml_get_glu_op(glu) == GGML_GLU_OP_GEGLU) {
             mul_mat_dq_switch_type<2>(w_gate->type, (const char *) w_gate->data, input_f16, nullptr, ne10, n_ff, ne11,
-                w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr});
+                w_gate->nb[1], stride_h, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr}, stride_x);
         } else {
             mul_mat_dq_switch_type<1>(w_gate->type, (const char *) w_gate->data, input_f16, nullptr, ne10, n_ff, ne11,
-                w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr});
+                w_gate->nb[1], stride_h, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr}, stride_x);
         }
 
         mmdq_epi_args epi = {};
@@ -1791,7 +1811,7 @@ void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
             epi.stride_col_res = res->nb[1]/sizeof(float);
         }
         mul_mat_dq_switch_type<0>(w_down->type, (const char *) w_down->data, h_f16.get(), (float *) dst->data, n_ff, w_down->ne[1], ne11,
-            w_down->nb[1], dst->nb[1]/sizeof(float), stream, epi);
+            w_down->nb[1], dst->nb[1]/sizeof(float), stream, epi, stride_h);
     }
 
     // Free h_f16 before releasing shared.buf so VMM pool deallocations stay strictly LIFO.

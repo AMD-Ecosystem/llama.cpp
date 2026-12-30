@@ -58,8 +58,5 @@ void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
 // GGML_CUDA_MMDQ_SHARE_SRC1 (default on on RDNA3.5, 0 to disable): if node i of cgraph is an mmdq matmul and later mmdq matmuls read the same src1, convert src1 to f16 once for all of them
 void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int max_j = -1);
 
-// dst = w*h (+ res), h: packed fp16 activations [ne00, ne11]; w must pass ggml_cuda_should_use_mmdq
-void ggml_cuda_mul_mat_dq_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const half * h, int64_t ne11, ggml_tensor * dst, const ggml_tensor * res);
-
 // drop the shared f16 src1 (end of the graph)
 void ggml_cuda_mmdq_src1_release(ggml_backend_cuda_context & ctx);
