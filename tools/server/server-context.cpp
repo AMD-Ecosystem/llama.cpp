@@ -380,6 +380,9 @@ struct server_slot {
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
+
+    // the last request of the slot used the prompt cache
+    bool saw_cache_prompt = false;
     // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
     // the checkpoints stay valid, the recompute makes the same tokens
     llama_tokens preempt_tokens;
@@ -2122,8 +2125,8 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                // with --no-cache-prompt no request looks for a saved prompt by default, so do not delay the new task with the copy
-                if (params_base.cache_prompt && slot.prompt_save(*prompt_cache)) {
+                // the prompt of a request without cache_prompt is not looked for later, so do not delay the new task with the copy
+                if (slot.saw_cache_prompt && slot.prompt_save(*prompt_cache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
@@ -2381,6 +2384,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.saw_cache_prompt = slot.task->params.cache_prompt;
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -4787,7 +4791,7 @@ private:
                     do_checkpoint = do_checkpoint && params_base.cache_prompt;
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
-                    if (input_tokens.has_mtmd && ((use_mixed_batch() && !slot.can_split()) || (!wait_shared && alora_scale <= 0 && can_add_prompt_mixed(slot)))) {
+                    if (input_tokens.has_mtmd && ((use_mixed_batch() && !slot.can_split()) || (!do_checkpoint && !wait_shared && alora_scale <= 0 && can_add_prompt_mixed(slot)))) {
                         if (!add_prompt_mixed(slot)) {
                             return;
                         }
