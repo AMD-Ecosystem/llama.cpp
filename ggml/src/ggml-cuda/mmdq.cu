@@ -1501,7 +1501,7 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     static const int  min_batch_q4_K = mmdq_env_int("GGML_CUDA_MMDQ_MIN_BATCH", 64);
     static const int  min_batch_q6_K = mmdq_env_int("GGML_CUDA_MMDQ_MIN_BATCH", 32);
     static const bool q8_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q8_0", true);
-    static const int  min_batch_q8_0 = mmdq_env_int("GGML_CUDA_MMDQ_Q8_0_MIN_BATCH", 576);
+    static const int  min_batch_q8_0 = mmdq_env_int("GGML_CUDA_MMDQ_Q8_0_MIN_BATCH", 96);
 
     if (!mmdq_supported(src0, src1, dst, cc)) {
         return false;
@@ -1537,12 +1537,8 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     if (src1->ne[1] < min_batch) {
         return false;
     }
-    // Q8_0: mmq is faster for few output rows
-    if (is_q8_0 && (src0->ne[1] < 512 || (src0->ne[1] < 1024 && src1->ne[1] < 1024))) {
-        return false;
-    }
-    // too few output tiles to fill the GPU
-    if (src0->ne[1] < 1024 && src1->ne[1] < 512) {
+    // too few output tiles to fill the GPU. mmq is slower for Q8_0 than for the other types, measured with 512 rows and more
+    if (is_q8_0 ? src0->ne[1] < 512 : src0->ne[1] < 1024 && src1->ne[1] < 512) {
         return false;
     }
     return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;

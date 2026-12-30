@@ -1659,6 +1659,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mmdq_mat(type, 2048, 256, 300, true, false, false, true));
     }
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 4352, 256, 1025));
+    // partly filled token tiles: 1 to 8 groups of 16 tokens in the last one, with and without full tiles before it
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {80, 113, 127, 129, 144, 255, 412, 700}) {
+            test_cases.emplace_back(new test_mmdq_mat(type, 2048, 2000, n));
+        }
+    }
+    // Q8_0 with few rows
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q8_0, 2048, 512, 96));
+    test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q8_0, 2048, 512, 412));
     // fewer K steps left over than workers: every segment must still get a step, or a worker waits forever
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q5_0,  896,  896,  700));
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_0,  896,  896, 1500));
