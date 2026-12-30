@@ -46,7 +46,8 @@ struct mtmd_graph {
     const mtmd_flash_attn_type flash_attn_type;
 
     // TODO [QWEN_VIDEO]: improve this in the future
-    int n_batch = 1;
+    int n_batch  = 1;
+    int n_images = 1; // see mtmd_image_f32_batch
 
     ggml_context_ptr ctx0_ptr;
     ggml_context * ctx0;
@@ -101,8 +102,8 @@ struct mtmd_graph {
 
     ggml_tensor * build_inp_raw(int channels = 3);
 
-    // qwen-vl style temporal merge, handles n_batch == 1 (image) or n_batch == 2 (2 video frames)
-    // requires patch_embeddings_0 and patch_embeddings_1; returns tensor with shape [w, h, n_embd, 1]
+    // qwen-vl style temporal merge, handles n_batch == n_images (images) or n_batch == 2 (2 video frames)
+    // requires patch_embeddings_0 and patch_embeddings_1; returns tensor with shape [w, h, n_embd, n_images]
     ggml_tensor * build_inp_temporal_merge();
 
     // f16 if flash attn is enabled, set it with set_input_attn_mask()

@@ -66,6 +66,7 @@ struct mtmd_graph_qwen2vl : mtmd_graph {
 struct mtmd_graph_qwen3vl : mtmd_graph_qwen2vl {
     mtmd_graph_qwen3vl(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph_qwen2vl(ctx, img) {}
     ggml_cgraph * build() override;
+    bool support_batch() const override { return true; }
 };
 
 struct mtmd_graph_magevl : mtmd_graph {
@@ -86,6 +87,7 @@ struct mtmd_graph_lfm3vl : mtmd_graph {
 struct mtmd_graph_ling3vl : mtmd_graph_qwen3vl {
     mtmd_graph_ling3vl(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph_qwen3vl(ctx, img) {}
     ggml_cgraph * build() override;
+    bool support_batch() const override { return false; }
 };
 
 struct mtmd_graph_minimax_m3 : mtmd_graph {

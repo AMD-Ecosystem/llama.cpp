@@ -1751,7 +1751,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 const int merge_ratio = hparams.n_merge;
                 const int pw = image_size_width  / patch_size / merge_ratio;
                 const int ph = image_size_height / patch_size / merge_ratio;
-                std::vector<int> positions(n_pos * 4);
+                const int n_pos_all = num_patches * imgs.n_images; // the images follow each other, all with the same positions
+                std::vector<int> positions(n_pos_all * 4);
                 int ptr = 0;
                 for (int ty = 0; ty < ph; ty++) {
                     for (int tx = 0; tx < pw; tx++) {
@@ -1759,13 +1760,19 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                             for (int dx = 0; dx < merge_ratio; dx++) {
                                 const int y = ty * merge_ratio + dy;
                                 const int x = tx * merge_ratio + dx;
-                                positions[                  ptr] = y;
-                                positions[    num_patches + ptr] = x;
-                                positions[2 * num_patches + ptr] = y;
-                                positions[3 * num_patches + ptr] = x;
+                                positions[                ptr] = y;
+                                positions[    n_pos_all + ptr] = x;
+                                positions[2 * n_pos_all + ptr] = y;
+                                positions[3 * n_pos_all + ptr] = x;
                                 ptr++;
                             }
                         }
+                    }
+                }
+
+                for (int d = 0; d < 4; d++) {
+                    for (int i = num_patches; i < n_pos_all; i++) {
+                        positions[d * n_pos_all + i] = positions[d * n_pos_all + i - num_patches];
                     }
                 }
 

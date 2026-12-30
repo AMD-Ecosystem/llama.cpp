@@ -1126,12 +1126,14 @@ struct mtmd_image_f32_batch {
     std::vector<mtmd_image_f32> entries;
     bool is_audio = false;
     bool is_video = false;
+    int  n_images = 1; // models with temporal merge: 1 = all entries are frames of the same image, else each entry is an image of its own
 
     mtmd_image_f32_batch clone() const {
         mtmd_image_f32_batch new_batch{
             /* entries  */ {},
             /* is_audio */ is_audio,
             /* is_video */ is_video,
+            /* n_images */ n_images,
         };
         new_batch.entries.reserve(entries.size());
         for (const auto & entry : entries) {

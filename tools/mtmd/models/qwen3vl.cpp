@@ -5,8 +5,8 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
     GGML_ASSERT(model.position_embeddings != nullptr);
     GGML_ASSERT(model.class_embedding == nullptr);
 
-    const int batch_size       = 1;
-    const int n_pos            = n_patches;
+    const int batch_size       = n_images;
+    const int n_pos            = n_patches * batch_size; // the patches of all images follow each other, only the attention is per image
     const int num_position_ids = n_pos * 4; // m-rope requires 4 dim per position
 
     norm_type norm_t = NORM_TYPE_NORMAL;
@@ -27,7 +27,7 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
         inp = ggml_permute(ctx0, inp, 0, 2, 1, 3);
         inp = ggml_cont_3d(
             ctx0, inp,
-            n_embd, n_patches_x * n_patches_y, batch_size);
+            n_embd, n_pos, 1);
     }
 
     // add patch bias
@@ -40,15 +40,21 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
     ggml_tensor * learned_pos_embd = resize_position_embeddings(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
     learned_pos_embd = ggml_cont_4d(
         ctx0, learned_pos_embd,
-        n_embd * 2, n_patches_x / 2, n_patches_y, batch_size);
+        n_embd * 2, n_patches_x / 2, n_patches_y, 1);
     learned_pos_embd = ggml_reshape_4d(
         ctx0, learned_pos_embd,
-        n_embd * 2, n_patches_x / 2, 2, batch_size * (n_patches_y / 2));
+        n_embd * 2, n_patches_x / 2, 2, n_patches_y / 2);
     learned_pos_embd = ggml_permute(ctx0, learned_pos_embd, 0, 2, 1, 3);
     learned_pos_embd = ggml_cont_3d(
         ctx0, learned_pos_embd,
-        n_embd, n_patches_x * n_patches_y, batch_size);
-    inp = ggml_add(ctx0, inp, learned_pos_embd);
+        n_embd, n_patches_x * n_patches_y, 1);
+    if (batch_size > 1) {
+        inp = ggml_reshape_3d(ctx0, inp, n_embd, n_patches, batch_size);
+        inp = ggml_add(ctx0, inp, learned_pos_embd);
+        inp = ggml_reshape_3d(ctx0, inp, n_embd, n_pos, 1);
+    } else {
+        inp = ggml_add(ctx0, inp, learned_pos_embd);
+    }
     cb(inp, "inp_pos_emb", -1);
 
     ggml_tensor * inpL = inp;
@@ -62,7 +68,7 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
         inpL = build_norm(inpL, model.pre_ln_w, model.pre_ln_b, norm_t, eps, -1);
     }
 
-    // deepstack features (stack along the feature dimension), [n_embd * len(deepstack_layers), n_patches_x * n_patches_y, batch_size]
+    // deepstack features (stack along the feature dimension), [n_embd * len(deepstack_layers), n_pos / merge_factor]
     ggml_tensor * deepstack_features = nullptr;
     const int merge_factor = hparams.n_merge > 0 ? hparams.n_merge * hparams.n_merge : 4; // default 2x2=4 for qwen3vl
 
@@ -111,6 +117,12 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
             cb(Qcur, "Qcur_rope", il);
             cb(Kcur, "Kcur_rope", il);
 
+            if (batch_size > 1) {
+                Qcur = ggml_reshape_4d(ctx0, Qcur, d_head, n_head, n_patches, batch_size);
+                Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head, n_patches, batch_size);
+                Vcur = ggml_view_4d(ctx0, Vcur, d_head, n_head, n_patches, batch_size, Vcur->nb[1], Vcur->nb[2], Vcur->nb[2] * n_patches, 0);
+            }
+
             cur = build_attn(layer.o_w, layer.o_b,
                 Qcur, Kcur, Vcur, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
@@ -141,7 +153,7 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
         cb(cur, "layer_out", il);
 
         if (layer.has_deepstack()) {
-            ggml_tensor * feat = ggml_reshape_3d(ctx0, cur, n_embd * merge_factor, n_pos / merge_factor, batch_size);
+            ggml_tensor * feat = ggml_reshape_3d(ctx0, cur, n_embd * merge_factor, n_pos / merge_factor, 1);
             feat = build_norm(feat, layer.deepstack_norm_w, layer.deepstack_norm_b, norm_t, eps, il);
             feat = build_ffn(feat,
                 layer.deepstack_fc1_w, layer.deepstack_fc1_b,
@@ -167,7 +179,7 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
 
     // multimodal projection
     ggml_tensor * embeddings = inpL;
-    embeddings = ggml_reshape_3d(ctx0, embeddings, n_embd * 4, n_pos / 4, batch_size);
+    embeddings = ggml_reshape_3d(ctx0, embeddings, n_embd * 4, n_pos / 4, 1);
 
     embeddings = build_ffn(embeddings,
         model.mm_0_w, model.mm_0_b,
@@ -178,6 +190,10 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
     if (deepstack_features) {
         embeddings = ggml_concat(ctx0, embeddings, deepstack_features, 0);
     } // concat along the feature dimension
+
+    if (batch_size > 1) {
+        embeddings = ggml_reshape_3d(ctx0, embeddings, embeddings->ne[0], embeddings->ne[1] / batch_size, batch_size);
+    }
 
     // build the graph
     ggml_build_forward_expand(gf, embeddings);

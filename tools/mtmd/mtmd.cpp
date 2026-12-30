@@ -302,7 +302,9 @@ struct mtmd_image_tokens {
         if (n_temporal_merge > 1) {
             // [QWEN_VIDEO] this logic is quite ugly, it's mostly to make qwen-vl temporal merge work, can be improved in the future
             // TODO: simplify this by repeating the last frame until it fits the temporal merge
-            if (nz % n_temporal_merge != 0) {
+            if (batch_f32.n_images > 1) {
+                // one frame per image, nothing to merge
+            } else if (nz % n_temporal_merge != 0) {
                 nz = nz / n_temporal_merge + 1;
             } else {
                 nz = nz / n_temporal_merge;
@@ -332,6 +334,10 @@ struct mtmd_image_tokens {
     }
 
     bool can_batch_with(const mtmd_image_tokens & other) {
+        // the frames of a video are merged, only still images can share a batch
+        if (n_temporal_merge > 1 && (batch_f32.entries.size() != 1 || other.batch_f32.entries.size() != 1)) {
+            return false;
+        }
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
         return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
     }
@@ -4903,6 +4909,9 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
     if (batch_chunk->tokens_image) {
         auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
+        if (batch_chunk->tokens_image->n_temporal_merge > 1) {
+            b0_f32.n_images = (int) batch->entries.size();
+        }
         // copy all entries from other chunks into the first chunk's batch_f32
         // note: skip first entry because it's already in batch_chunk
         for (size_t ic = 1; ic < batch->entries.size(); ic++) {

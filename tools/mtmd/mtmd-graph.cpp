@@ -369,7 +369,7 @@ ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
     const size_t nb1 = ggml_row_size(inp_raw->type, img.nx());
     const size_t nb2 = ggml_row_size(inp_raw->type, img.nx() * img.ny());
 
-    if (n_batch == 1) {
+    if (n_batch == n_images) {
         // still image input
         return ggml_add(ctx0,
             ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
@@ -1224,7 +1224,8 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
     builder->img_batch = &imgs;
 
     // TODO [QWEN_VIDEO]: improve this in the future
-    builder->n_batch = imgs.entries.size();
+    builder->n_batch  = imgs.entries.size();
+    builder->n_images = imgs.n_images;
 
     return builder;
 }

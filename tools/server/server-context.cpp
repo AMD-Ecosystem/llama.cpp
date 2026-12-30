@@ -1048,6 +1048,13 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // the previous part of the prompt may still be running: do not let two graphs compete for the device
     llama_synchronize(slot.ctx_tgt);
     res = mtmd_batch_encode(mbatch.get());
+    if (res != 0 && n_added > 1) {
+        SLT_WRN(slot, "failed to encode %d chunks in one batch, encoding only the first one, res = %d\n", n_added, res);
+        mbatch.reset(mtmd_batch_init(mctx));
+        res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
+        GGML_ASSERT(res == 0);
+        res = mtmd_batch_encode(mbatch.get());
+    }
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
