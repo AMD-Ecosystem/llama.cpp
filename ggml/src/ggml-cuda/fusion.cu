@@ -2137,6 +2137,21 @@ static const ggml_tensor * ggml_cuda_mmdq_add_bias(const ggml_tensor * add, cons
     return b;
 }
 
+// residual operand of add for the mmdq store: same shape as prev, dst is the same buffer or does not overlap it
+static const ggml_tensor * ggml_cuda_mmdq_add_res(const ggml_tensor * add, const ggml_tensor * prev) {
+    if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_MMDQ_FUSE_RES, true) || add->op != GGML_OP_ADD || (add->src[0] != prev && add->src[1] != prev)) {
+        return nullptr;
+    }
+    const ggml_tensor * r = add->src[0] == prev ? add->src[1] : add->src[0];
+    const uintptr_t a0 = (uintptr_t) add->data;
+    const uintptr_t r0 = (uintptr_t) r->data;
+    if (r == prev || add->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || !ggml_are_same_shape(add, prev) || !ggml_are_same_shape(add, r) ||
+            !ggml_is_contiguous(add) || !ggml_is_contiguous(r) || (a0 != r0 && a0 < r0 + ggml_nbytes(r) && r0 < a0 + ggml_nbytes(add))) {
+        return nullptr;
+    }
+    return r;
+}
+
 static bool ggml_cuda_can_use_packed_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, bool allow_d4 = false) {
     const ggml_tensor * w = mm->src[0];
     const ggml_tensor * x = mm->src[1];
@@ -2658,6 +2673,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    if (!scaled_mm && node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_ADD &&
+            ggml_cuda_should_use_mmdq(node->src[0], node->src[1], node, ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+            ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+        // src1 is staged in FP16 before dst is written, the weights are never written
+        const ggml_tensor * res = ggml_cuda_mmdq_add_res(cgraph->nodes[i + 1], node);
+        if (res) {
+            ggml_cuda_mmdq_src1_share(*cuda_ctx, cgraph, i, ggml_cuda_mmdq_share_limit(*cuda_ctx, cgraph, i));
+            ggml_cuda_mul_mat_dq(*cuda_ctx, node->src[0], node->src[1], cgraph->nodes[i + 1], nullptr, res);
+            return 1;
+        }
+    }
+
     if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_CUBLAS_CLAMP, true) && node->op == GGML_OP_MUL_MAT && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_CLAMP }) &&
             ggml_cuda_should_fuse_cublas_16bit(*cuda_ctx, node)) {
         ggml_tensor * clamp = cgraph->nodes[i + 1];
@@ -2679,8 +2706,50 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_should_use_mmdq_glu(glu, down, cc) &&
                 ggml_can_fuse_subgraph(cgraph, i, 4, ops, &output_idx, 1)) {
             // Input and IDs are staged before down writes dst; gate/up use a private FP16 buffer.
+            ggml_tensor * add = node->op == GGML_OP_MUL_MAT && i + 4 < cgraph->n_nodes ? cgraph->nodes[i + 4] : nullptr;
+            const ggml_tensor * res = add ? ggml_cuda_mmdq_add_res(add, down) : nullptr;
+            const ggml_op ops_add[] = { node->op, node->op, GGML_OP_GLU, node->op, GGML_OP_ADD };
+            const int output_add = i + 4;
+            if (res && ggml_can_fuse_subgraph(cgraph, i, 5, ops_add, &output_add, 1)) {
+                ggml_cuda_mul_mat_dq_glu(*cuda_ctx, glu, down, add, res);
+                return 4;
+            }
             ggml_cuda_mul_mat_dq_glu(*cuda_ctx, glu, down, down);
             return 3;
+        }
+    }
+
+    // MUL_MAT -> RESHAPE -> CONCAT (second input, dim 1): the matmul writes into the concat output, only the first input is copied
+    if (!scaled_mm && GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_MM_CONCAT, true) && node->op == GGML_OP_MUL_MAT &&
+            GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_CONCAT };
+        const int output_idx = i + 2;
+        if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, &output_idx, 1)) {
+            const ggml_tensor * reshape = cgraph->nodes[i + 1];
+            ggml_tensor * concat = cgraph->nodes[output_idx];
+            const ggml_tensor * head = concat->src[0];
+            const size_t offset = ggml_nbytes(head);
+            if (reshape->src[0] == node && concat->src[1] == reshape && ggml_get_op_params_i32(concat, 0) == 1 &&
+                    node->type == GGML_TYPE_F32 && head->type == GGML_TYPE_F32 && concat->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(node) && ggml_is_contiguous(head) && ggml_is_contiguous(concat) &&
+                    concat->ne[2] == 1 && concat->ne[3] == 1 && head->ne[0] == node->ne[0] &&
+                    offset % 16 == 0 && offset + ggml_nbytes(node) == ggml_nbytes(concat)) {
+                ggml_tensor dst = *node;
+                dst.data = (char *) concat->data + offset;
+                dst.buffer = concat->buffer;
+                bool overlap = false;
+                const uintptr_t begin = (uintptr_t) concat->data;
+                const uintptr_t end = begin + ggml_nbytes(concat);
+                for (const ggml_tensor * src : { (const ggml_tensor *) node->src[0], (const ggml_tensor *) node->src[1], head }) {
+                    const uintptr_t src_begin = (uintptr_t) src->data;
+                    overlap = overlap || (begin < src_begin + ggml_nbytes(src) && src_begin < end);
+                }
+                if (!overlap) {
+                    ggml_cuda_op_mul_mat(*cuda_ctx, &dst);
+                    CUDA_CHECK(cudaMemcpyAsync(concat->data, head->data, offset, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                    return 2;
+                }
+            }
         }
     }
 

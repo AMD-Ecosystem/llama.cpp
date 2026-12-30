@@ -12,6 +12,7 @@
 // fp16 activations, 4-bit -> fp16 via the 0x6400 exponent trick, fp16 WMMA with fp32 accumulators.
 
 #define MMDQ_BK  64 // K per main loop step; one Q4_K/Q6_K block holds 4 steps
+#define MMDQ_MAX_WORKERS 256
 #define MMDQ_PAD  8 // halfs of LDS row padding, keeps the 16-row fragment reads free of bank conflicts
 
 #if (defined(GGML_USE_HIP) && defined(RDNA3_5))
@@ -110,6 +111,18 @@ template <> struct mmdq_raw<GGML_TYPE_F32> {
 #endif
 };
 
+template <> struct mmdq_raw<GGML_TYPE_IQ4_NL> {
+    static constexpr int threads_per_row = 2;
+    half  d;
+    uint4 qs; // one block of 32 values per thread
+};
+
+template <> struct mmdq_raw<GGML_TYPE_IQ4_XS> {
+    static constexpr int threads_per_row = 2;
+    uint2 hdr; // d, scales_h, scales_l[4]
+    uint4 qs;  // one sub-block of 32 values per thread
+};
+
 template <> struct mmdq_raw<GGML_TYPE_Q8_0> {
     static constexpr int threads_per_row = 2;
     int  qs[8]; // one block of 32 values per thread
@@ -160,6 +173,23 @@ static __device__ __forceinline__ void mmdq_load(mmdq_raw<GGML_TYPE_Q4_0> & raw,
     const block_q4_0 * b = (const block_q4_0 *) row + ib*(QK_K/QK4_0) + kq/QK4_0 + h;
     raw.d  = b->d;
     raw.qs = make_uint4(get_int_b2(b->qs, 0), get_int_b2(b->qs, 1), get_int_b2(b->qs, 2), get_int_b2(b->qs, 3));
+}
+
+// IQ4_NL blocks are 18 bytes, read with 2 byte loads
+static __device__ __forceinline__ void mmdq_load(mmdq_raw<GGML_TYPE_IQ4_NL> & raw, const char * row, const int ib, const int kq, const int h) {
+    const block_iq4_nl * b = (const block_iq4_nl *) row + ib*(QK_K/QK4_NL) + kq/QK4_NL + h;
+    raw.d  = b->d;
+    raw.qs = make_uint4(get_int_b2(b->qs, 0), get_int_b2(b->qs, 1), get_int_b2(b->qs, 2), get_int_b2(b->qs, 3));
+}
+
+// IQ4_XS blocks are 136 bytes, read with 8 byte loads
+static __device__ __forceinline__ void mmdq_load(mmdq_raw<GGML_TYPE_IQ4_XS> & raw, const char * row, const int ib, const int kq, const int h) {
+    const block_iq4_xs * b = (const block_iq4_xs *) row + ib;
+    raw.hdr = *(const uint2 *) b;
+    const uint2 * qs = (const uint2 *) (b->qs + 16*(kq/32 + h));
+    const uint2 q0 = qs[0];
+    const uint2 q1 = qs[1];
+    raw.qs = make_uint4(q0.x, q0.y, q1.x, q1.y);
 }
 
 // Q5_0 blocks are 22 bytes, read with 2 byte loads
@@ -300,6 +330,54 @@ static __device__ __forceinline__ void mmdq_dequant(const mmdq_raw<GGML_TYPE_Q4_
     }
 }
 
+// kvalues_iq4nl + 128 of the 4 nibbles held in the bytes of q
+static __device__ __forceinline__ uint32_t mmdq_iq4_lookup(const uint32_t q) {
+#if (defined(GGML_USE_HIP) && defined(RDNA3_5)) && GGML_CUDA_MMDQ_PERM_UNPACK
+    // v_perm_b32 is an 8 entry byte table: selector 0-3 takes a byte of the last operand, 4-7 of the first
+    const uint32_t s = q & 0x07070707u;
+    uint32_t r0, r1;
+    __asm__("v_perm_b32 %0, %1, %2, %3" : "=v"(r0) : "v"(0x766A5D4Fu), "v"(0x3F2D1801u), "v"(s));
+    __asm__("v_perm_b32 %0, %1, %2, %3" : "=v"(r1) : "v"(0xF1D9C5B5u), "v"(0xA6998D81u), "v"(s));
+    const uint32_t m = ((q >> 3) & 0x01010101u)*0xFFu;
+    return (r1 & m) | (r0 & ~m);
+#else
+    const uint64_t t[2] = {0x766A5D4F3F2D1801ull, 0xF1D9C5B5A6998D81ull};
+    uint32_t r = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t n = (q >> (8*i)) & 0xFu;
+        r |= (uint32_t) ((t[n >> 3] >> (8*(n & 7))) & 0xFFu) << (8*i);
+    }
+    return r;
+#endif
+}
+// IQ4_NL/IQ4_XS: value = kvalues_iq4nl[q]*d, byte j holds value j (low nibble) and value j + 16 (high nibble)
+static __device__ __forceinline__ void mmdq_dequant_iq4(const uint4 & qs, const half2 d, uint32_t * v) {
+    const half2 off = __float2half2_rn(1152.0f); // 1024 + 128
+    const uint32_t q[4] = {qs.x, qs.y, qs.z, qs.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t ql = mmdq_iq4_lookup(q[i] & 0x0F0F0F0Fu);
+        const uint32_t qu = mmdq_iq4_lookup((q[i] >> 4) & 0x0F0F0F0Fu);
+        v[2*i + 0] = mmdq_h2_as_u32(__hmul2(__hsub2(mmdq_bytes_lo(ql), off), d));
+        v[2*i + 1] = mmdq_h2_as_u32(__hmul2(__hsub2(mmdq_bytes_hi(ql), off), d));
+        v[2*i + 8] = mmdq_h2_as_u32(__hmul2(__hsub2(mmdq_bytes_lo(qu), off), d));
+        v[2*i + 9] = mmdq_h2_as_u32(__hmul2(__hsub2(mmdq_bytes_hi(qu), off), d));
+    }
+}
+
+static __device__ __forceinline__ void mmdq_dequant(const mmdq_raw<GGML_TYPE_IQ4_NL> & raw, const int kq, const int h, uint32_t * v) {
+    GGML_UNUSED_VARS(kq, h);
+    mmdq_dequant_iq4(raw.qs, __half2half2(raw.d), v);
+}
+
+static __device__ __forceinline__ void mmdq_dequant(const mmdq_raw<GGML_TYPE_IQ4_XS> & raw, const int kq, const int h, uint32_t * v) {
+    const int ib32 = kq/32 + h;
+    const int ls   = ((raw.hdr.y >> (4*ib32)) & 0xF) | (((raw.hdr.x >> (16 + 2*ib32)) & 3) << 4);
+    const float d  = __half2float(*(const half *) &raw.hdr.x);
+    mmdq_dequant_iq4(raw.qs, __float2half2_rn(d*(ls - 32)), v);
+}
+
 // Q5_0: as Q5_1 with value = (q - 16)*d
 static __device__ __forceinline__ void mmdq_dequant(const mmdq_raw<GGML_TYPE_Q5_0> & raw, const int kq, const int h, uint32_t * v) {
     GGML_UNUSED_VARS(kq, h);
@@ -379,6 +457,18 @@ static __device__ __forceinline__ void mmdq_store(const mmdq_raw<GGML_TYPE_Q4_0>
     mmdq_store_v16(v, srow + 32*h, srow + 32*h + 16);
 }
 
+static __device__ __forceinline__ void mmdq_store(const mmdq_raw<GGML_TYPE_IQ4_NL> & raw, half * srow, const int kq, const int h) {
+    uint32_t v[16];
+    mmdq_dequant(raw, kq, h, v);
+    mmdq_store_v16(v, srow + 32*h, srow + 32*h + 16);
+}
+
+static __device__ __forceinline__ void mmdq_store(const mmdq_raw<GGML_TYPE_IQ4_XS> & raw, half * srow, const int kq, const int h) {
+    uint32_t v[16];
+    mmdq_dequant(raw, kq, h, v);
+    mmdq_store_v16(v, srow + 32*h, srow + 32*h + 16);
+}
+
 static __device__ __forceinline__ void mmdq_store(const mmdq_raw<GGML_TYPE_Q5_0> & raw, half * srow, const int kq, const int h) {
     uint32_t v[16];
     mmdq_dequant(raw, kq, h, v);
@@ -408,83 +498,153 @@ struct mmdq_ids_args {
 // glu: 0 = plain GEMM, 1 = SwiGLU, 2 = dense GEGLU. Hidden output uses FP16.
 // x is the gate weight and x_up the up weight. GEGLU is separately opt-in.
 // LDS rows alternate between 16 gate rows and the same 16 up rows, so each wave holds both (needs an even TO).
-// Without glu: dst[t][o] += bias[o] when has_bias is true.
+// Without glu: dst[t][o] += bias[o] + res[t][o] for the non-null ones.
 struct mmdq_epi_args {
     const char  * x_up;
     half        * dst_h;
     const float * bias;
-    int           swizzle; // token tiles per block group, 0 keeps grid order
+    const float * res;
+    int64_t       stride_col_res;
+};
+
+// uniform base + zero-extended 32-bit offset: SGPR base + VGPR offset addressing
+template <typename T>
+static __device__ __forceinline__ T mmdq_load_off(const char * base, const uint32_t off) {
+    return *(const T *) (base + (uint64_t) off);
+}
+
+struct mmdq_worker_args {
+    const char   * x;
+    const half   * y;
+    float        * dst;
+    float        * part;  // partial sums, one tile per worker
+    uint32_t     * flags; // one per worker, 1 = partial sums of this worker are ready, reset by the reader
+    int            ncols_x;
+    int            nrows_x;
+    int            ncols_y;
+    int            nworkers;
+    int            swizzle; // token tiles per tile group
+    int64_t        stride_row_x;
+    int64_t        stride_col_dst;
+    mmdq_epi_args  epi;
 };
 
 // dst[t][o] = sum_k y[t][k] * x[o][k]; t: token (src1 column), o: output row (src0 row)
-// BT x BO output tile per block, NWT x NWO waves, each wave computes (BT/NWT) x (BO/NWO)
-// has_bias: compile-time (a runtime check in the store loop slows Q4_K down by up to 16%)
-template <ggml_type type, int glu, bool has_bias, int BT, int BO, int NWT, int NWO>
+// BT x BO output tile, NWT x NWO waves, each wave computes (BT/NWT) x (BO/NWO)
+// There is one persistent block (worker) per CU. The workers first take whole tiles in rounds. The tiles left over do not fill the GPU, so they are laid
+// out as one sequence of K steps that is cut into nworkers equal segments, and all workers finish together. A tile that is cut this way is finished by the
+// worker with its first K steps, which adds the partial sums of the others in a fixed order (deterministic). It only waits for workers with a lower block
+// index, these start first and never wait themselves before their partial sums are written.
+// add: bit 0 = add epi.bias, bit 1 = add epi.res (compile time, a runtime check in the store loop slows Q4_K down by up to 16%)
+template <ggml_type type, int glu, int add, int BT, int BO, int NWT, int NWO>
 __launch_bounds__(32*NWT*NWO, 1)
-static __global__ void mul_mat_dq(
-        const char * __restrict__ x, const half * __restrict__ y, float * __restrict__ dst,
-        const int ncols_x, const int nrows_x, const int ncols_y, const int64_t stride_row_x, const int64_t stride_col_dst,
-        const mmdq_epi_args epi) {
+static __global__ void mul_mat_dq(const mmdq_worker_args args) {
 #if (defined(GGML_USE_HIP) && defined(RDNA3_5))
     static_assert(!glu || (BO/(16*NWO)) % 2 == 0, "bad glu config");
-    static_assert(!has_bias || !glu, "bad bias config");
+    static_assert(add == 0 || !glu, "bad add config");
     constexpr int nthreads = 32*NWT*NWO;
     constexpr int TT  = BT/(16*NWT);
     constexpr int TO  = BO/(16*NWO);
     constexpr int LDK = MMDQ_BK + MMDQ_PAD;
     constexpr int tpr = mmdq_raw<type>::threads_per_row;
-    constexpr int nload_y = BT*(MMDQ_BK/8)/nthreads;
+    constexpr int tpt = MMDQ_BK/8; // threads per token
+    constexpr int nload_y = BT*tpt/nthreads;
     constexpr int nload_x = BO*tpr/nthreads;
-    static_assert(nload_y*nthreads == BT*(MMDQ_BK/8), "bad y tile");
+    constexpr int rows_per_tile = glu ? BO/2 : BO;
+    static_assert(nload_y*nthreads == BT*tpt, "bad y tile");
     static_assert(nload_x*nthreads == BO*tpr, "bad x tile");
 
     alignas(16) __shared__ half sy[BT*LDK];
     alignas(16) __shared__ half sx[BO*LDK];
+
+    const mmdq_epi_args & epi = args.epi;
+    const int ncols_x = args.ncols_x;
+    const int nrows_x = args.nrows_x;
+    const int ncols_y = args.ncols_y;
+    const int nw      = args.nworkers;
 
     const int tid  = threadIdx.x;
     const int lane = tid % 32;
     const int wave = tid / 32;
     const int wt   = wave / NWO;
     const int wo   = wave % NWO;
-    // swizzle > 0: blocks run in groups of swizzle token tiles x all row tiles, so the activations of a group stay in cache
-    int bx = blockIdx.x;
-    int by = blockIdx.y;
-    if (epi.swizzle > 0) {
-        const int lin   = blockIdx.y*gridDim.x + blockIdx.x;
-        const int per_g = epi.swizzle*gridDim.y;
-        const int x0    = (lin / per_g)*epi.swizzle;
-        const int gx    = min(epi.swizzle, (int) gridDim.x - x0);
-        bx = x0 + (lin % per_g) % gx;
-        by = (lin % per_g) / gx;
-    }
-    const int o0    = by*(glu ? BO/2 : BO);
-    const int t0    = bx*BT;
-    const int t_end = ncols_y;
+
+    const int     nsteps  = ncols_x/MMDQ_BK;
+    const int     ntiles_t = (ncols_y + BT - 1)/BT;
+    const int     ntiles_o = (nrows_x + rows_per_tile - 1)/rows_per_tile;
+    const int     ntiles  = ntiles_t*ntiles_o;
+    const int     nrounds = ntiles/nw;
+    const int64_t nleft   = (int64_t) (ntiles - nrounds*nw)*nsteps;
+    const int     seg     = nw - 1 - (int) blockIdx.x;
+    int           s_cur   = (int) (seg*nleft/nw);
+    const int     s_end   = (int) ((seg + 1)*nleft/nw);
+
+    // work item: K steps [k_lo, k_hi) of one tile
+    int it   = 0;
+    int tile = 0;
+    int k_lo = 0;
+    int k_hi = 0;
+    int o0   = 0;
+    int t0   = 0;
+    const char * y0 = nullptr;
+    const char * xr[nload_x];
+    const uint32_t yoff = (uint32_t) ((tid/tpt)*ncols_x + 8*(tid % tpt))*sizeof(half);
+
+    auto next_item = [&]() __attribute__((always_inline)) -> bool {
+        if (it < nrounds) {
+            tile = it*nw + blockIdx.x;
+            k_lo = 0;
+            k_hi = ncols_x;
+        } else {
+            if (s_cur >= s_end) {
+                return false;
+            }
+            const int s    = s_cur % nsteps;
+            const int s_hi = min(nsteps, s + s_end - s_cur);
+            tile   = nrounds*nw + s_cur/nsteps;
+            k_lo   = s*MMDQ_BK;
+            k_hi   = s_hi*MMDQ_BK;
+            s_cur += s_hi - s;
+        }
+        it++;
+        // tiles run in groups of swizzle token tiles x all row tiles, so the activations of a group stay in cache
+        const int per_g = args.swizzle*ntiles_o;
+        const int x0    = (tile/per_g)*args.swizzle;
+        const int gx    = min(args.swizzle, ntiles_t - x0);
+        t0 = (x0 + (tile % per_g) % gx)*BT;
+        o0 = ((tile % per_g)/gx)*rows_per_tile;
+        y0 = (const char *) (args.y + (int64_t) t0*ncols_x);
+#pragma unroll
+        for (int i = 0; i < nload_x; ++i) {
+            const int r = (tid + i*nthreads)/tpr;
+            const int o = min(glu ? o0 + (r/32)*16 + r % 16 : o0 + r, nrows_x - 1);
+            xr[i] = (glu && (r/16) % 2 ? epi.x_up : args.x) + o*args.stride_row_x;
+        }
+        return true;
+    };
 
     mmdq_u32x4_t   ry[nload_y];
     mmdq_raw<type> rx[nload_x];
 
+    // rows past the last token are filled with copies of it and not stored
 #define MMDQ_LOAD_GLOBAL(K0_ARG) do { \
         const int _k0 = (K0_ARG); \
-        _Pragma("unroll") \
-        for (int i = 0; i < nload_y; ++i) { \
-            const int idx = tid + i*nthreads; \
-            const int t   = t0 + idx/(MMDQ_BK/8); \
-            const int c   = idx % (MMDQ_BK/8); \
-            const int tc  = min(t, t_end - 1); \
-            ry[i] = *(const mmdq_u32x4_t *) (y + (int64_t) tc*ncols_x + _k0 + 8*c); \
+        const int _nt = ncols_y - t0; \
+        if (_nt >= BT) { \
+            _Pragma("unroll") \
+            for (int i = 0; i < nload_y; ++i) { \
+                ry[i] = mmdq_load_off<mmdq_u32x4_t>(y0 + ((int64_t) i*(nthreads/tpt)*ncols_x + _k0)*sizeof(half), yoff); \
+            } \
+        } else { \
+            _Pragma("unroll") \
+            for (int i = 0; i < nload_y; ++i) { \
+                const int r = min(tid/tpt + i*(nthreads/tpt), _nt - 1); \
+                ry[i] = mmdq_load_off<mmdq_u32x4_t>(y0 + _k0*sizeof(half), (uint32_t) (r*ncols_x + 8*(tid % tpt))*sizeof(half)); \
+            } \
         } \
         _Pragma("unroll") \
         for (int i = 0; i < nload_x; ++i) { \
-            const int idx = tid + i*nthreads; \
-            if constexpr (glu) { \
-                const int r = idx/tpr; \
-                const int o = min(o0 + (r/32)*16 + r % 16, nrows_x - 1); \
-                mmdq_load(rx[i], ((r/16) % 2 ? epi.x_up : x) + o*stride_row_x, _k0/QK_K, _k0 % QK_K, idx % tpr); \
-            } else { \
-                const int o = min(o0 + idx/tpr, nrows_x - 1); \
-                mmdq_load(rx[i], x + o*stride_row_x, _k0/QK_K, _k0 % QK_K, idx % tpr); \
-            } \
+            mmdq_load(rx[i], xr[i], _k0/QK_K, _k0 % QK_K, tid % tpr); \
         } \
     } while (0)
 
@@ -492,114 +652,158 @@ static __global__ void mul_mat_dq(
         const int _k0 = (K0_ARG); \
         _Pragma("unroll") \
         for (int i = 0; i < nload_y; ++i) { \
-            const int idx = tid + i*nthreads; \
-            const int t   = t0 + idx/(MMDQ_BK/8); \
-            *(mmdq_u32x4_t *) (sy + (idx/(MMDQ_BK/8))*LDK + 8*(idx % (MMDQ_BK/8))) = t < t_end ? ry[i] : mmdq_u32x4_t{0, 0, 0, 0}; \
+            *(mmdq_u32x4_t *) (sy + (tid/tpt + i*(nthreads/tpt))*LDK + 8*(tid % tpt)) = ry[i]; \
         } \
         _Pragma("unroll") \
         for (int i = 0; i < nload_x; ++i) { \
-            const int idx = tid + i*nthreads; \
-            mmdq_store(rx[i], sx + (idx/tpr)*LDK, _k0 % QK_K, idx % tpr); \
+            mmdq_store(rx[i], sx + ((tid + i*nthreads)/tpr)*LDK, _k0 % QK_K, tid % tpr); \
         } \
     } while (0)
 
-    mmdq_float8_t acc[TT][TO];
-#pragma unroll
-    for (int i = 0; i < TT; ++i) {
-#pragma unroll
-        for (int j = 0; j < TO; ++j) {
-            acc[i][j] = mmdq_float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        }
+    bool more = next_item();
+    if (!more) {
+        return;
     }
+    MMDQ_LOAD_GLOBAL(k_lo);
 
-    MMDQ_LOAD_GLOBAL(0);
-    MMDQ_STORE_LDS(0);
-    __syncthreads();
+    while (more) {
+        const int  c_lo     = k_lo;
+        const int  c_hi     = k_hi;
+        const int  c_o0     = o0;
+        const int  c_t0     = t0;
+        const bool first    = c_lo == 0;
+        const bool last     = c_hi == ncols_x;
+        const int  tile_end = (tile - nrounds*nw + 1)*nsteps; // in steps of the sequence of left over tiles
 
-    for (int k0 = 0; k0 < ncols_x; k0 += MMDQ_BK) {
-        const bool has_next = k0 + MMDQ_BK < ncols_x;
-        if (has_next) {
-            MMDQ_LOAD_GLOBAL(k0 + MMDQ_BK);
-        }
-
+        mmdq_float8_t acc[TT][TO];
 #pragma unroll
-        for (int kk = 0; kk < MMDQ_BK; kk += 16) {
-            mmdq_half16_t A[TT];
-            mmdq_half16_t B[TO];
-#pragma unroll
-            for (int i = 0; i < TT; ++i) {
-                const uint4 * src = (const uint4 *) (sy + (wt*TT*16 + i*16 + lane % 16)*LDK + kk);
-                uint4 tmp[2] = {src[0], src[1]};
-                memcpy(&A[i], tmp, sizeof(A[i]));
-            }
+        for (int i = 0; i < TT; ++i) {
 #pragma unroll
             for (int j = 0; j < TO; ++j) {
-                const uint4 * src = (const uint4 *) (sx + (wo*TO*16 + j*16 + lane % 16)*LDK + kk);
-                uint4 tmp[2] = {src[0], src[1]};
-                memcpy(&B[j], tmp, sizeof(B[j]));
+                acc[i][j] = mmdq_float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             }
+        }
+
+        __syncthreads(); // the LDS reads of the previous item are done
+        MMDQ_STORE_LDS(c_lo);
+        __syncthreads();
+
+        for (int k0 = c_lo; k0 < c_hi; k0 += MMDQ_BK) {
+            const bool has_next = k0 + MMDQ_BK < c_hi;
+            // prefetch the next step into registers while the WMMAs run, across items
+            if (has_next) {
+                MMDQ_LOAD_GLOBAL(k0 + MMDQ_BK);
+            } else {
+                more = next_item();
+                if (more) {
+                    MMDQ_LOAD_GLOBAL(k_lo);
+                }
+            }
+
 #pragma unroll
-            for (int i = 0; i < TT; ++i) {
+            for (int kk = 0; kk < MMDQ_BK; kk += 16) {
+                mmdq_half16_t A[TT];
+                mmdq_half16_t B[TO];
+#pragma unroll
+                for (int i = 0; i < TT; ++i) {
+                    const uint4 * src = (const uint4 *) (sy + (wt*TT*16 + i*16 + lane % 16)*LDK + kk);
+                    uint4 tmp[2] = {src[0], src[1]};
+                    memcpy(&A[i], tmp, sizeof(A[i]));
+                }
 #pragma unroll
                 for (int j = 0; j < TO; ++j) {
-                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A[i], B[j], acc[i][j]);
+                    const uint4 * src = (const uint4 *) (sx + (wo*TO*16 + j*16 + lane % 16)*LDK + kk);
+                    uint4 tmp[2] = {src[0], src[1]};
+                    memcpy(&B[j], tmp, sizeof(B[j]));
+                }
+#pragma unroll
+                for (int i = 0; i < TT; ++i) {
+#pragma unroll
+                    for (int j = 0; j < TO; ++j) {
+                        acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A[i], B[j], acc[i][j]);
+                    }
+                }
+            }
+
+            if (has_next) {
+                __syncthreads();
+                MMDQ_STORE_LDS(k0 + MMDQ_BK);
+                __syncthreads();
+            }
+        }
+
+        if (!first) {
+            float4 * p = (float4 *) (args.part + (int64_t) seg*(BT*BO)) + tid;
+#pragma unroll
+            for (int i = 0; i < TT*TO; ++i) {
+                const mmdq_float8_t & c = acc[i/TO][i % TO];
+                p[(2*i + 0)*nthreads] = make_float4(c[0], c[1], c[2], c[3]);
+                p[(2*i + 1)*nthreads] = make_float4(c[4], c[5], c[6], c[7]);
+            }
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            __syncthreads();
+            if (tid == 0) {
+                __scoped_atomic_store_n(args.flags + seg, 1u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            }
+            continue;
+        }
+        if (!last) {
+            for (int g = seg + 1; g < nw && (int) (g*nleft/nw) < tile_end; ++g) {
+                while (__scoped_atomic_load_n(args.flags + g, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+                const float4 * p = (const float4 *) (args.part + (int64_t) g*(BT*BO)) + tid;
+#pragma unroll
+                for (int i = 0; i < TT*TO; ++i) {
+                    const float4 u = p[(2*i + 0)*nthreads];
+                    const float4 v = p[(2*i + 1)*nthreads];
+                    acc[i/TO][i % TO] += mmdq_float8_t{u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
+                    // one load at a time, all of them at once need more registers than there are
+                    __asm__ __volatile__("" : "+v"(acc[i/TO][i % TO]) :: "memory");
+                }
+                __syncthreads(); // all waves have seen the flag
+                if (tid == 0) {
+                    __scoped_atomic_store_n(args.flags + g, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                 }
             }
         }
 
-        if (has_next) {
-            __syncthreads();
-            MMDQ_STORE_LDS(k0 + MMDQ_BK);
-#undef MMDQ_LOAD_GLOBAL
-#undef MMDQ_STORE_LDS
-            __syncthreads();
-        }
-    }
-
-    // acc element l of a lane: token 2*l + lane/16, output row lane % 16
-    if constexpr (glu) {
+        // acc element l of a lane: token 2*l + lane/16, output row lane % 16
 #pragma unroll
         for (int i = 0; i < TT; ++i) {
 #pragma unroll
-            for (int j = 0; j < TO; j += 2) {
-                const int o = o0 + (wo*TO + j)/2*16 + lane % 16;
+            for (int j = 0; j < TO; j += glu ? 2 : 1) {
+                const int o = c_o0 + (glu ? (wo*TO + j)/2 : wo*TO + j)*16 + lane % 16;
                 if (o >= nrows_x) {
                     continue;
                 }
 #pragma unroll
                 for (int l = 0; l < 8; ++l) {
-                    const int t = t0 + wt*TT*16 + i*16 + 2*l + lane/16;
-                    if (t < t_end) {
-                        epi.dst_h[(int64_t) t*stride_col_dst + o] = __float2half((glu == 2 ? ggml_cuda_op_gelu_single(acc[i][j][l]) : ggml_cuda_op_silu_single(acc[i][j][l])) * acc[i][j + 1][l]);
+                    const int t = c_t0 + wt*TT*16 + i*16 + 2*l + lane/16;
+                    if (t >= ncols_y) {
+                        continue;
                     }
-                }
-            }
-        }
-        return;
-    }
-#pragma unroll
-    for (int i = 0; i < TT; ++i) {
-#pragma unroll
-        for (int j = 0; j < TO; ++j) {
-            const int o = o0 + wo*TO*16 + j*16 + lane % 16;
-            if (o >= nrows_x) {
-                continue;
-            }
-#pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                const int t = t0 + wt*TT*16 + i*16 + 2*l + lane/16;
-                if (t < t_end) {
                     float v = acc[i][j][l];
-                    if constexpr (has_bias) {
-                        v += epi.bias[o];
+                    if constexpr (glu) {
+                        v = (glu == 2 ? ggml_cuda_op_gelu_single(v) : ggml_cuda_op_silu_single(v)) * acc[i][j + (glu ? 1 : 0)][l];
+                        epi.dst_h[(int64_t) t*args.stride_col_dst + o] = __float2half(v);
+                    } else {
+                        if constexpr (add & 1) {
+                            v += epi.bias[o];
+                        }
+                        if constexpr (add & 2) {
+                            v += epi.res[(int64_t) t*epi.stride_col_res + o];
+                        }
+                        args.dst[(int64_t) t*args.stride_col_dst + o] = v;
                     }
-                    dst[(int64_t) t*stride_col_dst + o] = v;
                 }
             }
         }
     }
+#undef MMDQ_LOAD_GLOBAL
+#undef MMDQ_STORE_LDS
 #else
-    GGML_UNUSED_VARS(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi);
+    GGML_UNUSED_VARS(args);
     NO_DEVICE_CODE;
 #endif // (defined(GGML_USE_HIP) && defined(RDNA3_5))
 }
@@ -835,14 +1039,9 @@ static bool mmdq_env_flag(const char * name, const bool def = false) {
 }
 
 static int mmdq_swizzle_cfg() {
-    // opt-in (GGML_CUDA_MMDQ_SWIZZLE=n): group n token tiles when activations (ncols_y x ncols_x f16) exceed 8 MiB
-    static const int swizzle = mmdq_env_int("GGML_CUDA_MMDQ_SWIZZLE", 0);
+    // GGML_CUDA_MMDQ_SWIZZLE=n (default 4): the workers go through all rows for n token tiles, then for the next n
+    static const int swizzle = std::max(1, mmdq_env_int("GGML_CUDA_MMDQ_SWIZZLE", 4));
     return swizzle;
-}
-
-static int mmdq_dense_cfg_env() {
-    static const int cfg_env = mmdq_env_int("GGML_CUDA_MMDQ_CFG", -1);
-    return cfg_env;
 }
 
 static int mmdq_moe_cfg() {
@@ -869,61 +1068,112 @@ static void mul_mat_dq_moe_launch(
     mul_mat_dq_moe<type, NT, NW, glu><<<grid, 32*NW, 0, stream>>>(x, y, dst, ncols_x, nrows_x, stride_row_x, stride_col_dst, ids, epi);
 }
 
+// HIP counts WGPs on RDNA; the LDS of one WGP holds the tiles of two workers, one per CU
+static int mmdq_num_workers(const int device) {
+    static const int per_wgp = std::max(1, mmdq_env_int("GGML_CUDA_MMDQ_WORKERS_PER_WGP", 2));
+    return std::min(per_wgp*ggml_cuda_info().devices[device].nsm, MMDQ_MAX_WORKERS);
+}
+
+// context that runs the current dense matmul, for the partial sums and flags of the workers
+static thread_local ggml_backend_cuda_context * mmdq_ctx = nullptr;
+
 template <ggml_type type, int glu, int BT, int BO, int NWT, int NWO>
 static void mul_mat_dq_launch(
         const char * x, const half * y, float * dst, const int ncols_x, const int nrows_x, const int ncols_y,
-        const int64_t stride_row_x, const int64_t stride_col_dst, const mmdq_epi_args & epi_in, cudaStream_t stream) {
-    if constexpr (glu && (BO/(16*NWO)) % 2 != 0) {
-        GGML_ABORT("mmdq config not supported with glu");
-    } else {
-        const int swizzle = mmdq_swizzle_cfg();
-        mmdq_epi_args epi = epi_in;
-        epi.swizzle = swizzle > 0 && int64_t(ncols_y)*ncols_x*2 > (8 << 20) ? swizzle : 0;
-        const int nblocks_t = (ncols_y + BT - 1)/BT;
-        constexpr int rows_per_block = glu ? BO/2 : BO;
-        const dim3 grid(nblocks_t, (nrows_x + rows_per_block - 1)/rows_per_block, 1);
-        const dim3 block(32*NWT*NWO, 1, 1);
-        static const bool log_route = mmdq_env_flag("GGML_CUDA_MMDQ_LOG_ROUTE");
-        if (log_route) {
-            GGML_LOG_INFO("mmdq: type=%s glu=%d k=%d m=%d n=%d grid=(%u,%u) swizzle=%d\n",
-                ggml_type_name(type), glu, ncols_x, nrows_x, ncols_y, grid.x, grid.y, epi.swizzle);
-        }
-        if constexpr (!glu) {
-            if (epi.bias) {
-                mul_mat_dq<type, 0, true, BT, BO, NWT, NWO><<<grid, block, 0, stream>>>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi);
-                return;
-            }
-        }
-        mul_mat_dq<type, glu, false, BT, BO, NWT, NWO><<<grid, block, 0, stream>>>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi);
+        const int64_t stride_row_x, const int64_t stride_col_dst, const mmdq_epi_args & epi, cudaStream_t stream) {
+    GGML_ASSERT(mmdq_ctx != nullptr);
+    constexpr int rows_per_tile = glu ? BO/2 : BO;
+    const int ntiles = ((ncols_y + BT - 1)/BT)*((nrows_x + rows_per_tile - 1)/rows_per_tile);
+    const int nsteps = ncols_x/MMDQ_BK;
+    const int ncu    = mmdq_num_workers(mmdq_ctx->device);
+    // at least 4 steps per worker
+    const int nworkers = (int) std::min<int64_t>(ncu, std::max<int64_t>(1, (int64_t) ntiles*nsteps/4));
+
+    uint32_t * & flags = mmdq_ctx->mmdq_flags[mmdq_ctx->curr_stream_no];
+    if (flags == nullptr) {
+        CUDA_CHECK(cudaMalloc(&flags, MMDQ_MAX_WORKERS*sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(flags, 0, MMDQ_MAX_WORKERS*sizeof(uint32_t)));
     }
+    ggml_cuda_pool_alloc<float> part(mmdq_ctx->pool());
+    if (ntiles % nworkers != 0) {
+        part.alloc((size_t) nworkers*BT*BO);
+    }
+    const mmdq_worker_args args = { x, y, dst, part.ptr, flags, ncols_x, nrows_x, ncols_y, nworkers, mmdq_swizzle_cfg(),
+        stride_row_x, stride_col_dst, epi };
+
+    static const bool log_route = mmdq_env_flag("GGML_CUDA_MMDQ_LOG_ROUTE");
+    if (log_route) {
+        GGML_LOG_INFO("mmdq: type=%s glu=%d k=%d m=%d n=%d tile=%dx%d tiles=%d workers=%d\n",
+            ggml_type_name(type), glu, ncols_x, nrows_x, ncols_y, BT, BO, ntiles, nworkers);
+    }
+    constexpr int nthreads = 32*NWT*NWO;
+    if constexpr (!glu) {
+        switch ((epi.bias ? 1 : 0) | (epi.res ? 2 : 0)) {
+            case 1: mul_mat_dq<type, 0, 1, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args); return;
+            case 2: mul_mat_dq<type, 0, 2, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args); return;
+            case 3: mul_mat_dq<type, 0, 3, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args); return;
+            default: break;
+        }
+    }
+    mul_mat_dq<type, glu, 0, BT, BO, NWT, NWO><<<nworkers, nthreads, 0, stream>>>(args);
+}
+
+struct mmdq_tile_cfg {
+    int   bt;
+    int   bo;
+    float rate; // relative speed on large matmuls
+};
+
+// measured on gfx1151 with Q4_K, K = 2048 and 11008
+static constexpr mmdq_tile_cfg mmdq_tile_cfgs[4] = {
+    { 256, 128, 1.00f },
+    { 128, 256, 0.98f },
+    { 128, 128, 0.94f },
+    { 128,  64, 0.79f },
+};
+
+static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu, const int first) {
+    int   best   = first;
+    float best_t = 0.0f;
+    for (int i = first; i < 4; ++i) {
+        const mmdq_tile_cfg & c = mmdq_tile_cfgs[i];
+        const int   rows   = glu ? 2*nrows_x : nrows_x;
+        const float ntiles = (float) ((ncols_y + c.bt - 1)/c.bt)*((rows + c.bo - 1)/c.bo);
+        const float area   = (float) c.bt*c.bo;
+        float t = 2.0f*ntiles*area*ncols_x/(c.rate*37e6f); // us
+        if (ntiles < ncu) {
+            t += (ncu/ntiles)*area*8.0f/100e3f; // write + read of the partial sums of one tile
+        }
+        if (i == first || t < best_t) {
+            best   = i;
+            best_t = t;
+        }
+    }
+    return best;
 }
 
 template <ggml_type type, int glu>
 static void mul_mat_dq_switch(
         const char * x, const half * y, float * dst, const int ncols_x, const int nrows_x, const int ncols_y,
         const int64_t stride_row_x, const int64_t stride_col_dst, const mmdq_epi_args & epi, cudaStream_t stream) {
-    int cfg = mmdq_dense_cfg_env();
-    if (cfg < 0) {
-        // tuned on gfx1151 with Qwen2.5-VL-7B, Gemma-4-31B and dense LLM prefill shapes
-        if (ncols_y <= 64) {
-            cfg = 3;
-        } else if (ncols_y <= 128) {
-            cfg = 4;
-        } else {
-            // glu: nrows_x is the number of gate rows, the block works on as many up rows
-            // GGML_CUDA_MMDQ_WIDE: default 1 (0 = disable); 1 = selective 128x256 tiles for Q4_K/F32 from 512 tokens
-            // (avoids Q6_K/Q5_K regression on Qwen3.5-9B); 2 = all dense types from 512 tokens
-            static const int wide = mmdq_env_int("GGML_CUDA_MMDQ_WIDE", 1);
-            const bool wide_type = wide >= 2 || (wide == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_F32));
-            cfg = (wide_type && ncols_y >= 512) || (type == GGML_TYPE_Q4_K && (glu ? 2 : 1)*nrows_x >= 16384) ? 6 : 0;
+    // GGML_CUDA_MMDQ_CFG=0-3 forces one tile shape
+    static const int cfg_env = mmdq_env_int("GGML_CUDA_MMDQ_CFG", -1);
+    // the raw F32 rows of the larger tiles do not fit into the registers
+    constexpr int first = type == GGML_TYPE_F32 ? 2 : 0;
+    const int cfg = std::max(first, cfg_env >= 0 ? cfg_env : mmdq_pick_tile(ncols_x, nrows_x, ncols_y, glu != 0, mmdq_num_workers(mmdq_ctx->device), first));
+#define MMDQ_CASE(id, BT, BO, NWT, NWO) case id: mul_mat_dq_launch<type, glu, BT, BO, NWT, NWO>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream); break
+    if constexpr (first == 0) {
+        switch (cfg) {
+            MMDQ_CASE(0, 256, 128, 4, 2);
+            MMDQ_CASE(1, 128, 256, 2, 4);
+            default: break;
         }
     }
-#define MMDQ_CASE(id, BT, BO, NWT, NWO) case id: mul_mat_dq_launch<type, glu, BT, BO, NWT, NWO>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream); break
     switch (cfg) {
-        MMDQ_CASE(0, 128, 128, 2, 4);
-        MMDQ_CASE(3,  64,  64, 2, 2);
-        MMDQ_CASE(4, 128,  64, 2, 2);
-        MMDQ_CASE(6, 128, 256, 2, 4);
+        case 0:
+        case 1: break;
+        MMDQ_CASE(2, 128, 128, 2, 4);
+        MMDQ_CASE(3, 128,  64, 2, 2);
         default: GGML_ABORT("bad mmdq config %d", cfg);
     }
 #undef MMDQ_CASE
@@ -942,6 +1192,12 @@ static void mul_mat_dq_switch_type(
             break;
         case GGML_TYPE_Q4_0:
             mul_mat_dq_switch<GGML_TYPE_Q4_0, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+            break;
+        case GGML_TYPE_IQ4_NL:
+            mul_mat_dq_switch<GGML_TYPE_IQ4_NL, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            mul_mat_dq_switch<GGML_TYPE_IQ4_XS, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
             break;
         case GGML_TYPE_Q5_0:
             mul_mat_dq_switch<GGML_TYPE_Q5_0, glu>(x, y, dst, ncols_x, nrows_x, ncols_y, stride_row_x, stride_col_dst, epi, stream);
@@ -985,8 +1241,9 @@ static bool mmdq_supported_shape(const ggml_tensor * src0, const ggml_tensor * s
     if (src0->nb[0] != ggml_type_size(src0->type) || !ggml_is_contiguous(src1) || dst->nb[0] != sizeof(float)) {
         return false;
     }
-    // Q4_K/Q5_K rows are read with 16 byte loads, Q6_K/Q8_0 rows with 2 byte loads (Q5_1 is checked by the caller)
-    if (src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q5_1 && src0->type != GGML_TYPE_Q5_0 && src0->type != GGML_TYPE_Q4_0 && ((uintptr_t) src0->data % 16 != 0 || src0->nb[1] % 16 != 0 || src0->nb[2] % 16 != 0)) {
+    // Q4_K/Q5_K/F32 rows are read with 16 byte loads, IQ4_XS rows with 8 byte loads, the other types with 2 byte loads (Q5_1 is checked by the caller)
+    const size_t align = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_F32 ? 16 : src0->type == GGML_TYPE_IQ4_XS ? 8 : 1;
+    if ((uintptr_t) src0->data % align != 0 || src0->nb[1] % align != 0 || src0->nb[2] % align != 0) {
         return false;
     }
     return src0->ne[1] <= INT_MAX && src1->ne[1]*src1->ne[2] <= INT_MAX;
@@ -1014,18 +1271,20 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     static const bool q5_K           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_K", true);
     static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0", true);
     static const bool q4_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q4_0", true);
-    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32");
+    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32", true);
+    static const bool iq4            = mmdq_env_flag("GGML_CUDA_MMDQ_IQ4", true);
+    const bool is_iq4  = src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL;
     const bool is_q8_0 = src0->type == GGML_TYPE_Q8_0;
     const bool is_q5_0 = src0->type == GGML_TYPE_Q5_0;
     const bool is_q4_0 = src0->type == GGML_TYPE_Q4_0;
     const bool is_q5_K = src0->type == GGML_TYPE_Q5_K;
     const bool is_f32  = src0->type == GGML_TYPE_F32;
     if (src0->type != GGML_TYPE_Q4_K && (src0->type != GGML_TYPE_Q6_K || no_q6k) &&
-            (!is_q8_0 || !q8_0) && (!is_q5_0 || !q5_0) && (!is_q4_0 || !q4_0) && (!is_q5_K || !q5_K) && (!is_f32 || !f32)) {
+            (!is_q8_0 || !q8_0) && (!is_q5_0 || !q5_0) && (!is_q4_0 || !q4_0) && (!is_q5_K || !q5_K) && (!is_f32 || !f32) && (!is_iq4 || !iq4)) {
         return false;
     }
-    // Q8_0/Q5_0/Q4_0/F32 are read in steps of 64 values
-    if ((is_q8_0 || is_q5_0 || is_q4_0 || is_f32) && src0->ne[0] % 64 != 0) {
+    // these types are read in steps of 64 values
+    if ((is_q8_0 || is_q5_0 || is_q4_0 || is_f32 || is_iq4) && src0->ne[0] % 64 != 0) {
         return false;
     }
     // GGML_CUDA_MMDQ_FEW_ROWS=N (default 256, 0 to disable): allow matmuls with up to N output rows from 64 tokens
@@ -1126,10 +1385,11 @@ static bool mmdq_is_view_or_noop(const ggml_tensor * t) {
 }
 
 void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const float * bias) {
+        const float * bias, const ggml_tensor * res) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
+    mmdq_ctx = &ctx;
 
     auto & shared = ctx.mmdq_src1;
     const bool use_shared = shared.src1 == src1 && ctx.curr_stream_no == 0;
@@ -1147,13 +1407,28 @@ void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         y = src1_f16.get();
     }
 
-    const mmdq_epi_args epi = {nullptr, nullptr, bias, 0};
+    mmdq_epi_args epi = {nullptr, nullptr, bias};
+    if (res) {
+        epi.res            = (const float *) res->data;
+        epi.stride_col_res = res->nb[1]/sizeof(float);
+    }
     mul_mat_dq_switch_type<0>(src0->type, (const char *) src0->data, y, (float *) dst->data, ne00, ne01, ne11,
         nb01, nb1/sizeof(float), stream, epi);
 
     if (use_shared && --shared.remaining <= 0) {
         ggml_cuda_mmdq_src1_release(ctx);
     }
+}
+
+void ggml_cuda_mul_mat_dq_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const half * h, const int64_t ne11, ggml_tensor * dst, const ggml_tensor * res) {
+    mmdq_ctx = &ctx;
+    mmdq_epi_args epi = {};
+    if (res) {
+        epi.res            = (const float *) res->data;
+        epi.stride_col_res = res->nb[1]/sizeof(float);
+    }
+    mul_mat_dq_switch_type<0>(w->type, (const char *) w->data, h, (float *) dst->data, w->ne[0], w->ne[1], ne11,
+        w->nb[1], dst->nb[1]/sizeof(float), ctx.stream(), epi);
 }
 
 void ggml_cuda_mmdq_src1_release(ggml_backend_cuda_context & ctx) {
@@ -1228,7 +1503,8 @@ bool ggml_cuda_should_use_mmdq_glu(const ggml_tensor * glu, const ggml_tensor * 
         return false;
     }
     if (gate->op == GGML_OP_MUL_MAT) {
-        return (w_gate->type == GGML_TYPE_Q4_K || w_gate->type == GGML_TYPE_Q6_K || w_gate->type == GGML_TYPE_Q5_0 || w_gate->type == GGML_TYPE_Q4_0) &&
+        return (w_gate->type == GGML_TYPE_Q4_K || w_gate->type == GGML_TYPE_Q6_K || w_gate->type == GGML_TYPE_Q5_0 || w_gate->type == GGML_TYPE_Q4_0 ||
+                w_gate->type == GGML_TYPE_IQ4_XS || w_gate->type == GGML_TYPE_IQ4_NL) &&
             ggml_cuda_should_use_mmdq(w_gate, gate->src[1], gate, cc) && ggml_cuda_should_use_mmdq(w_up, up->src[1], up, cc) &&
             ggml_cuda_should_use_mmdq(down->src[0], glu, down, cc);
     }
@@ -1274,16 +1550,16 @@ static void ggml_cuda_mul_mat_id_dq_glu(ggml_backend_cuda_context & ctx, const g
     ggml_cuda_pool_alloc<half> h_f16(ctx.pool(), ggml_nelements(glu));
     const mmdq_ids_args args = {ids_src1.get(), ids_dst.get(), tile_spec.get(), (int64_t) w_gate->nb[2]};
     mul_mat_dq_moe_switch<true>(w_gate->type, (const char *) w_gate->data, x_f16.get(), nullptr, x->ne[0], n_ff, ntj,
-        w_gate->nb[1], n_ff, args, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr, 0});
+        w_gate->nb[1], n_ff, args, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr});
 
     const mmdq_ids_args args_down = {ids_dst.get(), ids_dst.get(), tile_spec.get(), (int64_t) w_down->nb[2]};
     mul_mat_dq_moe_switch(w_down->type, (const char *) w_down->data, h_f16.get(), (float *) down->data, n_ff, w_down->ne[1], ntj,
         w_down->nb[1], down->nb[1]/sizeof(float), args_down, stream);
 }
 
-void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, const ggml_tensor * down, ggml_tensor * dst) {
+void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, const ggml_tensor * down, ggml_tensor * dst, const ggml_tensor * res) {
     if (down->op == GGML_OP_MUL_MAT_ID) {
-        GGML_ASSERT(dst == down);
+        GGML_ASSERT(dst == down && res == nullptr);
         ggml_cuda_mul_mat_id_dq_glu(ctx, glu, dst);
         return;
     }
@@ -1297,6 +1573,7 @@ void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int64_t n_ff = w_gate->ne[1];
 
     cudaStream_t stream = ctx.stream();
+    mmdq_ctx = &ctx;
 
     auto & shared = ctx.mmdq_src1;
     const bool use_shared = shared.src1 == x && ctx.curr_stream_no == 0;
@@ -1319,14 +1596,19 @@ void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
         // Compile-time activation keeps the existing SwiGLU store loop unchanged.
         if (ggml_get_glu_op(glu) == GGML_GLU_OP_GEGLU) {
             mul_mat_dq_switch_type<2>(w_gate->type, (const char *) w_gate->data, input_f16, nullptr, ne10, n_ff, ne11,
-                w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr, 0});
+                w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr});
         } else {
             mul_mat_dq_switch_type<1>(w_gate->type, (const char *) w_gate->data, input_f16, nullptr, ne10, n_ff, ne11,
-                w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr, 0});
+                w_gate->nb[1], n_ff, stream, mmdq_epi_args{(const char *) w_up->data, h_f16.get(), nullptr});
         }
 
+        mmdq_epi_args epi = {};
+        if (res) {
+            epi.res            = (const float *) res->data;
+            epi.stride_col_res = res->nb[1]/sizeof(float);
+        }
         mul_mat_dq_switch_type<0>(w_down->type, (const char *) w_down->data, h_f16.get(), (float *) dst->data, n_ff, w_down->ne[1], ne11,
-            w_down->nb[1], dst->nb[1]/sizeof(float), stream);
+            w_down->nb[1], dst->nb[1]/sizeof(float), stream, epi);
     }
 
     // Free h_f16 before releasing shared.buf so VMM pool deallocations stay strictly LIFO.

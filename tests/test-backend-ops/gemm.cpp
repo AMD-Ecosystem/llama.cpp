@@ -1157,10 +1157,10 @@ struct test_rms_norm_mmq : public test_case {
 struct test_mmdq_mat : public test_case {
     const ggml_type type;
     const int64_t k, m, n;
-    const bool bias, share, force_f32;
-    test_mmdq_mat(ggml_type type, int64_t k, int64_t m, int64_t n, bool bias = false, bool share = false, bool force_f32 = false)
-        : type(type), k(k), m(m), n(n), bias(bias), share(share), force_f32(force_f32) {}
-    std::string vars() override { return VARS_TO_STR7(type, k, m, n, bias, share, force_f32); }
+    const bool bias, share, force_f32, res;
+    test_mmdq_mat(ggml_type type, int64_t k, int64_t m, int64_t n, bool bias = false, bool share = false, bool force_f32 = false, bool res = false)
+        : type(type), k(k), m(m), n(n), bias(bias), share(share), force_f32(force_f32), res(res) {}
+    std::string vars() override { return VARS_TO_STR8(type, k, m, n, bias, share, force_f32, res); }
     std::string op_desc(ggml_tensor *) override { return "MMDQ_MAT"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
@@ -1172,6 +1172,7 @@ struct test_mmdq_mat : public test_case {
             ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
             if (force_f32) { ggml_prec_set_acc(mm, GGML_PREC_F32); }
             ggml_tensor * y = bias ? ggml_add(ctx, mm, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m)) : mm;
+            if (res) { y = ggml_add(ctx, y, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n)); }
             out = out ? ggml_add(ctx, out, y) : y;
         }
         return out;
@@ -1450,7 +1451,17 @@ static void add_rdna35_mmq_cases(std::vector<std::unique_ptr<test_case>> & test_
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // gfx11 fork cases
-    // The input exceeds 8 MiB with grid=(9,2) under MMDQ cfg 0 so SWIZZLE=2 exercises 2D remapping and a partial final token-tile group.
+    // Dense MMDQ workers: several rounds of whole tiles, tiles split along K over 2 to 40 workers, partial token and row tiles, more token tiles than one group.
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int64_t m : {64, 256, 2000}) {
+            for (int64_t n : {65, 128, 300, 1024}) {
+                test_cases.emplace_back(new test_mmdq_mat(type, 2048, m, n));
+            }
+        }
+        test_cases.emplace_back(new test_mmdq_mat(type, 1024, 5504, 1000));
+        test_cases.emplace_back(new test_mmdq_mat(type, 2048, 2048, 300, false, false, false, true));
+        test_cases.emplace_back(new test_mmdq_mat(type, 2048, 256, 300, true, false, false, true));
+    }
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q4_K, 4352, 256, 1025));
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (int64_t n : {65, 128, 258}) {
