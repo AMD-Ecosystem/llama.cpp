@@ -1761,16 +1761,40 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     common_moe_cache_fit(params);
 
     // not given by the user, a preset or the MoE cache
+    const int32_t n_ubatch_base = params.n_ubatch;
     static const int32_t n_ubatch_default = common_params().n_ubatch;
     if (!params.moe_cache_fit_keep.n_ubatch && params.n_ubatch == n_ubatch_default && params.n_gpu_layers != 0) {
-        const bool moe = common_get_gguf_info(params.model.path).n_expert > 0;
-        params.n_ubatch = common_preferred_n_ubatch(params.devices, moe, params.n_ubatch);
+        params.n_ubatch = common_preferred_n_ubatch(params.devices, common_get_gguf_info(params.model.path).n_expert > 0, params.n_ubatch);
     }
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    common_fit_apply(params, mparams, cparams);
+    {
+        const auto tensor_split = std::vector<float>(std::begin(params.tensor_split), std::end(params.tensor_split));
+        const auto overrides    = params.tensor_buft_overrides;
+        const auto n_gpu_layers = mparams.n_gpu_layers;
+        // 0: the fit takes all of the context that the model was trained with if there is enough memory
+        const uint64_t n_ctx    = cparams.n_ctx > 0 ? cparams.n_ctx :
+            (uint64_t) common_get_gguf_info(params.model.path).n_ctx_train * (cparams.kv_unified ? 1 : cparams.n_seq_max);
+
+        common_fit_apply(params, mparams, cparams);
+
+        // the compute buffers grow with the ubatch: do not pay for a preferred size with a smaller context or with layers on the CPU
+        const bool is_changed = (cparams.n_ctx != 0 && cparams.n_ctx < n_ctx) || mparams.n_gpu_layers != n_gpu_layers ||
+            !std::equal(tensor_split.begin(), tensor_split.end(), params.tensor_split) ||
+            !std::equal(overrides.begin(), overrides.end(), params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(),
+                [](const auto & a, const auto & b) { return a.pattern == b.pattern && a.buft == b.buft; });
+        if (is_changed && params.n_ubatch != n_ubatch_base) {
+            LOG_INF("%s: ubatch size %d needs memory for the context or the model, using %d\n", __func__, params.n_ubatch, n_ubatch_base);
+            params.n_ubatch = n_ubatch_base;
+            std::copy(tensor_split.begin(), tensor_split.end(), params.tensor_split);
+            std::copy(overrides.begin(), overrides.end(), params.tensor_buft_overrides.begin()); // in place, mparams points to it
+            mparams = common_model_params_to_llama(params);
+            cparams = common_context_params_to_llama(params);
+            common_fit_apply(params, mparams, cparams);
+        }
+    }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
