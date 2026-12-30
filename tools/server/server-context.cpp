@@ -5636,8 +5636,11 @@ private:
                 if (slot.ckpt_kept) {
                     // the only position of a recurrent state is its last one
                     create_checkpoint(slot, n_ckpt_last, pos_max, pos_max, LLAMA_STATE_SEQ_FLAGS_KEPT);
-                } else if (pos_min >= 0) {
-                    create_checkpoint(slot, n_ckpt_last, pos_min, pos_max);
+                } else if (pos_min >= 0 && pos_min <= std::max(0, pos_max - n_swa + 1)) {
+                    create_checkpoint(slot, n_ckpt_last, pos_min, pos_max, LLAMA_STATE_SEQ_FLAGS_WITHOUT_LAST(n_ckpt_last));
+                } else {
+                    // a later ubatch with tokens of other slots has taken cells that the token at pos_max attends to
+                    SLT_DBG(slot, "no context checkpoint, the window before pos %d is not complete (pos_min = %d)\n", pos_max, pos_min);
                 }
             }
 

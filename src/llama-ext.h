@@ -218,6 +218,10 @@ LLAMA_API bool llama_supports_attn_pos_max(const struct llama_context * ctx);
 LLAMA_API bool llama_batch_ext_set_keep_state(struct llama_batch_ext * batch, int32_t idx);
 LLAMA_API bool llama_supports_keep_state(const struct llama_context * ctx);
 
+// State of a sequence that is continued without its last n tokens, for llama_state_seq_get_size_ext() and llama_state_seq_get_data_ext(): the cells of a
+// sliding window that the token before them still attends to are saved too. The caller removes the n tokens after the state is loaded.
+#define LLAMA_STATE_SEQ_FLAGS_WITHOUT_LAST(n) ((llama_state_seq_flags) (n) << 8)
+
 // Leave the embeddings of a batch on their device: entries added with llama_batch_ext_add_embd_src() are rows of src, a contiguous F32 matrix with
 // rows of the model's input width. Decode queues the copies behind the work already queued on backend, so src can still be in the making.
 // All embeddings of the batch must come from src. Its data must not be overwritten before these copies are done.

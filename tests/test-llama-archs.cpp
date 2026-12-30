@@ -1293,6 +1293,69 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// the state of a sliding window that is saved after a prompt and restored without its last tokens, as for the context checkpoints of the server
+// the end of the prompt must then be evaluated as in a new context
+static double check_swa_state_without_last(llama_model * model, const size_t seed) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_ubatch = 64;
+    const uint32_t n_last   = 4;
+    // with a chunked window of the same size the last token is the first one of a new chunk
+    const uint32_t n_prompt = llama_model_n_swa(model) + n_ubatch/2 + 1 - (llama_model_n_swa(model) + n_ubatch/2) % llama_model_n_swa(model);
+    const uint32_t n_answer = n_ubatch;
+    const uint32_t pos_eval = n_prompt - n_last - 1;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = n_prompt + n_answer;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = n_ubatch;
+    ctx_params.n_batch         = n_prompt;
+
+    std::vector<llama_token> tokens = get_tokens(n_prompt + n_answer, n_vocab, seed);
+
+    auto decode = [&](llama_context * lctx, const uint32_t begin, const uint32_t end, const bool output) {
+        common_batch batch(lctx);
+        for (uint32_t pos = begin; pos < end; pos++) {
+            batch.add(tokens[pos], pos, 0, output);
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        std::vector<float> res;
+        for (uint32_t i = 0; output && i < end - begin; i++) {
+            const float * logits = llama_get_logits_ith(lctx, i);
+            res.insert(res.end(), logits, logits + n_vocab);
+        }
+        return res;
+    };
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    llama_context_ptr lctx_ref(llama_init_from_model(model, ctx_params));
+    if (!lctx || !lctx_ref) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    decode(lctx.get(), 0, n_prompt, false);
+
+    const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    std::vector<uint8_t> state(llama_state_seq_get_size_ext(lctx.get(), 0, flags | LLAMA_STATE_SEQ_FLAGS_WITHOUT_LAST(n_last)));
+    if (llama_state_seq_get_data_ext(lctx.get(), state.data(), state.size(), 0, flags | LLAMA_STATE_SEQ_FLAGS_WITHOUT_LAST(n_last)) != state.size()) {
+        throw std::runtime_error("failed to save the state");
+    }
+
+    decode(lctx.get(), n_prompt, n_prompt + n_answer, false);
+
+    if (llama_state_seq_set_data_ext(lctx.get(), state.data(), state.size(), 0, flags) != state.size() ||
+            !llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos_eval, -1)) {
+        throw std::runtime_error("failed to restore the state");
+    }
+
+    tokens[n_prompt - 1] = (tokens[n_prompt - 1] + 1) % n_vocab;
+
+    decode(lctx_ref.get(), 0, pos_eval, false);
+    return nmse(decode(lctx_ref.get(), pos_eval, n_prompt, true), decode(lctx.get(), pos_eval, n_prompt, true));
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1759,6 +1822,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 status_nmse = "\033[1;31mFAIL\033[0m (toggle)";
                             }
                             test_ok = false;
+                        }
+
+                        if (!encode && llama_model_n_swa(model_and_ctx_dev.first.get()) > 0 && llama_get_memory(lctx_dev) != nullptr &&
+                                !llama_model_is_recurrent(model_and_ctx_dev.first.get()) && !llama_model_is_hybrid(model_and_ctx_dev.first.get()) &&
+                                dc.split_mode != LLAMA_SPLIT_MODE_TENSOR && dc.moe_cache_size == 0) {
+                            const double nmse_swa = check_swa_state_without_last(model_and_ctx_dev.first.get(), seed);
+                            if (!(nmse_swa <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (swa state)";
+                                }
+                                test_ok = false;
+                            }
                         }
 
                         // the k-pool layout is updated in place when drafts are rejected

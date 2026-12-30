@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-ext.h"
 
 #include <algorithm>
 #include <cassert>
@@ -2412,6 +2413,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    const llama_pos n_last = flags/LLAMA_STATE_SEQ_FLAGS_WITHOUT_LAST(1);
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };
 
@@ -2431,7 +2434,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                const llama_pos pos_last  = std::max(0, cells.seq_pos_max(seq_id) - n_last);
+                const bool      is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), pos_last);
 
                 add_cell = !is_masked;
             }
