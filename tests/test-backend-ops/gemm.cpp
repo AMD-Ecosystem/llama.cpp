@@ -1665,6 +1665,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mmdq_mat(type, 2048, 2000, n));
         }
     }
+    // Q6_K uses the kernel from 32 tokens, with less than one token tile
+    for (int64_t n : {33, 47, 60, 63}) {
+        test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q6_K, 10240, 2560, n));
+        test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q6_K, 2560, 1024, n));
+        test_cases.emplace_back(new test_mmdq_set_rows(GGML_TYPE_Q6_K, 2560, 1024, n, false));
+    }
     // Q8_0 with few rows
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q8_0, 2048, 512, 96));
     test_cases.emplace_back(new test_mmdq_mat(GGML_TYPE_Q8_0, 2048, 512, 412));
