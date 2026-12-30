@@ -1,4 +1,5 @@
 #include "fattn-vision.cuh"
+#include "fattn-prefill.cuh"
 
 #if defined(GGML_USE_HIP) && defined(RDNA3)
 #define FATTN_VISION_DEVICE
@@ -454,6 +455,11 @@ void ggml_cuda_flash_attn_ext_prefill_prepare(ggml_backend_cuda_context & ctx, c
             continue;
         }
         const ggml_tensor * mask = node->src[3];
+        if (ggml_cuda_flash_attn_ext_rows_supported(cc, node)) {
+            // the class buffer is also reused for masks that are computed in the graph: a tensor keeps its value until its last user
+            size = std::max(size, ggml_cuda_flash_attn_ext_rows_cls_size(node));
+            continue;
+        }
         if (!mask || mask->op != GGML_OP_NONE || mask->view_src) {
             continue;
         }
@@ -484,7 +490,8 @@ void ggml_cuda_flash_attn_ext_prefill_prepare(ggml_backend_cuda_context & ctx, c
     }
     // Reserve before any node scratch so this allocation is released last.
     if (size) {
-        cache.buf = std::make_unique<ggml_cuda_pool_alloc<uint8_t>>(ctx.pool(), size);
+        cache.buf  = std::make_unique<ggml_cuda_pool_alloc<uint8_t>>(ctx.pool(), size);
+        cache.size = size;
     }
 #endif
 }
@@ -591,5 +598,21 @@ void ggml_cuda_flash_attn_ext_vision(ggml_backend_cuda_context & ctx, ggml_tenso
 }
 
 void ggml_cuda_flash_attn_ext_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_flash_attn_ext_rows_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+        const ggml_tensor * mask = dst->src[3];
+        auto & cache = ctx.fattn_cls;
+        int64_t key[7];
+        ggml_cuda_flash_attn_ext_rows_key(dst, key);
+        const bool cached = ctx.curr_stream_no == 0 && cache.buf && cache.size >= ggml_cuda_flash_attn_ext_rows_cls_size(dst);
+        const bool valid  = cached && cache.mask == mask && memcmp(cache.key, key, sizeof(key)) == 0;
+        ggml_cuda_pool_alloc<uint8_t> local(ctx.pool());
+        uint8_t * cls = cached ? cache.buf->get() : local.alloc(ggml_cuda_flash_attn_ext_rows_cls_size(dst));
+        ggml_cuda_flash_attn_ext_rows(dst, cls, !valid, ctx.stream());
+        if (cached) {
+            cache.mask = mask;
+            memcpy(cache.key, key, sizeof(key));
+        }
+        return;
+    }
     fattn_vision_launch(ctx, dst, true);
 }

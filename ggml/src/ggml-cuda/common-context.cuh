@@ -252,6 +252,7 @@ struct ggml_backend_cuda_context {
         int64_t key[7] = {};
         std::vector<const ggml_tensor *> inputs;
         std::unique_ptr<ggml_cuda_pool_alloc<uint8_t>> buf;
+        size_t size = 0;
     } fattn_cls;
 
     // dedicated buffer for the branches of overlapped concurrent regions (attention QKV, MoE shared
@@ -307,6 +308,9 @@ struct ggml_backend_cuda_context {
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+
+    // ready flags of the dense mmdq workers, see mul_mat_dq
+    uint32_t * mmdq_flags[GGML_CUDA_MAX_STREAMS] = {};
 
     // GGML_CUDA_MMDQ_SHARE_SRC1 (default on on RDNA3.5): f16 copy of one src1 shared by the next mmdq matmuls that read it (attention Q/K/V)
     // Declared after pools so buf is destroyed before its owning pool on teardown.
