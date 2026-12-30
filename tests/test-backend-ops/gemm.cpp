@@ -1023,6 +1023,41 @@ struct test_mul_mat_bias : public test_mul_mat {
     }
 };
 
+// The result of a norm (+ weight) or of an attention is only read by quantized matmuls, which can take it as F16
+struct test_mmdq_src1_direct : public test_case {
+    const ggml_type type;
+    const int64_t k, n;
+    const int n_mm;             // number of matmuls
+    const bool attn;            // attention instead of norm
+    const int extra_consumer;   // 1: another reader after the matmuls, 2: before them
+    test_mmdq_src1_direct(ggml_type type, int64_t k, int64_t n, int n_mm, bool attn, int extra_consumer = 0)
+        : type(type), k(k), n(n), n_mm(n_mm), attn(attn), extra_consumer(extra_consumer) {}
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "MMDQ_SRC1_DIRECT"; }
+    std::string vars() override { return VARS_TO_STR6(type, k, n, n_mm, attn, extra_consumer); }
+    double max_nmse_err() override { return 5e-4; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x;
+        if (attn) {
+            const int64_t d = 128, nh = k/d, nkv = 256;
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n, nh, 1);
+            ggml_tensor * kv = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d, nkv, nh, 1);
+            ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkv, n, 1, 1);
+            x = ggml_flash_attn_ext(ctx, q, kv, ggml_dup_tensor(ctx, kv), mask, 1.0f/sqrtf(d), 0.0f, 0.0f);
+            ggml_prec_set_acc(x, GGML_PREC_F32);
+            x = ggml_reshape_2d(ctx, x, k, n);
+        } else {
+            x = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n), 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k));
+        }
+        ggml_tensor * out = extra_consumer == 2 ? ggml_sum(ctx, x) : nullptr;
+        for (int i = 0; i < n_mm; ++i) {
+            ggml_tensor * mm = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, k, 1024), x);
+            out = out ? ggml_add(ctx, mm, out) : mm;
+        }
+        return extra_consumer == 1 ? ggml_add(ctx, out, ggml_sum(ctx, x)) : out;
+    }
+};
+
 struct test_16bit_ffn_bias : public test_case {
     const ggml_type type;
     const bool mixed_weights;
@@ -1482,6 +1517,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (bool glu : {false, true}) {
             test_cases.emplace_back(new test_mmv_overlap(type, 4096, glu));
             test_cases.emplace_back(new test_mmv_overlap(type, 8192, glu));
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0 }) {
+        for (int64_t k : {2560, 4096}) { // 4096: padded rows
+            for (bool attn : {false, true}) {
+                for (int extra : {0, 1, 2}) {
+                    test_cases.emplace_back(new test_mmdq_src1_direct(type, k, 256, attn ? 1 : 3, attn, extra));
+                }
+            }
         }
     }
     // gfx11 fork cases

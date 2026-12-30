@@ -601,7 +601,7 @@ void ggml_cuda_flash_attn_ext_vision(ggml_backend_cuda_context & ctx, ggml_tenso
     fattn_vision_launch(ctx, dst, false);
 }
 
-void ggml_cuda_flash_attn_ext_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_flash_attn_ext_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst, half * dst16, const int64_t stride16) {
     if (ggml_cuda_flash_attn_ext_rows_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
         const ggml_tensor * mask = dst->src[3];
         auto & cache = ctx.fattn_cls;
@@ -611,12 +611,13 @@ void ggml_cuda_flash_attn_ext_prefill(ggml_backend_cuda_context & ctx, ggml_tens
         const bool valid  = cached && cache.mask == mask && memcmp(cache.key, key, sizeof(key)) == 0;
         ggml_cuda_pool_alloc<uint8_t> local(ctx.pool());
         uint8_t * cls = cached ? cache.buf->get() : local.alloc(ggml_cuda_flash_attn_ext_rows_cls_size(dst));
-        ggml_cuda_flash_attn_ext_rows(dst, cls, !valid, ctx.stream());
+        ggml_cuda_flash_attn_ext_rows(dst, cls, !valid, ctx.stream(), dst16, stride16);
         if (cached) {
             cache.mask = mask;
             memcpy(cache.key, key, sizeof(key));
         }
         return;
     }
+    GGML_ASSERT(dst16 == nullptr);
     fattn_vision_launch(ctx, dst, true);
 }

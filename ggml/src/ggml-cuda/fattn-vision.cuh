@@ -10,7 +10,8 @@ void ggml_cuda_flash_attn_ext_vision(ggml_backend_cuda_context & ctx, ggml_tenso
 // RDNA3.5 WMMA flash attention with f16 mask and GQA for LLM prefill (D 64/128/256); default on (GGML_CUDA_FATTN_PREFILL=0 to disable)
 bool ggml_cuda_flash_attn_ext_prefill_supported(int cc, const ggml_tensor * dst);
 
-void ggml_cuda_flash_attn_ext_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// dst16, stride16: see ggml_cuda_flash_attn_ext_rows, which must support dst
+void ggml_cuda_flash_attn_ext_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst, half * dst16 = nullptr, int64_t stride16 = 0);
 
 
 void ggml_cuda_flash_attn_ext_prefill_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);

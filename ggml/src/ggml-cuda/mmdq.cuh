@@ -17,6 +17,7 @@
 //   GGML_CUDA_MMDQ_CFG        0-3 = force one tile shape for dense MMDQ (default: picked by shape)
 //   GGML_CUDA_MMDQ_F32, GGML_CUDA_MMDQ_IQ4  default 1 (0 = keep F32 / IQ4_XS and IQ4_NL weights on the other paths)
 //   GGML_CUDA_MMDQ_SHARE_SRC1 default 1 (0 = disable reusing one f16 src1 conversion across nearby dense MMDQ matmuls)
+//   GGML_CUDA_MMDQ_DIRECT_SRC1 default 1 (0 = norms and attention always write F32, also when only dense MMDQ matmuls read it)
 //   GGML_CUDA_MMDQ_SWIZZLE    token tiles per group of the dense tile order (default 4)
 //   GGML_CUDA_MMDQ_MOE        default 1 (0 = disable MUL_MAT_ID streaming kernel for Q4_K/Q5_K/Q6_K/Q5_1, independent of GGML_CUDA_MMDQ)
 //   GGML_CUDA_MMDQ_MOE_MIN_BATCH minimum number of tokens for it, default 16; used only with >= 16 tokens per expert on average,
@@ -57,6 +58,10 @@ void ggml_cuda_mul_mat_dq_glu(ggml_backend_cuda_context & ctx, const ggml_tensor
 
 // GGML_CUDA_MMDQ_SHARE_SRC1 (default on on RDNA3.5, 0 to disable): if node i of cgraph is an mmdq matmul and later mmdq matmuls read the same src1, convert src1 to f16 once for all of them
 void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int max_j = -1);
+
+// If node idx is only read by dense mmdq matmuls (directly or through one reshape), which convert it to f16: returns the shared f16 rows for them, *stride values apart.
+// The caller writes these rows instead of the node. nullptr if there is any other reader. GGML_CUDA_MMDQ_DIRECT_SRC1=0 disables it. max_j: as above
+half * ggml_cuda_mmdq_src1_direct(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int idx, int max_j, int64_t * stride);
 
 // drop the shared f16 src1 (end of the graph)
 void ggml_cuda_mmdq_src1_release(ggml_backend_cuda_context & ctx);

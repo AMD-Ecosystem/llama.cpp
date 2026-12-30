@@ -88,6 +88,8 @@ struct fr_args {
     const char * K;
     const char * V;
     float      * dst;
+    half       * dst16;    // if set: f16 output, stride16 values per query
+    int64_t      stride16;
     int nq, nkv, nqh, nkvh, gqa;
     int head_group;   // KV heads whose blocks are interleaved in the grid
     float scale;
@@ -512,12 +514,26 @@ flash_attn_ext_rows(const fr_args a) {
 
     if (row0 + rwave*16 + lr < nrows) {
         const float inv = rsum == 0.0f ? 0.0f : 1.0f/rsum;
-        float * o = a.dst + (((int64_t) b*a.nq + rtok)*a.nqh + rhead)*D + part*PD;
+        const int64_t q = (int64_t) b*a.nq + rtok;
+        if (a.dst16) {
+            _Float16 * o = (_Float16 *) a.dst16 + q*a.stride16 + rhead*D + part*PD;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
+            for (int e = 0; e < 8; ++e) {
 #pragma unroll
-            for (int j = 0; j < NC; ++j) {
-                o[NC*(2*e + hl) + j] = acc[j][e]*inv;
+                for (int j = 0; j < NC; ++j) {
+                    float v = acc[j][e]*inv;
+                    asm volatile("" : "+v"(v)); // round to f32 first, as when the output is converted later
+                    o[NC*(2*e + hl) + j] = (_Float16) v;
+                }
+            }
+        } else {
+            float * o = a.dst + (q*a.nqh + rhead)*D + part*PD;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    o[NC*(2*e + hl) + j] = acc[j][e]*inv;
+                }
             }
         }
     }
@@ -558,7 +574,7 @@ void ggml_cuda_flash_attn_ext_rows_key(const ggml_tensor * dst, int64_t key[7]) 
     key[6] = m->nb[3];
 }
 
-void ggml_cuda_flash_attn_ext_rows(ggml_tensor * dst, uint8_t * cls, const bool classify, cudaStream_t stream) {
+void ggml_cuda_flash_attn_ext_rows(ggml_tensor * dst, uint8_t * cls, const bool classify, cudaStream_t stream, half * dst16, const int64_t stride16) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -568,6 +584,7 @@ void ggml_cuda_flash_attn_ext_rows(ggml_tensor * dst, uint8_t * cls, const bool 
 
     fr_args a;
     a.Q = (const char *) Q->data; a.K = (const char *) K->data; a.V = (const char *) V->data; a.dst = (float *) dst->data;
+    a.dst16 = dst16; a.stride16 = stride16;
     a.nq = Q->ne[1]; a.nkv = K->ne[1]; a.nqh = Q->ne[2]; a.nkvh = K->ne[2]; a.gqa = a.nqh/a.nkvh;
     a.head_group = 1;
     for (int g = 8; g > 1; --g) {

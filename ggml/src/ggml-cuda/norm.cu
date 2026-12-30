@@ -166,7 +166,8 @@ static __global__ void rms_norm_f32(const T *     x,
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
                                     const float   scale_out            = 1.0f,
-                                    const rms_norm_convert_dst<T_convert> convert = {}) {
+                                    const rms_norm_convert_dst<T_convert> convert = {},
+                                    const int64_t dst_stride_row       = 0) {
     constexpr bool do_convert = !std::is_void_v<T_convert>;
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
@@ -186,7 +187,8 @@ static __global__ void rms_norm_f32(const T *     x,
     for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
             const T * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
-            dst_t   * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
+            const int64_t dst_row = (sample*nchannels + channel)*nrows + row;
+            dst_t   * dstc = dst + dst_row*(std::is_same_v<dst_t, T> ? ncols : dst_stride_row);
 
             [[maybe_unused]] const float * mulc = nullptr;
             if constexpr (do_multiply) {
@@ -589,7 +591,7 @@ static void group_norm_f32_cuda(
             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
             add, add_stride_row, add_stride_channel, add_stride_sample, \
-            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert); \
+            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert, dst_stride_row); \
     } while (0)
 
 // returns false (and launches nothing) only with T_convert when the row does not take the vec path
@@ -602,7 +604,7 @@ static bool rms_norm_f32_dispatch(
         const uint3    mul_ncols_packed, const uint3 mul_nrows_packed, const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
         const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
         const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
-        cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {}) {
+        cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {}, int64_t dst_stride_row = 0) {
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
 
@@ -610,7 +612,11 @@ static bool rms_norm_f32_dispatch(
     const float * mul = mul_t ? (const float *) mul_t->data : nullptr;
     const T_add * add = add_t ? (const T_add *) add_t->data : nullptr;
 
-    // dst is written at row * ncols, i.e. always at a multiple of ncols, so only its base needs checking here
+    if (dst_stride_row == 0) {
+        dst_stride_row = ncols;
+    }
+
+    // dst is written at row * ncols (or at a stride that is a multiple of 4), so only its base needs checking here
     bool vec = ncols % 4 == 0 && ncols > 0 && ((uintptr_t) dst % (4*sizeof(dst_t))) == 0;
     vec = vec && ggml_cuda_is_aligned(x_t, 4*sizeof(T));
     if constexpr (do_multiply) {
@@ -672,18 +678,18 @@ static bool rms_norm_f32_dispatch(
 #undef RMS_NORM_LAUNCH
 
 template <typename T>
-void ggml_cuda_rms_norm_mul_to_16bit(const ggml_tensor * x, const ggml_tensor * weight, T * dst, float eps, cudaStream_t stream) {
+void ggml_cuda_rms_norm_mul_to_16bit(const ggml_tensor * x, const ggml_tensor * weight, T * dst, float eps, cudaStream_t stream, int64_t stride) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     const uint3 one = init_fastdiv_values(1);
     const uint3 zero = make_uint3(0, 0, 0);
     rms_norm_f32_dispatch<true, false, false, float, void, T, float>(
         dim3(x->ne[1]), x, dst, x->ne[0], 1, 1, x->nb[1]/sizeof(float), 0, 0, eps,
         weight, 0, 0, 0, init_fastdiv_values(x->ne[0]), one, one, one,
-        nullptr, 0, 0, 0, zero, zero, zero, zero, stream);
+        nullptr, 0, 0, 0, zero, zero, zero, zero, stream, 1.0f, {}, stride);
 }
 
-template void ggml_cuda_rms_norm_mul_to_16bit<half>(const ggml_tensor *, const ggml_tensor *, half *, float, cudaStream_t);
-template void ggml_cuda_rms_norm_mul_to_16bit<nv_bfloat16>(const ggml_tensor *, const ggml_tensor *, nv_bfloat16 *, float, cudaStream_t);
+template void ggml_cuda_rms_norm_mul_to_16bit<half>(const ggml_tensor *, const ggml_tensor *, half *, float, cudaStream_t, int64_t);
+template void ggml_cuda_rms_norm_mul_to_16bit<nv_bfloat16>(const ggml_tensor *, const ggml_tensor *, nv_bfloat16 *, float, cudaStream_t, int64_t);
 
 template <bool do_scale = false, typename T>
 static void rms_norm_f32_cuda(

@@ -2650,6 +2650,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // the output projection reads the attention result as f16
+    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->ne[3] == 1 && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+            cgraph->nodes[i + 1]->ne[0] == node->ne[0]*node->ne[1] && cgraph->nodes[i + 1]->ne[1] == node->ne[2] &&
+            ggml_cuda_flash_attn_ext_can_write_f16(cuda_ctx->device, node)) {
+        int64_t stride = 0;
+        if (half * rows = ggml_cuda_mmdq_src1_direct(*cuda_ctx, cgraph, i, ggml_cuda_mmdq_share_limit(*cuda_ctx, cgraph, i), &stride)) {
+            ggml_cuda_flash_attn_ext_f16(*cuda_ctx, node, rows, stride);
+            return 1;
+        }
+    }
+
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
@@ -3341,6 +3352,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        const ggml_tensor * x      = node->src[0];
+        const ggml_tensor * mul    = cgraph->nodes[i + 1];
+        const ggml_tensor * weight = mul->src[mul->src[0] == node ? 1 : 0];
+        if (x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && x->nb[0] == sizeof(float) && ggml_are_same_shape(x, mul) &&
+                weight->type == GGML_TYPE_F32 && weight->ne[0] == x->ne[0] && ggml_nelements(weight) == x->ne[0]) {
+            int64_t stride = 0;
+            if (half * rows = ggml_cuda_mmdq_src1_direct(*cuda_ctx, cgraph, i + 1, ggml_cuda_mmdq_share_limit(*cuda_ctx, cgraph, i), &stride)) {
+                ggml_cuda_rms_norm_mul_to_16bit(x, weight, rows, ggml_get_op_params_f32(node, 0), cuda_ctx->stream(), stride);
+                return 1;
+            }
+        }
         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }

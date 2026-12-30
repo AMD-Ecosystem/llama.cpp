@@ -1632,6 +1632,9 @@ void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tens
 }
 
 void ggml_cuda_mmdq_src1_release(ggml_backend_cuda_context & ctx) {
+    // a reader that did not use the shared rows has read a tensor that was never written
+    GGML_ASSERT(!ctx.mmdq_src1.direct || ctx.mmdq_src1.remaining <= 0);
+    ctx.mmdq_src1.direct    = false;
     ctx.mmdq_src1.buf.reset();
     ctx.mmdq_src1.src1      = nullptr;
     ctx.mmdq_src1.remaining = 0;
@@ -1674,6 +1677,72 @@ void ggml_cuda_mmdq_src1_share(ggml_backend_cuda_context & ctx, const ggml_cgrap
         ctx.mmdq_src1.remaining = n + 1;
         ctx.mmdq_src1.last_idx  = last_idx;
     }
+}
+
+half * ggml_cuda_mmdq_src1_direct(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int idx, const int max_j, int64_t * stride) {
+    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_DIRECT_SRC1", true);
+    const ggml_tensor * x = cgraph->nodes[idx];
+    auto usable = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_is_contiguous(t);
+    };
+    if (!enabled || ctx.mmdq_src1.src1 != nullptr || ctx.curr_stream_no != 0 || x->view_src != nullptr || !usable(x)) {
+        return nullptr;
+    }
+    const int cc    = ggml_cuda_info().devices[ctx.device].cc;
+    const int end_j = std::min({cgraph->n_nodes, idx + 33, max_j});
+    auto reads = [](const ggml_tensor * node, const ggml_tensor * t) {
+        return std::find(node->src, node->src + GGML_MAX_SRC, t) != node->src + GGML_MAX_SRC;
+    };
+
+    int n_uses = ggml_node_get_use_count(cgraph, idx);
+    int start  = idx + 1;
+    if (n_uses == 1 && start < end_j && cgraph->nodes[start]->op == GGML_OP_RESHAPE && cgraph->nodes[start]->src[0] == x) {
+        x      = cgraph->nodes[start];
+        n_uses = ggml_node_get_use_count(cgraph, start);
+        start++;
+        if (!usable(x)) {
+            return nullptr;
+        }
+    }
+
+    int n = 0;
+    int last_idx = -1;
+    for (int j = start; j < end_j && n < n_uses; ++j) {
+        const ggml_tensor * mm = cgraph->nodes[j];
+        if (!reads(mm, x)) {
+            continue;
+        }
+        if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != x || mm->src[0] == x || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                !ggml_is_quantized(mm->src[0]->type) || ggml_get_src_scale(mm, 0) || !ggml_cuda_should_use_mmdq(mm->src[0], x, mm, cc)) {
+            return nullptr;
+        }
+        // gate and up of a GLU: only if the GLU is fused by mmdq, other fusions read x
+        for (int k = j + 1; k < cgraph->n_nodes && k <= j + 2; ++k) {
+            const ggml_tensor * glu = cgraph->nodes[k];
+            if (glu->op != GGML_OP_GLU || !reads(glu, mm)) {
+                continue;
+            }
+            const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT };
+            const int down = k + 1;
+            if (down >= cgraph->n_nodes || ggml_get_src_scale(cgraph->nodes[down], 0) || !ggml_cuda_should_use_mmdq_glu(glu, cgraph->nodes[down], cc) ||
+                    !ggml_can_fuse_subgraph(cgraph, k - 2, 4, ops, &down, 1)) {
+                return nullptr;
+            }
+        }
+        n++;
+        last_idx = j;
+    }
+    if (n == 0 || n != n_uses) {
+        return nullptr;
+    }
+
+    *stride = mmdq_src1_stride(ctx, x);
+    ctx.mmdq_src1.src1      = x;
+    ctx.mmdq_src1.remaining = n;
+    ctx.mmdq_src1.last_idx  = last_idx;
+    ctx.mmdq_src1.direct    = true;
+    ctx.mmdq_src1.buf       = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), *stride*x->ne[1]);
+    return ctx.mmdq_src1.buf->get();
 }
 
 bool ggml_cuda_should_use_mmdq_glu(const ggml_tensor * glu, const ggml_tensor * down, int cc) {

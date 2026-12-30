@@ -318,6 +318,7 @@ struct ggml_backend_cuda_context {
         const ggml_tensor * src1 = nullptr;
         int remaining = 0;
         int last_idx  = -1;
+        bool direct   = false; // the producer of src1 wrote buf, src1 itself was not written
         std::unique_ptr<ggml_cuda_pool_alloc<half>> buf;
     } mmdq_src1;
 
