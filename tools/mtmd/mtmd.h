@@ -385,6 +385,10 @@ MTMD_API int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk
 // returns 1 on generic error
 MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
+// the encoder output of the whole batch if it is on a device, the first row of chunk is written to row. NULL if the output is in host memory
+// the encoder can still be running: only use the tensor in work that is queued on backend
+// valid until the next encode of the context (any batch) or until the batch is freed
+MTMD_API const struct ggml_tensor * mtmd_batch_get_output_tensor(mtmd_batch * batch, const mtmd_input_chunk * chunk, ggml_backend_t * backend, int32_t * row);
 
 
 // Set callback for all future logging events.

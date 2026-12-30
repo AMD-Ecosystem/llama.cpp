@@ -203,6 +203,12 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
+// Leave the embeddings of a batch on their device: entries added with llama_batch_ext_add_embd_src() are rows of src, a contiguous F32 matrix with
+// rows of the model's input width. Decode queues the copies behind the work already queued on backend, so src can still be in the making.
+// All embeddings of the batch must come from src. Its data must not be overwritten before these copies are done.
+LLAMA_API bool    llama_batch_ext_set_embd_src(struct llama_batch_ext * batch, const struct ggml_tensor * src, ggml_backend_t backend);
+LLAMA_API int32_t llama_batch_ext_add_embd_src(struct llama_batch_ext * batch, llama_seq_id seq_id, int32_t row);
+
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 

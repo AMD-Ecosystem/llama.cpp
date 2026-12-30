@@ -50,7 +50,7 @@ struct llama_ubatch {
 
     //                          // size                     | idx | val
     llama_token  *  token;      // [n_tokens]               | i   | id, token
-    float        *  embd;       // [n_embd, n_tokens]       | i   | embd
+    float        *  embd;       // [n_embd, n_tokens]       | i   | embd  (mixed ubatch: only the rows with type 1, in order)
     float        *  embd_state; // [n_embd_state, n_tokens] | i   | hidden state carried over from a previous stage (e.g. MTP)
     int32_t      *  embd_row;   // [n_tokens]               | i   | embd is this row of ctx_other's layer input device buffer
     llama_pos    *  pos;        // [n_tokens*n_pos]         | i   | pos
@@ -81,6 +81,11 @@ struct llama_ubatch {
         std::vector<int32_t>        span;
         std::vector<int32_t>        span_type;
         std::vector<int32_t>        attn_scope;
+
+        // the embeddings are these rows of a device tensor, see llama_batch_ext_set_embd_src(). embd is not NULL then, but must not be read
+        const ggml_tensor *         embd_src         = nullptr;
+        ggml_backend_t              embd_src_backend = nullptr;
+        std::vector<int32_t>        embd_src_rows;
 
         std::vector<llama_seq_id> seq_id_data;
     };
@@ -129,7 +134,7 @@ struct llama_batch_ext {
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
         bool         has_embd = false; // whether embd_off is set
-        size_t       embd_off = 0; // index offset in the embd array
+        size_t       embd_off = 0; // index offset in the embd array, with embd_src: its row
         bool         has_state = false; // whether state_off is set
         size_t       state_off = 0; // index offset in the state array
         int32_t      embd_row = -1; // row of ctx_other's layer input device buffer used as embd, -1 if none
@@ -142,6 +147,8 @@ struct llama_batch_ext {
     };
     std::vector<token> tokens;
     std::vector<float> embd;
+    const ggml_tensor * embd_src         = nullptr; // all embeddings of the batch are rows of this tensor, see llama_batch_ext_set_embd_src()
+    ggml_backend_t      embd_src_backend = nullptr;
     std::vector<float> state;
     std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
 
@@ -166,6 +173,8 @@ struct llama_batch_ext {
     bool add_seq(int32_t idx, llama_seq_id seq_id);
     bool set_token_id(int32_t idx, llama_token id);
     bool set_token_embd(int32_t idx, llama_embd embd_in);
+    bool set_embd_src(const ggml_tensor * src, ggml_backend_t backend);
+    bool set_token_embd_src(int32_t idx, int32_t row);
     bool set_token_state(int32_t idx, llama_embd state_in);
     bool set_token_embd_row(int32_t idx, int32_t row);
     bool set_token_state_row(int32_t idx, int32_t row);
@@ -251,6 +260,9 @@ private:
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext
     std::vector<int8_t>         is_embd_vec;  // mixed batch only (= 1 if embd, 0 if text token)
+    std::vector<int32_t>        embd_idx_vec; // row of each entry in batch.embd or embd_src, -1 if none, empty if batch.embd has a row per entry
+    const ggml_tensor *         embd_src         = nullptr; // see llama_batch_ext_set_embd_src()
+    ggml_backend_t              embd_src_backend = nullptr;
     std::vector<float>          state_vec;    // owned state embeddings built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        embd_row_vec; // owned embd rows built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        state_row_vec; // owned state rows built from llama_batch_ext, llama_batch has no slot for them

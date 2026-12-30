@@ -57,6 +57,11 @@ struct mtmd_backends {
     // shapes of the last allocated graph, see alloc_graph()
     uint64_t last_graph_sig = 0;
 
+    // a graph was launched without waiting for it, its output stays in the compute buffer
+    // alloc_graph() calls save_output (once) and waits before the buffer is used again
+    bool in_flight = false;
+    std::function<void()> save_output;
+
     // build a graph and allocate it in the buffers reserved by the warmup
     // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
     // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
@@ -158,6 +163,10 @@ struct mtmd_subctx_encode_params {
     const mtmd_image_f32_batch * imgs = nullptr;
     std::vector<float> * out_embd = nullptr;
 
+    // if set: launch the graph without waiting and return its output on the device here, out_embd is not written
+    // data stays nullptr if that is not possible, the output is in out_embd then
+    ggml_tensor * out_dev = nullptr;
+
     // for audio gen, imgs has exactly one entry: hidden state from backbone (GEN_CODE) or unused (GEN_WAV)
     mtmd_subctx_gen_process gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN;
 
@@ -226,7 +235,7 @@ struct mtmd_subcontext {
 
     // TODO: remove encode_image() and always use batched version
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);
-    bool encode_batch(int n_threads, const mtmd_image_f32_batch * imgs, std::vector<float> & out_batch_embd);
+    bool encode_batch(int n_threads, const mtmd_image_f32_batch * imgs, std::vector<float> & out_batch_embd, ggml_tensor * out_dev = nullptr);
 
     // n_frames_max is the maximum number of encoder frames per encode() call, free the result with delete
     mtmd_subctx_enc_state * enc_state_init(int32_t n_frames_max);

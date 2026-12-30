@@ -1161,11 +1161,16 @@ struct common_batch {
         int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
+        int32_t      embd_src_row = -1; // see add_embd_src(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
     llama_batch_ext_ptr batch;
+
+    // source of the add_embd_src() entries, set it before get(), see llama_batch_ext_set_embd_src()
+    const struct ggml_tensor * embd_src         = nullptr;
+    ggml_backend_t             embd_src_backend = nullptr;
 
     int32_t n_pos = 1; // positions per embedding entry, GGML_MROPE_SECTIONS for MROPE/IMROPE
 
@@ -1210,6 +1215,10 @@ struct common_batch {
     // add an entry whose embedding is row `row` of the layer input device buffer of the context's ctx_other
     // pos points to n_pos positions
     int32_t add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output);
+
+    // add an entry whose embedding is row `row` of embd_src
+    // pos points to n_pos positions
+    int32_t add_embd_src(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output);
 
     int32_t size() const { return (int32_t) tokens.size(); }
 };

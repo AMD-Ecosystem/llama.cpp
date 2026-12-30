@@ -2678,6 +2678,8 @@ common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx
 
 void common_batch::clear() {
     tokens.clear();
+    embd_src         = nullptr;
+    embd_src_backend = nullptr;
 }
 
 int32_t common_batch::add(llama_token id, llama_pos pos, llama_seq_id seq_id, bool output) {
@@ -2754,12 +2756,21 @@ int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq
     return size() - 1;
 }
 
+int32_t common_batch::add_embd_src(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
+    const int32_t idx = add_embd_row(-1, pos, seq_id, output);
+    tokens[idx].embd_src_row = row;
+    return idx;
+}
+
 llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     GGML_ASSERT(batch && "common_batch was not initialized with a context");
     GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
 
     llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
+    if (embd_src && !llama_batch_ext_set_embd_src(res, embd_src, embd_src_backend)) {
+        GGML_ABORT("%s: the embedding source does not fit the model\n", __func__);
+    }
 
     for (int32_t i = off; i < off + n; ++i) {
         const token & t = tokens[i];
@@ -2774,6 +2785,12 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             if (t.embd.data && !llama_batch_ext_set_embd_token(res, idx, t.embd)) {
                 GGML_ABORT("%s: failed to set the embedding of token %d at index %d\n", __func__, t.id, i);
             }
+        } else if (t.embd_src_row >= 0) {
+            idx = llama_batch_ext_add_embd_src(res, t.seq_id, t.embd_src_row);
+            if (idx < 0) {
+                GGML_ABORT("%s: failed to add embd source row %d at index %d (error %d, n = %d)\n", __func__, t.embd_src_row, i, idx, n);
+            }
+            llama_batch_ext_set_pos(res, idx, t.pos.data());
         } else if (t.embd_row >= 0) {
             idx = llama_batch_ext_add_embd_row(res, t.seq_id, t.embd_row);
             if (idx < 0) {

@@ -144,8 +144,10 @@ public:
     ggml_tensor * tokens       = nullptr; // I32 [n_batch]
     ggml_tensor * embd         = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * mixed_tokens = nullptr; // I32 [n_tok_rows], mixed path: ids of the token rows
-    ggml_tensor * mixed_slots  = nullptr; // I64 [n_tok_rows], mixed path: batch index of the token rows
-    ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch], mixed path: embd rows, token rows are overwritten
+    ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_embd_rows], mixed path: embd rows
+    ggml_backend_sched_t sched = nullptr; // for embeddings that are copied from a device tensor
+
+    ggml_tensor * mixed_order  = nullptr; // I32 [n_batch], mixed path: row of each batch entry in concat(token rows, embd rows)
     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
     ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
 
@@ -950,7 +952,8 @@ struct llm_graph_params {
                 (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
-            (!ubatch.embd_row   == !other.ubatch.embd_row);
+            (!ubatch.embd_row   == !other.ubatch.embd_row) &&
+            (!(ubatch.data && ubatch.data->embd_src) == !(other.ubatch.data && other.ubatch.data->embd_src));
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences

@@ -133,6 +133,33 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
 // impl
 
+// the embedding rows of ubatch, from host memory or from a device tensor
+static void llm_graph_set_embd_rows(const llama_ubatch * ubatch, ggml_tensor * dst, ggml_backend_sched_t sched) {
+    const ggml_tensor * src = ubatch->data ? ubatch->data->embd_src : nullptr;
+    if (!src) {
+        ggml_backend_tensor_set(dst, ubatch->embd, 0, ggml_nbytes(dst));
+        return;
+    }
+    const auto & rows = ubatch->data->embd_src_rows;
+    GGML_ASSERT((int64_t) rows.size() == dst->ne[1] && src->ne[0] == dst->ne[0]);
+    ggml_backend_t backend_dst = ggml_backend_sched_get_tensor_backend(sched, dst);
+    for (size_t i = 0, n; i < rows.size(); i += n) {
+        n = 1;
+        while (i + n < rows.size() && rows[i + n] == rows[i] + (int32_t) n) {
+            ++n;
+        }
+        ggml_tensor s = *src;
+        ggml_tensor d = *dst;
+        for (ggml_tensor * t : { &s, &d }) {
+            t->ne[1] = (int64_t) n;
+            t->nb[2] = t->nb[3] = n*t->nb[1];
+        }
+        s.data = (char *) src->data + rows[i]*src->nb[1];
+        d.data = (char *) dst->data + i*dst->nb[1];
+        ggml_backend_tensor_copy_async(ubatch->data->embd_src_backend, backend_dst, &s, &d);
+    }
+}
+
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -149,28 +176,29 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     if (ubatch->embd && embd && !ubatch->is_mixed()) {
         GGML_ASSERT(n_embd == embd->ne[0]);
 
-        const int64_t n_tokens = ubatch->n_tokens;
-
-        ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
+        llm_graph_set_embd_rows(ubatch, embd, sched);
     }
 
     if (ubatch->is_mixed() && embd) {
-        GGML_ASSERT(mixed_tokens && mixed_slots && mixed_embd && "mixed token/embd ubatch is not supported here");
+        GGML_ASSERT(mixed_tokens && mixed_order && mixed_embd && "mixed token/embd ubatch is not supported here");
 
         std::vector<int32_t> ids;
-        std::vector<int64_t> slots;
+        std::vector<int32_t> order(ubatch->n_tokens);
+        int32_t n_embd_rows = 0;
         for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
             if (!ubatch->type[i]) {
+                order[i] = (int32_t) ids.size();
                 ids.push_back(ubatch->token[i]);
-                slots.push_back(i);
+            } else {
+                order[i] = (int32_t) mixed_tokens->ne[0] + n_embd_rows++;
             }
         }
         GGML_ASSERT((int64_t) ids.size() == mixed_tokens->ne[0]);
-        GGML_ASSERT(n_embd == mixed_embd->ne[0]);
+        GGML_ASSERT(n_embd == mixed_embd->ne[0] && n_embd_rows == mixed_embd->ne[1]);
 
         ggml_backend_tensor_set(mixed_tokens, ids.data(),    0, ggml_nbytes(mixed_tokens));
-        ggml_backend_tensor_set(mixed_slots,  slots.data(),  0, ggml_nbytes(mixed_slots));
-        ggml_backend_tensor_set(mixed_embd,   ubatch->embd,  0, ggml_nbytes(mixed_embd));
+        ggml_backend_tensor_set(mixed_order,  order.data(),  0, ggml_nbytes(mixed_order));
+        llm_graph_set_embd_rows(ubatch, mixed_embd, sched);
     }
 
     if (scale_rows) {
@@ -197,13 +225,18 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
     return n;
 }
 
+static int64_t llm_graph_n_embd_rows(const llama_ubatch & ubatch) {
+    return ubatch.is_mixed() ? ubatch.n_tokens - llm_graph_n_tok_rows(ubatch) : ubatch.n_tokens;
+}
+
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
     res &= (!mixed_tokens) || mixed_tokens->ne[0] == llm_graph_n_tok_rows(params.ubatch);
-    res &= (!mixed_embd)   || mixed_embd->ne[1]   == params.ubatch.n_tokens;
+    res &= (!mixed_embd)   || mixed_embd->ne[1]   == llm_graph_n_embd_rows(params.ubatch);
+    res &= (!mixed_order)  || mixed_order->ne[0]  == params.ubatch.n_tokens;
     res &= (!scale_rows) || scale_rows->ne[1] == params.ubatch.n_tokens;
     res &= (!params.ubatch.embd_row) || (embd_rows && embd_rows->ne[0] == params.ubatch.n_tokens);
 
@@ -2866,8 +2899,24 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     assert(n_embd_inp >= n_embd);
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+    inp->sched = sched;
 
-    // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
+    // keep embeddings that are on a device there, inputs are in host memory otherwise
+    auto place_embd = [&](ggml_tensor * t) {
+        if (!ubatch.data || !ubatch.data->embd_src) {
+            return;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(ubatch.data->embd_src_backend);
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+            if (ggml_backend_get_device(backend) == dev) {
+                ggml_backend_sched_set_tensor_backend(sched, t, backend);
+                return;
+            }
+        }
+    };
+
+    // mixed path (ubatch.is_mixed()): token rows and embd rows are put in batch order, with its own inputs as select branches must not share tensors
     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
     const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
 
@@ -2891,6 +2940,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
         cb(inp->embd, "inp_embd", -1);
         ggml_set_input(inp->embd);
+        if (!ubatch.is_mixed()) {
+            place_embd(inp->embd);
+        }
 
         if (has_mixed) {
             inp->mixed_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tok_rows);
@@ -2914,9 +2966,6 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         }
     }
 
-    // false if the token path has matmuls, which may run on another backend
-    bool tok_no_mm = true;
-
     // helper for extracting token embeddings with lora and padding
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
@@ -2924,7 +2973,6 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {
             if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
-                tok_no_mm = false;
                 cur = llama_mul_mat_hadamard(ctx0, cur, it->second.rot);
                 if (it->second.signs) {
                     cur = ggml_mul(ctx0, cur, it->second.signs);
@@ -2938,8 +2986,6 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
             if (lw == nullptr) {
                 continue;
             }
-
-            tok_no_mm = false;
 
             const float adapter_scale = lora.second;
             const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
@@ -2973,38 +3019,20 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     assert(ggml_are_same_stride(inps[0], inps[1]));
 
     if (has_mixed) {
-        inp->mixed_slots = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tok_rows);
-        cb(inp->mixed_slots, "inp_mixed_slots", -1);
-        ggml_set_input(inp->mixed_slots);
-
-        inp->mixed_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
+        // only the token lookup runs next to tok_embd (often on the CPU), the rows are put in order where the first layer runs
+        inp->mixed_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, llm_graph_n_embd_rows(ubatch));
         cb(inp->mixed_embd, "inp_mixed_embd", -1);
         ggml_set_input(inp->mixed_embd);
-
-        // note: set_rows writes into its destination, so it gets a copy of the input
-        ggml_tensor * embd_mixed = build_tok(embd2, inp->mixed_tokens);
-        ggml_tensor * embd_dup   = ggml_dup(ctx0, inp->mixed_embd);
-        inps[2] = ggml_set_rows(ctx0, embd_dup, embd_mixed, inp->mixed_slots);
-
-        // find the backend that runs the GET_ROWS, same rule as the scheduler
-        // note: is_host is not enough, device buffers can be host buffers too (ex: hexagon)
-        ggml_backend_t backend_tok = nullptr;
-        if (tok_embd->buffer) {
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tok_embd->buffer);
-            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && !backend_tok; ++i) {
-                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
-                if (ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, embd2)) {
-                    backend_tok = backend;
-                }
-            }
+        if (ubatch.is_mixed()) {
+            place_embd(inp->mixed_embd);
         }
 
-        // if the token path runs on CPU, keep the mixed path there too
-        // otherwise the splits change with the selected path and the graph is reallocated
-        if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
-            ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
-            ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
-        }
+        inp->mixed_order = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+        cb(inp->mixed_order, "inp_mixed_order", -1);
+        ggml_set_input(inp->mixed_order);
+
+        ggml_tensor * tok_rows = build_tok(embd2, inp->mixed_tokens);
+        inps[2] = ggml_get_rows(ctx0, ggml_concat(ctx0, tok_rows, inp->mixed_embd, 1), inp->mixed_order);
 
         assert(ggml_are_same_shape (inps[0], inps[2]));
         assert(ggml_are_same_stride(inps[0], inps[2]));

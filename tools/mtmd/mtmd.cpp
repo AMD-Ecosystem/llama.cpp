@@ -554,6 +554,7 @@ struct mtmd_batch {
     mtmd_context * ctx;
     std::vector<const mtmd_input_chunk *> entries;
     std::vector<float> output_embd; // aggregated output embedding for the whole batch
+    ggml_tensor output_dev = {};    // the same on the device if data is set, output_embd is then empty until it is needed
     mtmd_batch(mtmd_context * ctx): ctx(ctx) {}
     int32_t n_tokens() const {
         int32_t n = 0;
@@ -2641,7 +2642,7 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
-static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
+static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd, ggml_tensor * out_dev = nullptr) {
     mtmd_subcontext * sctx = ctx->ctx_v.get();
     if (!sctx) {
         LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
@@ -2677,7 +2678,8 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
 
     bool ok = sctx->encode_batch(ctx->n_threads,
         &image_tokens->batch_f32,
-        out_embd);
+        out_embd,
+        out_dev);
 
     return ok ? 0 : 1;
 }
@@ -2816,7 +2818,8 @@ static int32_t mtmd_qwen3tts_ref_encode(mtmd_context * ctx, const mtmd_audio_tok
     return 0;
 }
 
-static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk * chunk, std::vector<float> & out_embd) {
+// out_dev: see mtmd_subctx_encode_params
+static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk * chunk, std::vector<float> & out_embd, ggml_tensor * out_dev = nullptr) {
     ctx->gen_ref = {}; // see mtmd_gen_state_set_ref()
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         LOG_WRN("mtmd_encode_chunk has no effect for text chunks\n");
@@ -2834,7 +2837,7 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
             LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
             return 1;
         }
-        return mtmd_encode_impl(ctx, chunk->tokens_image.get(), out_embd);
+        return mtmd_encode_impl(ctx, chunk->tokens_image.get(), out_embd, out_dev);
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
         if (chunk->tokens_audio == nullptr) {
             LOG_ERR("%s: audio tokens are null\n", __func__);
@@ -4830,6 +4833,10 @@ mtmd_batch * mtmd_batch_init(mtmd_context * ctx) {
 
 void mtmd_batch_free(mtmd_batch * batch) {
     if (batch) {
+        if (batch->output_dev.data) {
+            std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+            batch->ctx->backends->save_output = nullptr;
+        }
         delete batch;
     }
 }
@@ -4869,6 +4876,15 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
     }
 
     return 3; // "cannot batch" error code
+}
+
+// the device output is about to be overwritten or a host copy is needed
+static void mtmd_batch_read_output(mtmd_batch * batch) {
+    if (batch->output_dev.data && batch->output_embd.empty()) {
+        batch->output_embd.resize(ggml_nelements(&batch->output_dev));
+        ggml_backend_sched_synchronize(batch->ctx->backends->sched.get());
+        ggml_backend_tensor_get(&batch->output_dev, batch->output_embd.data(), 0, ggml_nbytes(&batch->output_dev));
+    }
 }
 
 static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
@@ -4916,11 +4932,41 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 
     LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
             __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
+    // the audio preprocessor uses the compute buffer without alloc_graph()
+    static const bool keep_on_device = [] { const char * env = getenv("MTMD_OUTPUT_ON_DEVICE"); return !env || atoi(env) != 0; }();
+    const bool on_device = keep_on_device && !batch->ctx->ctx_a && !batch->ctx->ctx_gen_a;
+
+    batch->output_dev = {};
     int32_t res = mtmd_encode_chunk_impl(
         batch->ctx,
         batch_chunk.get(),
-        batch->output_embd);
+        batch->output_embd,
+        on_device ? &batch->output_dev : nullptr);
+    if (res == 0 && batch->output_dev.data) {
+        batch->output_embd.clear();
+        batch->ctx->backends->save_output = [batch]() {
+            mtmd_batch_read_output(batch);
+            batch->output_dev = {};
+        };
+    }
     return res;
+}
+
+const ggml_tensor * mtmd_batch_get_output_tensor(mtmd_batch * batch, const mtmd_input_chunk * chunk, ggml_backend_t * backend, int32_t * row) {
+    std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+    if (!batch->output_dev.data) {
+        return nullptr;
+    }
+    size_t offset = 0;
+    for (const auto * c : batch->entries) {
+        if (c == chunk) {
+            *backend = batch->ctx->backends->backend;
+            *row     = (int32_t) offset;
+            return &batch->output_dev;
+        }
+        offset += mtmd_input_chunk_get_n_tokens(c);
+    }
+    return nullptr;
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
@@ -4934,6 +4980,10 @@ int32_t mtmd_batch_encode(mtmd_batch * batch) {
 }
 
 float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk) {
+    {
+        std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+        mtmd_batch_read_output(batch);
+    }
     if (batch->output_embd.empty()) {
         LOG_ERR("%s: batch has not been encoded yet\n", __func__);
         return nullptr;

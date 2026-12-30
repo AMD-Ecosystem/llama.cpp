@@ -175,6 +175,10 @@ struct server_batch {
     // embedding entries, they can be mixed with tokens if the context supports it
     std::vector<float> embd; // n_embd per row
 
+    // if data is set: the rows are those of this tensor and embd is empty, see mtmd_batch_get_output_tensor()
+    ggml_tensor    embd_src         = {};
+    ggml_backend_t embd_src_backend = nullptr;
+
     float  alora_scale       = -1.0f;
     size_t alora_disabled_id = 0;
 
@@ -204,13 +208,35 @@ struct server_batch {
         return true;
     }
 
+    // same for row `row` of embd_src
+    bool add_embd_src(int32_t id_slot, int32_t row, const llama_pos * pos, bool output, bool is_prompt) {
+        GGML_ASSERT(embd_src.data && row < embd_src.ne[1]);
+        if ((int32_t)tokens.size() >= n_tokens_alloc) {
+            return false;
+        }
+        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt });
+        tokens.back().i_embd = row;
+        return true;
+    }
+
+    // copy the rows of embd_src to embd, needed before the encoder overwrites them or before rows from elsewhere are added
+    void embd_src_to_host() {
+        if (embd_src.data) {
+            embd.resize(ggml_nelements(&embd_src));
+            ggml_backend_synchronize(embd_src_backend);
+            ggml_backend_tensor_get(&embd_src, embd.data(), 0, ggml_nbytes(&embd_src));
+            embd_src = {};
+        }
+    }
+
     bool has_embd() const {
-        return !embd.empty();
+        return !embd.empty() || embd_src.data;
     }
 
     void clear() {
         tokens.clear();
         embd.clear();
+        embd_src          = {};
         view.clear();
         slot_batched      = nullptr;
         alora_scale       = -1.0f;
@@ -225,7 +251,7 @@ struct server_batch {
     void truncate(int32_t n) {
         GGML_ASSERT(n >= 0 && n <= size());
         for (int32_t i = n; i < size(); i++) {
-            if (tokens[i].i_embd >= 0) {
+            if (tokens[i].i_embd >= 0 && !embd_src.data) {
                 embd.resize((size_t) tokens[i].i_embd * n_embd);
                 break;
             }
@@ -263,9 +289,13 @@ struct server_batch {
         GGML_ASSERT(n_tokens > 0 && off + n_tokens <= size());
 
         view.clear();
+        view.embd_src         = embd_src.data ? &embd_src : nullptr;
+        view.embd_src_backend = embd_src_backend;
         for (int32_t i = off; i < off + n_tokens; i++) {
             const auto & t = tokens[i];
-            if (t.i_embd >= 0) {
+            if (t.i_embd >= 0 && embd_src.data) {
+                view.add_embd_src(t.i_embd, t.pos.data(), t.id_slot, t.output);
+            } else if (t.i_embd >= 0) {
                 view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
@@ -1087,15 +1117,19 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 }
 
 // add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
-// embd is the output of the encoder for this chunk
+// embd is the output of the encoder for this chunk, or the chunk starts at row embd_row of batch.embd_src if embd is NULL
 // returns false if the batch is full
-static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, server_batch & batch) {
+static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, int32_t embd_row, server_batch & batch) {
     // positions are the ones of mtmd_helper_decode_image_chunk()
     const auto * image    = mtmd_input_chunk_get_tokens_image(chunk);
     const bool   is_mrope = mtmd_decode_use_mrope(slot.mctx);
     const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
     const size_t n_embd   = batch.n_embd;
     const llama_pos pos_0 = slot.prompt.tokens.pos_next();
+
+    if (embd) {
+        batch.embd.reserve(batch.embd.size() + n_tokens*n_embd);
+    }
 
     for (size_t i = 0; i < n_tokens; i++) {
         const llama_pos p = pos_0 + (llama_pos) i;
@@ -1107,7 +1141,9 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
             pos[2] = rel.x;
             pos[3] = rel.z;
         }
-        if (!batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true)) {
+        const bool ok = embd ? batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true) :
+            batch.add_embd_src(slot.id, embd_row + (int32_t) i, pos, slot.need_embd(), /* is_prompt */ true);
+        if (!ok) {
             return false;
         }
     }
@@ -4818,6 +4854,7 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
+                        batch.embd_src_to_host(); // the encoder may overwrite rows of other slots
                         queue_tasks.yield_to_queue([&]() {
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
                         });
@@ -5047,18 +5084,39 @@ private:
 
             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
 
-            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
-            if (!embd) {
+            float * embd     = nullptr;
+            int32_t embd_row = 0;
+            // the rows stay on the device if all embeddings of the batch are from one encode, returns false if the chunk is not encoded yet
+            const auto find_output = [&]() {
+                if (!slot.mbatch) {
+                    return false;
+                }
+                ggml_backend_t backend = nullptr;
+                const ggml_tensor * out = spec ? nullptr : mtmd_batch_get_output_tensor(slot.mbatch.get(), chunk.get(), &backend, &embd_row);
+                if (out && batch.embd.empty() && (batch.embd_src.data == nullptr || batch.embd_src.data == out->data)) {
+                    batch.embd_src         = *out;
+                    batch.embd_src_backend = backend;
+                    return true;
+                }
+                embd = mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get());
+                if (embd) {
+                    batch.embd_src_to_host();
+                }
+                return embd != nullptr;
+            };
+            bool found = find_output();
+            if (!found) {
+                batch.embd_src_to_host();
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
                 });
-                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                found = res == 0 && find_output();
             }
 
             const int32_t n_batch_before = batch.size();
-            if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
+            if (!found || !add_mtmd_chunk(slot, chunk.get(), embd, embd_row, batch)) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
                 // the batch must not keep the entries of a released slot
                 batch.truncate(n_tokens_prev);

@@ -469,11 +469,11 @@ static void test_mixed(testing & t) {
         t.assert_true(batch.token != nullptr && batch.embd != nullptr);
 
         const llama_token exp_tok[4]  = { 3, 0, 0, 5 };
-        const float       exp_embd[8] = { 0, 0, 100, 101, 200, 201, 0, 0 };
+        const float       exp_embd[4] = { 100, 101, 200, 201 }; // only the embd entries have a row
         for (int i = 0; i < 4; ++i) {
             t.assert_equal(exp_tok[i], batch.token[i]);
         }
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 4; ++i) {
             t.assert_equal(exp_embd[i], batch.embd[i]);
         }
 
@@ -486,8 +486,9 @@ static void test_mixed(testing & t) {
             t.assert_equal((llama_pos) i, ub0.pos[i]);
         }
         t.assert_equal(3, ub0.token[0]);
-        t.assert_equal(0.0f, ub0.embd[0]);
-        t.assert_equal(100.0f, ub0.embd[2]);
+        for (int i = 0; i < 4; ++i) {
+            t.assert_equal(exp_embd[i], ub0.embd[i]);
+        }
 
         // token rows only: a plain token ubatch
         llama_ubatch ub1 = ba.split_simple(3);
@@ -498,6 +499,67 @@ static void test_mixed(testing & t) {
         t.assert_equal((llama_pos) 3, ub1.pos[0]);
 
         t.assert_equal(0u, ba.split_simple(3).n_tokens);
+    });
+
+    t.test("rows_not_in_entry_order", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
+        bb.add_tok(3, 0, 0, false);
+        const int32_t i0 = bb.b.add_token(0);
+        const int32_t i1 = bb.b.add_token(0);
+        for (int32_t idx : { i1, i0 }) {
+            const llama_pos pos = idx;
+            const auto row = bb.row(idx, bb.n_embd);
+            t.assert_true(bb.b.set_token_embd(idx, { row.data(), 1, bb.n_embd }));
+            t.assert_true(bb.b.set_token_pos(idx, &pos));
+        }
+
+        llama_batch_allocr ba(1, true);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        llama_ubatch ub = ba.split_simple(3);
+        t.assert_equal(3u, ub.n_tokens);
+        const float exp_embd[4] = { 100, 101, 200, 201 };
+        for (int i = 0; i < 4; ++i) {
+            t.assert_equal(exp_embd[i], ub.embd[i]);
+        }
+    });
+
+    t.test("rows_of_a_tensor", [&](testing & t) {
+        std::vector<float> data(2*4);
+        ggml_tensor src = {};
+        src.type  = GGML_TYPE_F32;
+        src.ne[0] = 2;
+        src.ne[1] = 4;
+        src.ne[2] = src.ne[3] = 1;
+        src.nb[0] = sizeof(float);
+        src.nb[1] = 2*src.nb[0];
+        src.nb[2] = src.nb[3] = 4*src.nb[1];
+        src.data  = data.data();
+        ggml_backend_t backend = (ggml_backend_t) &data; // only passed on
+
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
+        t.assert_true(!bb.b.set_token_embd_src(bb.add_tok(3, 0, 0, false), 1)); // no source yet
+        t.assert_true(bb.b.set_embd_src(&src, backend));
+        for (int32_t row : { 3, 1 }) {
+            const int32_t idx = bb.b.add_token(0);
+            const llama_pos pos = idx;
+            t.assert_true(!bb.b.set_token_embd_src(idx, 4));
+            t.assert_true(bb.b.set_token_embd_src(idx, row));
+            t.assert_true(bb.b.set_token_pos(idx, &pos));
+            const auto host = bb.row(idx, bb.n_embd);
+            t.assert_true("no host rows next to a source", !bb.b.set_token_embd(idx, { host.data(), 1, bb.n_embd }));
+        }
+
+        llama_batch_allocr ba(1, true);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        llama_ubatch ub = ba.split_simple(2);
+        t.assert_true(ub.is_mixed() && ub.embd != nullptr);
+        t.assert_true(ub.data->embd_src == &src && ub.data->embd_src_backend == backend);
+        t.assert_equal((size_t) 1, ub.data->embd_src_rows.size());
+        t.assert_equal(3, ub.data->embd_src_rows[0]);
+
+        ub = ba.split_simple(2);
+        t.assert_equal((size_t) 1, ub.data->embd_src_rows.size());
+        t.assert_equal(1, ub.data->embd_src_rows[0]);
     });
 
     t.test("rejects_entry_with_both", [&](testing & t) {

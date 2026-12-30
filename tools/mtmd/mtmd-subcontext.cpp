@@ -156,6 +156,14 @@ static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
 }
 
 ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> & build) {
+    if (save_output) {
+        save_output();
+        save_output = nullptr;
+    }
+    if (in_flight) {
+        ggml_backend_sched_synchronize(sched.get());
+        in_flight = false;
+    }
     ggml_cgraph * gf = build();
     const uint64_t sig = mtmd_graph_signature(gf);
     if (sig != last_graph_sig) {
@@ -825,11 +833,12 @@ bool mtmd_subcontext::encode_image(int n_threads, const mtmd_image_f32 * img, st
     return encode_batch(n_threads, &imgs, out_vec);
 }
 
-bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * imgs_c_ptr, std::vector<float> & out_batch_embd) {
+bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * imgs_c_ptr, std::vector<float> & out_batch_embd, ggml_tensor * out_dev) {
     mtmd_subctx_encode_params params;
     params.imgs = imgs_c_ptr;
     params.n_threads = n_threads;
     params.out_embd = &out_batch_embd;
+    params.out_dev  = out_dev;
 
     if (model.proj_type == PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE) {
         return mtmd_graph_nemotron_transcribe::encode_windows(this, model, &params);
@@ -3231,10 +3240,28 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
-    auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    // leave the output on the device and do not wait for it
+    ggml_backend_buffer_t buf_out = embeddings ? (embeddings->view_src ? embeddings->view_src->buffer : embeddings->buffer) : nullptr;
+    const bool on_device = params->out_dev && buf_out && !ggml_backend_buffer_is_host(buf_out) && embeddings->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(embeddings) && embeddings->ne[1] == model.n_output_tokens(&imgs.entries[0]) && (size_t) ggml_nelements(embeddings) == params->out_embd->size() &&
+        ggml_backend_sched_get_tensor_backend(backends.sched.get(), embeddings) == backends.backend;
+
+    auto status = on_device ? ggml_backend_sched_graph_compute_async(backends.sched.get(), gf) : ggml_backend_sched_graph_compute(backends.sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
+    }
+
+    if (on_device) {
+        ggml_tensor & out = *params->out_dev;
+        out = *embeddings;
+        out.buffer   = buf_out;
+        out.view_src = nullptr;
+        out.ne[1]    = ggml_nrows(embeddings);
+        out.ne[2]    = out.ne[3] = 1;
+        out.nb[2]    = out.nb[3] = ggml_nbytes(embeddings);
+        backends.in_flight = true;
+        return true;
     }
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
