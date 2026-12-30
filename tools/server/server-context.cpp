@@ -446,8 +446,8 @@ struct server_slot {
             return false;
         }
 
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        const size_t n_tgt = cur->data.main.save(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE, prompt_cache.staging);
+        const size_t n_dft = ctx_dft ? cur->data.drft.save(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
             prompt_cache.states.pop_back();
@@ -1282,6 +1282,9 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // for the states that are copied off the device: prompt cache and context checkpoints
+    std::shared_ptr<common_state_staging> state_staging;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1319,6 +1322,12 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+
+        // a copy that is still running keeps the memory until it is done
+        state_staging.reset();
+        if (prompt_cache) {
+            prompt_cache->staging.reset();
+        }
 
         spec.reset();
         spec_init.reset();
@@ -1844,6 +1853,10 @@ private:
             params_base.cache_idle_slots = false;
         }
 
+        if (params_base.n_gpu_layers != 0) {
+            state_staging = common_state_staging::create(); // takes no memory until it is used
+        }
+
         if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
@@ -1853,6 +1866,7 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->staging = state_staging;
 
             if (!params_base.cache_disk_path.empty()) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
@@ -3154,7 +3168,7 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state_staging);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);

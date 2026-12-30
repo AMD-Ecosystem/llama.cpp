@@ -4,12 +4,17 @@
 
 #include "llama-cpp.h"
 
+#include "ggml-cpp.h"
 #include "ggml-opt.h"
 #include "ggml.h"
 #include "llama.h"
 
 #include <array>
+#include <atomic>
+#include <future>
+#include <initializer_list>
 #include <list>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1401,8 +1406,63 @@ struct common_no_init_allocator : std::allocator<T> {
 #endif
 };
 
-// sequence state data, filled by llama_state_seq_get_data_ext()
-using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+// pinned host memory that states pass through on their way from the device, one at a time. It is kept, pinning takes longer than the copy
+class common_state_staging {
+public:
+    // nullptr if no device has pinned host memory
+    static std::shared_ptr<common_state_staging> create();
+
+    // nullptr if the memory is in use, or if it cannot get this large
+    uint8_t * acquire(size_t size);
+    void      release() { in_use = false; }
+
+private:
+    static constexpr size_t max_size = 1024ull*1024*1024;
+
+    ggml_backend_buffer_type_t buft = nullptr;
+    ggml_backend_buffer_ptr    buf;
+    std::atomic<bool>          in_use{false};
+};
+
+// sequence state data
+// save() returns when the state is copied off the device. Most of the time goes into the page faults of new memory, so a worker thread can still be
+// copying from the staging memory into this object then. Everything that reads, changes or frees the data waits for it
+class common_state_data {
+public:
+    common_state_data() = default;
+    common_state_data(std::initializer_list<uint8_t> init) : buf(init) {}
+    common_state_data(const common_state_data & other) { *this = other; }
+    common_state_data(common_state_data && other) noexcept { *this = std::move(other); }
+    ~common_state_data() { wait(); }
+
+    common_state_data & operator=(const common_state_data & other);
+    common_state_data & operator=(common_state_data && other) noexcept;
+
+    size_t size()  const { return buf.size(); }
+    bool   empty() const { return buf.empty(); }
+
+    uint8_t       * data()       { wait(); return buf.data(); }
+    const uint8_t * data() const { wait(); return buf.data(); }
+
+    void resize(size_t n)            { wait(); buf.resize(n); }
+    void assign(size_t n, uint8_t v) { wait(); buf.assign(n, v); }
+    void clear()                     { wait(); buf.clear(); }
+
+    bool operator==(const common_state_data & other) const { wait(); other.wait(); return buf == other.buf; }
+
+    // llama_state_seq_get_data_ext() into the size() bytes of this object
+    size_t save(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags, const std::shared_ptr<common_state_staging> & staging = nullptr);
+
+private:
+    void wait() const {
+        if (pending.valid()) {
+            pending.get();
+        }
+    }
+
+    std::vector<uint8_t, common_no_init_allocator<uint8_t>> buf;
+    mutable std::future<void> pending; // writes to the memory of buf, which stays in place when the vector is moved
+};
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;
@@ -1433,12 +1493,14 @@ struct common_prompt_checkpoint {
     void update_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            const std::shared_ptr<common_state_staging> & staging = nullptr);
 
     void update_dft(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            const std::shared_ptr<common_state_staging> & staging = nullptr);
 
     // return false if the state could not be restored
     bool load_tgt(

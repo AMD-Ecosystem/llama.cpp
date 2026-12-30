@@ -176,6 +176,9 @@ struct server_prompt_cache {
 
     std::list<server_prompt_cache_state> states;
 
+    // optional, for the copies from the device
+    std::shared_ptr<common_state_staging> staging;
+
     // optional, the states that are dropped from the RAM are saved there
     std::unique_ptr<server_prompt_cache_disk> disk;
 

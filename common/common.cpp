@@ -2937,6 +2937,85 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+std::shared_ptr<common_state_staging> common_state_staging::create() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev)) {
+            auto res = std::make_shared<common_state_staging>();
+            res->buft = buft;
+            return res;
+        }
+    }
+    return nullptr;
+}
+
+uint8_t * common_state_staging::acquire(const size_t size) {
+    if (size > max_size || in_use.exchange(true)) {
+        return nullptr;
+    }
+    if (!buf || ggml_backend_buffer_get_size(buf.get()) < size) {
+        // some room for the next states, the prompts of a server often have similar lengths
+        const size_t size_new = std::min<size_t>(GGML_PAD(size + size/4, 16*1024*1024), max_size);
+        buf.reset();
+        buf.reset(ggml_backend_buft_alloc_buffer(buft, size_new));
+        // the backends fall back to normal memory, which would only add a copy
+        if (buf && ggml_backend_buffer_get_type(buf.get()) != buft) {
+            buf.reset();
+        }
+    }
+    if (!buf) {
+        in_use = false;
+        return nullptr;
+    }
+    return (uint8_t *) ggml_backend_buffer_get_base(buf.get());
+}
+
+common_state_data & common_state_data::operator=(const common_state_data & other) {
+    if (this != &other) {
+        wait();
+        other.wait();
+        buf = other.buf;
+    }
+    return *this;
+}
+
+common_state_data & common_state_data::operator=(common_state_data && other) noexcept {
+    if (this != &other) {
+        wait();
+        buf     = std::move(other.buf);
+        pending = std::move(other.pending);
+    }
+    return *this;
+}
+
+size_t common_state_data::save(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags, const std::shared_ptr<common_state_staging> & staging) {
+    wait();
+
+    const size_t size = buf.size();
+    // small states are copied faster than a thread starts
+    uint8_t * tmp = staging && size >= 1024*1024 ? staging->acquire(size) : nullptr;
+    if (!tmp) {
+        return llama_state_seq_get_data_ext(ctx, buf.data(), size, seq_id, flags);
+    }
+
+    const size_t n = llama_state_seq_get_data_ext(ctx, tmp, size, seq_id, flags);
+
+    auto copy = [staging, tmp, dst = buf.data(), n]() {
+        memcpy(dst, tmp, n);
+        staging->release();
+    };
+    try {
+        pending = std::async(std::launch::async, copy);
+    } catch (const std::system_error &) {
+        copy(); // no thread
+    }
+    return n;
+}
+
 size_t common_prompt_checkpoint::size() const {
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }
@@ -2968,7 +3047,8 @@ void common_prompt_checkpoint::update_pos(
 void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
-        llama_state_seq_flags flags) {
+        llama_state_seq_flags flags,
+        const std::shared_ptr<common_state_staging> & staging) {
     if (ctx == nullptr) {
         return;
     }
@@ -2977,7 +3057,7 @@ void common_prompt_checkpoint::update_tgt(
 
     data_tgt.resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+    const size_t n = data_tgt.save(ctx, seq_id, flags, staging);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -2986,7 +3066,8 @@ void common_prompt_checkpoint::update_tgt(
 void common_prompt_checkpoint::update_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
-        llama_state_seq_flags flags) {
+        llama_state_seq_flags flags,
+        const std::shared_ptr<common_state_staging> & staging) {
     if (ctx == nullptr) {
         return;
     }
@@ -2995,7 +3076,7 @@ void common_prompt_checkpoint::update_dft(
 
     data_dft.resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
+    const size_t n = data_dft.save(ctx, seq_id, flags, staging);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
