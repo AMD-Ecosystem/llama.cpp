@@ -20,6 +20,7 @@
 #include <cmath>
 #include <numeric>
 #include <cinttypes>
+#include <future>
 #include <vector>
 
 //#define MTMD_AUDIO_DEBUG
@@ -523,12 +524,20 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     // calculate the hash if needed
     std::string id;
 
+    const bool is_audio = audio_helpers::is_audio_file((const char *) buf, len);
+
+    std::future<std::string> id_async;
     if (!placeholder) {
         // use sha256 to prevent cache poisoning
-        id = hash_sha256_hex(buf, len);
+        if (is_audio || len < 64*1024) {
+            id = hash_sha256_hex(buf, len);
+        } else {
+            // takes about as long as decoding a JPEG, do both at the same time
+            id_async = std::async(std::launch::async, [buf, len]() { return hash_sha256_hex(buf, len); });
+        }
     }
 
-    if (audio_helpers::is_audio_file((const char *)buf, len)) {
+    if (is_audio) {
         std::vector<float> pcmf32;
         const int sample_rate = mtmd_get_audio_sample_rate(ctx);
         if (sample_rate < 0) {
@@ -551,6 +560,9 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     // otherwise, we assume it's an image
     int nx, ny;
     auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
+    if (id_async.valid()) {
+        id = id_async.get();
+    }
     if (data) {
         auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());

@@ -8,9 +8,10 @@
 
 void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, const mtmd_image_u8 & img, bool normalized) {
     mtmd_image_f32 dst;
-    dst.from_u8(img);
     if (normalized) {
-        dst.normalize(hparams.image_mean, hparams.image_std);
+        dst.from_u8(img, hparams.image_mean, hparams.image_std);
+    } else {
+        dst.from_u8(img);
     }
     entries.push_back(std::move(dst));
 }
@@ -29,9 +30,10 @@ void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, mtmd_image_f32
 }
 
 void mtmd_image_preproc_out::append_overview(const mtmd_hparams & hparams, const mtmd_image_u8 & img, bool normalized) {
-    overview.from_u8(img);
     if (normalized) {
-        overview.normalize(hparams.image_mean, hparams.image_std);
+        overview.from_u8(img, hparams.image_mean, hparams.image_std);
+    } else {
+        overview.from_u8(img);
     }
 }
 
@@ -46,6 +48,7 @@ void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image
     if (img.is_placeholder()) {
         return;
     }
+    auto & buf = rw_buf();
 
     struct filter {
         int idx[4];

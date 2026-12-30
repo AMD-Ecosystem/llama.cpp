@@ -163,7 +163,7 @@ void mtmd_image_f32::deserialize(mtmd_serialization & ser) {
             throw std::runtime_error("invalid audio_n_ctx");
         }
     }
-    buf.clear(); // always a placeholder after loading
+    data.reset(); // always a placeholder after loading
 }
 
 void mtmd_image_f32_batch::serialize(mtmd_serialization & ser) const {

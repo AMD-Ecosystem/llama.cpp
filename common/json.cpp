@@ -396,6 +396,11 @@ common_json::items_view common_json::items() const {
     return items_view(const_cast<common_json *>(this), size());
 }
 
+// a view of the string in the tree, valid as long as the tree is not changed
+template <> std::string_view common_json::get<std::string_view>() const {
+    return guard([&] { return std::string_view(as_json(this).get_ref<const std::string &>()); });
+}
+
 // the backing library cannot build a common_json, so this one is just a copy
 template <> common_json common_json::get<common_json>() const {
     return *this;

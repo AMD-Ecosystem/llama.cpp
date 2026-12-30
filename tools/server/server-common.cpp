@@ -382,7 +382,7 @@ static const std::array<uint8_t, 256> base64_values = [] {
 }();
 
 // stops at the first character that is not base64 (e.g. the padding)
-static inline raw_buffer base64_decode(const std::string & encoded_string) {
+static inline raw_buffer base64_decode(const std::string_view encoded_string) {
     const uint8_t * src = (const uint8_t *) encoded_string.data();
     const size_t    len = encoded_string.size();
 
@@ -1280,7 +1280,7 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
             // JSON object with prompt and multimodal key.
             std::vector<raw_buffer> files;
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
-                files.push_back(base64_decode(entry));
+                files.push_back(base64_decode(entry.get<std::string_view>()));
             }
             return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);
         } else {
@@ -1407,15 +1407,17 @@ std::string server_resolve_public_addr(const std::string & host, bool allow_priv
 
 void handle_media(
         std::vector<raw_buffer> & out_files,
-        const std::string & url,
+        std::string_view url,
         const std::string & media_path,
         bool allow_private_urls) {
+    // the url can hold a whole encoded file: no copies of it
+    const auto starts_with = [](std::string_view str, std::string_view prefix) { return str.substr(0, prefix.size()) == prefix; };
     if (!media_path.empty()) {
         // should already be enforced by arg.cpp, but checking just in case
         GGML_ASSERT(media_path.back() == DIRECTORY_SEPARATOR);
     }
 
-    if (string_starts_with(url, "http")) {
+    if (starts_with(url, "http")) {
         // download remote image
         // TODO @ngxson : maybe make these params configurable
         common_remote_params params;
@@ -1424,8 +1426,8 @@ void handle_media(
         params.resolve_host = [allow_private_urls](const std::string & host) {
             return server_resolve_public_addr(host, allow_private_urls);
         };
-        SRV_INF("downloading image from '%s'\n", url.c_str());
-        auto res = common_remote_get_content(url, params);
+        SRV_INF("downloading image from '%s'\n", std::string(url).c_str());
+        auto res = common_remote_get_content(std::string(url), params);
         if (200 <= res.first && res.first < 300) {
             SRV_INF("downloaded %zu bytes\n", res.second.size());
             raw_buffer data;
@@ -1435,12 +1437,12 @@ void handle_media(
             throw std::runtime_error("Failed to download image");
         }
 
-    } else if (string_starts_with(url, "file://")) {
+    } else if (starts_with(url, "file://")) {
         if (media_path.empty()) {
             throw std::invalid_argument("file:// URLs are not allowed unless --media-path is specified");
         }
         // load local image file
-        std::string file_path = url.substr(7); // remove "file://"
+        std::string file_path(url.substr(7)); // remove "file://"
         raw_buffer data;
         if (!fs_validate_filename(file_path, true)) {
             throw std::invalid_argument("file path is not allowed: " + file_path);
@@ -1453,21 +1455,21 @@ void handle_media(
         data.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         out_files.push_back(data);
 
-    } else if (string_starts_with(url, "data:")) {
+    } else if (starts_with(url, "data:")) {
         // try to decode base64 image, video, or audio
-        std::vector<std::string> parts = string_split<std::string>(url, /*separator*/ ',');
-        if (parts.size() != 2) {
+        const size_t pos = url.find(',');
+        if (pos == std::string_view::npos || url.find(',', pos + 1) != std::string_view::npos) {
             throw std::invalid_argument("Invalid uri-encoded base64 value");
-        } else if (!string_starts_with(parts[0], "data:image/")
-                && !string_starts_with(parts[0], "data:video/")
-                && !string_starts_with(parts[0], "data:audio/")) {
-            throw std::invalid_argument("Invalid uri format: " + parts[0]);
-        } else if (!string_ends_with(parts[0], "base64")) {
+        }
+        const std::string header(url.substr(0, pos));
+        if (!starts_with(header, "data:image/")
+                && !starts_with(header, "data:video/")
+                && !starts_with(header, "data:audio/")) {
+            throw std::invalid_argument("Invalid uri format: " + header);
+        } else if (!string_ends_with(header, "base64")) {
             throw std::invalid_argument("uri must be base64 encoded");
         } else {
-            auto base64_data = parts[1];
-            auto decoded_data = base64_decode(base64_data);
-            out_files.push_back(decoded_data);
+            out_files.push_back(base64_decode(url.substr(pos + 1)));
         }
 
     } else {
@@ -1476,7 +1478,7 @@ void handle_media(
         if (decoded_data.empty()) {
             throw std::runtime_error("Invalid base64 value");
         }
-        out_files.push_back(decoded_data);
+        out_files.push_back(std::move(decoded_data));
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
@@ -1492,8 +1494,11 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
                 throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
 
-            json image_url = json_value(p, "image_url", json::object());
-            std::string url = json_value(image_url, "url", std::string());
+            // no copy of the url, it can hold the whole image
+            std::string_view url;
+            if (p.contains("image_url") && p.at("image_url").contains("url") && p.at("image_url").at("url").is_string()) {
+                url = p.at("image_url").at("url").get<std::string_view>();
+            }
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";

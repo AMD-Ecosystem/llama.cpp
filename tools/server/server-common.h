@@ -319,7 +319,7 @@ std::string server_resolve_public_addr(const std::string & host, bool allow_priv
 // http(s) URLs must resolve to public addresses unless allow_private_urls
 void handle_media(
         std::vector<raw_buffer> & out_files,
-        const std::string & url,
+        std::string_view url,
         const std::string & media_path,
         bool allow_private_urls = false);
 
@@ -333,7 +333,7 @@ server_tokens process_mtmd_prompt(
                                           bool is_placeholder = false);
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
-void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
+void handle_media(std::vector<raw_buffer> & out_files, std::string_view url, const std::string & media_path, bool allow_private_urls);
 
 // tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
 // only the session's media marker is replaced by files, other markers are normal text

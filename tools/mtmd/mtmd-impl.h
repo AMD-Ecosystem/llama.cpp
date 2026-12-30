@@ -926,34 +926,50 @@ struct mtmd_image_f32 {
         nx_ = size.width;
         ny_ = size.height;
         if (is_placeholder) {
-            buf.clear();
+            data.reset();
         } else {
             if (is_audio) {
-                buf.resize((size_t) nx_ * (size_t) ny_);
+                rw_buf().resize((size_t) nx_ * (size_t) ny_);
             } else {
-                buf.resize((size_t) nx_ * (size_t) ny_ * 3);
+                rw_buf().resize((size_t) nx_ * (size_t) ny_ * 3);
             }
         }
     }
 
     void cpy_buf(const std::vector<float> & new_buf) {
-        buf = new_buf;
+        data = std::make_shared<std::vector<float>>(new_buf);
     }
 
     void resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size);
 
     void from_u8(const mtmd_image_u8 & img) {
+        const float mean[3] = { 0.0f, 0.0f, 0.0f };
+        const float std[3]  = { 1.0f, 1.0f, 1.0f };
+        from_u8(img, mean, std);
+    }
+
+    // same as from_u8(img) and normalize(mean, std), in one pass
+    void from_u8(const mtmd_image_u8 & img, const float mean[3], const float std[3]) {
         auto size = img.get_size();
         nx_ = size.width;
         ny_ = size.height;
         if (img.is_placeholder()) {
-            buf.clear();
+            data.reset();
             return; // no-op
         }
-        buf.resize(img.n_elements());
+        float values[3][256];
+        for (int c = 0; c < 3; ++c) {
+            for (int v = 0; v < 256; ++v) {
+                values[c][v] = ((float) v / 255.0f - mean[c]) / std[c];
+            }
+        }
         const auto & u8_buf = img.get_ro_buf();
-        for (size_t i = 0; i < img.n_elements(); ++i) {
-            buf[i] = (float) u8_buf[i] / 255.0f;
+        data = std::make_shared<std::vector<float>>(img.n_elements());
+        auto & buf = *data;
+        for (size_t i = 0; i + 2 < buf.size(); i += 3) {
+            buf[i + 0] = values[0][u8_buf[i + 0]];
+            buf[i + 1] = values[1][u8_buf[i + 1]];
+            buf[i + 2] = values[2][u8_buf[i + 2]];
         }
     }
 
@@ -965,6 +981,7 @@ struct mtmd_image_f32 {
         if (is_placeholder()) {
             return; // no-op
         }
+        auto & buf = rw_buf();
         for (size_t i = 0; i < n_pixels(); ++i) {
             buf[i * 3 + 0] = (buf[i * 3 + 0] - mean[0]) / std[0];
             buf[i * 3 + 1] = (buf[i * 3 + 1] - mean[1]) / std[1];
@@ -976,20 +993,31 @@ struct mtmd_image_f32 {
         if (is_placeholder()) {
             throw std::runtime_error("this mtmd_image_f32 is a placeholder");
         }
-        return buf;
+        return *data;
     }
 
     // note to contributors: NEVER add a get_rw_buf(), it is a DANGEROUS pattern
 
     bool is_placeholder() const {
-        return buf.empty();
+        return !data || data->empty();
     }
 
     void serialize(struct mtmd_serialization & ser) const;
     void deserialize(struct mtmd_serialization & ser);
 
   private:
-    std::vector<float> buf;
+    // copies of the image (e.g. of its chunk) share the pixels until one of them is changed
+    std::shared_ptr<std::vector<float>> data;
+
+    std::vector<float> & rw_buf() {
+        if (!data) {
+            data = std::make_shared<std::vector<float>>();
+        } else if (data.use_count() > 1) {
+            data = std::make_shared<std::vector<float>>(*data);
+        }
+        return *data;
+    }
+
     int nx_ = 0;
     int ny_ = 0;
 
