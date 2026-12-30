@@ -794,8 +794,12 @@ struct llm_tokenizer_bpe_session {
                 index++;
                 symbols.emplace_back(sym);
             }
-            for (int i = 1; i < (int) symbols.size(); ++i) {
-                add_new_bigram(i - 1, i);
+            if (symbols.size() <= n_symbols_scan) {
+                merge_scan();
+            } else {
+                for (int i = 1; i < (int) symbols.size(); ++i) {
+                    add_new_bigram(i - 1, i);
+                }
             }
 
             // build token(s)
@@ -877,6 +881,47 @@ struct llm_tokenizer_bpe_session {
     }
 
 private:
+    // most words have few symbols, then it is faster to look at all pairs for the next merge than to keep them in a queue
+    static constexpr size_t n_symbols_scan = 64;
+
+    int get_rank(int left, int right) const {
+        return right == -1 ? -1 : vocab.find_bpe_rank(
+                std::string_view(symbols[left].text,  symbols[left].n),
+                std::string_view(symbols[right].text, symbols[right].n));
+    }
+
+    // the same merges in the same order as with the queue: lowest rank first, then the leftmost pair
+    void merge_scan() {
+        int ranks[n_symbols_scan]; // of a symbol and the next one
+        const int n = symbols.size();
+        for (int i = 0; i < n; ++i) {
+            ranks[i] = get_rank(i, symbols[i].next);
+        }
+        while (true) {
+            int left = -1;
+            for (int i = 0; i < n; ++i) {
+                if (ranks[i] >= 0 && (left == -1 || ranks[i] < ranks[left])) {
+                    left = i;
+                }
+            }
+            if (left == -1) {
+                return;
+            }
+            const int right = symbols[left].next;
+            symbols[left].n   += symbols[right].n;
+            symbols[left].next = symbols[right].next;
+            symbols[right].n   = 0;
+            ranks[right]       = -1;
+            if (symbols[left].next >= 0) {
+                symbols[symbols[left].next].prev = left;
+            }
+            ranks[left] = get_rank(left, symbols[left].next);
+            if (symbols[left].prev >= 0) {
+                ranks[symbols[left].prev] = get_rank(symbols[left].prev, left);
+            }
+        }
+    }
+
     void add_new_bigram(int left, int right) {
         if (left == -1 || right == -1) {
             return;
@@ -2210,15 +2255,85 @@ struct llama_vocab::impl {
 
     std::vector<llama_token> cache_special_tokens;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
-    using bpe_rank_key = std::pair<std::string_view, std::string_view>;
-    struct pair_hash {
-        size_t operator()(const bpe_rank_key & p) const {
-            return std::hash<std::string_view>{}(p.first) ^
-                   (std::hash<std::string_view>{}(p.second) << 1);
+    // Merge ranks by (left, right). Tokenizing looks up every pair of neighbours, and most of them are not in the table: with open addressing and a part
+    // of the hash in each slot such a lookup reads one cache line
+    struct bpe_rank_table {
+        // merge i is (strs[2*i], strs[2*i + 1])
+        std::vector<std::string> strs;
+
+        void reserve(size_t n) {
+            strs.reserve(2*n);
+            size_t size = 16;
+            while (size < 2*n) {
+                size *= 2;
+            }
+            slots.assign(size, slot());
+        }
+
+        // the first one of equal merges counts
+        void add(std::string left, std::string right) {
+            GGML_ASSERT(strs.size() < slots.size());
+            const uint64_t h = hash(left, right);
+            const bool is_new = find(left, right) < 0;
+            strs.push_back(std::move(left));
+            strs.push_back(std::move(right));
+            if (!is_new) {
+                return;
+            }
+            size_t i = h & (slots.size() - 1);
+            while (slots[i].rank >= 0) {
+                i = (i + 1) & (slots.size() - 1);
+            }
+            slots[i] = { (uint32_t) (h >> 32), (int32_t) (strs.size()/2 - 1) };
+            n_used++;
+        }
+
+        int find(const std::string_view left, const std::string_view right) const {
+            if (slots.empty()) {
+                return -1;
+            }
+            const uint64_t h = hash(left, right);
+            for (size_t i = h & (slots.size() - 1); slots[i].rank >= 0; i = (i + 1) & (slots.size() - 1)) {
+                const auto & slot = slots[i];
+                if (slot.tag == (uint32_t) (h >> 32) && strs[2*slot.rank] == left && strs[2*slot.rank + 1] == right) {
+                    return slot.rank;
+                }
+            }
+            return -1;
+        }
+
+        size_t size() const { return n_used; }
+
+    private:
+        struct slot {
+            uint32_t tag  = 0;
+            int32_t  rank = -1;
+        };
+        std::vector<slot> slots;
+        size_t n_used = 0;
+
+        static uint64_t mix(uint64_t h, const std::string_view str) {
+            const char * data = str.data();
+            size_t n = str.size();
+            h ^= n*0x9e3779b97f4a7c15ull;
+            while (n > 0) {
+                uint64_t v = 0;
+                const size_t k = std::min<size_t>(n, 8);
+                memcpy(&v, data, k);
+                h  = (h ^ v)*0xff51afd7ed558ccdull;
+                h ^= h >> 32;
+                data += k;
+                n    -= k;
+            }
+            return h;
+        }
+
+        static uint64_t hash(const std::string_view left, const std::string_view right) {
+            const uint64_t h = mix(mix(0, left)*0xc4ceb9fe1a85ec53ull, right);
+            return h ^ (h >> 29);
         }
     };
-    std::deque<std::string> bpe_rank_strs; // stable backing storage for bpe_ranks keys
-    std::unordered_map<bpe_rank_key, int, pair_hash> bpe_ranks;
+    bpe_rank_table bpe_ranks;
 
     // set of all tokens that cause "end of generation"
     std::set<llama_token> special_eog_ids;
@@ -2325,9 +2440,7 @@ bool llama_vocab::impl::load_bpe_ranks(const gguf_context * ctx, const LLM_KV & 
 
         const char * sep = *word ? strchr(word + 1, ' ') : nullptr;
 
-        auto & left  = bpe_rank_strs.emplace_back(word, sep ? sep - word : 0);
-        auto & right = bpe_rank_strs.emplace_back(sep ? sep + 1 : "");
-        bpe_ranks.emplace(bpe_rank_key(left, right), i);
+        bpe_ranks.add(std::string(word, sep ? sep - word : 0), sep ? sep + 1 : "");
     }
     return true;
 }
@@ -4687,26 +4800,16 @@ int llama_vocab::max_token_len() const {
 }
 
 int llama_vocab::find_bpe_rank(std::string_view token_left, std::string_view token_right) const {
-    GGML_ASSERT(token_left.find(' ')  == std::string_view::npos);
-    GGML_ASSERT(token_right.find(' ') == std::string_view::npos);
-
-    auto it = pimpl->bpe_ranks.find(std::make_pair(token_left, token_right));
-    if (it == pimpl->bpe_ranks.end()) {
-        return -1;
-    }
-
-    return it->second;
+    return pimpl->bpe_ranks.find(token_left, token_right);
 }
 
 std::vector<std::string> llama_vocab::get_bpe_merges() const {
-    int max_rank = -1;
-    for (const auto & pair : pimpl->bpe_ranks) {
-        max_rank = std::max(max_rank, pair.second);
-    }
-    std::vector<std::string> result(max_rank + 1);
+    const auto & strs = pimpl->bpe_ranks.strs;
 
-    for (const auto & pair : pimpl->bpe_ranks) {
-        result[pair.second] = std::string(pair.first.first) + " " + std::string(pair.first.second);
+    std::vector<std::string> result(strs.size()/2);
+
+    for (size_t i = 0; i < result.size(); i++) {
+        result[i] = strs[2*i] + " " + strs[2*i + 1];
     }
 
     return result;
