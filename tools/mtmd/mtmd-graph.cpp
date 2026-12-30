@@ -566,10 +566,14 @@ ggml_tensor * mtmd_graph::build_attn(
         float kq_scale,
         int il,
         ggml_tensor * sinks) const {
-    // flash attention reads K and V as F16, converted next to the ops that make them so that a backend can write F16 there
-    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
-        k_cur = k_cur->type == GGML_TYPE_F16 ? k_cur : ggml_cast(ctx0, k_cur, GGML_TYPE_F16);
-        v_cur = v_cur->type == GGML_TYPE_F16 ? v_cur : ggml_cast(ctx0, v_cur, GGML_TYPE_F16);
+    const auto to_f16 = [&](ggml_tensor * t) {
+        return t->type == GGML_TYPE_F16 ? t : ggml_cast(ctx0, t, GGML_TYPE_F16);
+    };
+    // flash attention reads K and V as F16. Without RoPE they are converted next to the matmuls that make them, so that a backend can write F16 there
+    // with RoPE they are converted below: the order of the nodes decides if a backend writes F16 from the RoPE, which rounds in another way
+    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED && k_cur->op != GGML_OP_ROPE) {
+        k_cur = to_f16(k_cur);
+        v_cur = to_f16(v_cur);
     }
 
     // these nodes are added to the graph together so that they are not reordered
@@ -585,8 +589,10 @@ ggml_tensor * mtmd_graph::build_attn(
     ggml_tensor * cur;
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
-        ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
-        ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
+        ggml_tensor * k = to_f16(k_cur);
+        ggml_tensor * v = to_f16(v_cur);
+        k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+        v = ggml_permute(ctx0, v, 0, 2, 1, 3);
         // mask must be f16 here, use build_inp_attn_mask()
         GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16);
 
