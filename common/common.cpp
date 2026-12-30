@@ -3042,9 +3042,10 @@ size_t common_state_data::save(llama_context * ctx, llama_seq_id seq_id, llama_s
 
     const size_t n = llama_state_seq_get_data_ext(ctx, tmp, size, seq_id, flags);
 
-    auto copy = [staging, tmp, dst = buf.data(), n]() {
+    auto copy = [staging = staging, tmp, dst = buf.data(), n]() mutable {
         memcpy(dst, tmp, n);
         staging->release();
+        staging.reset(); // the thread keeps this object until the data is used, but not the pinned memory
     };
     try {
         pending = std::async(std::launch::async, copy);
