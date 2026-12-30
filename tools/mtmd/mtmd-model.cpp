@@ -1625,6 +1625,17 @@ struct mtmd_model_loader {
             if (cur) {
                 tensors_to_load.push_back(cur);
                 ggml_tensor * data_tensor = ggml_dup_tensor(model.ctx_data.get(), cur);
+                // weights that are only used as src0 of matmuls: the backend may pad their row stride
+                {
+                    int n_mm = 0;
+                    int len  = 0;
+                    const bool is_blk  = name.compare(0, 6, "v.blk.") == 0 && (name.find(".attn_") != std::string::npos || name.find(".ffn_") != std::string::npos);
+                    const bool is_deep = name.compare(0, 12, "v.deepstack.") == 0 && name.find(".fc") != std::string::npos;
+                    const bool is_mm   = sscanf(name.c_str(), "mm.%d.weight%n", &n_mm, &len) == 1 && len == (int) name.size();
+                    if ((is_blk || is_deep || is_mm) && string_ends_with(name, ".weight") && ggml_n_dims(cur) == 2) {
+                        data_tensor->flags |= GGML_TENSOR_FLAG_PAD_ROWS;
+                    }
+                }
                 ggml_set_name(data_tensor, cur->name);
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
@@ -4748,7 +4759,11 @@ struct mtmd_model_loader {
                     if (!fin) {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
-                    size_t num_bytes = ggml_nbytes(cur);
+                    // the file is packed, the tensor may have a padded row stride (see GGML_TENSOR_FLAG_PAD_ROWS)
+                    const size_t  row_size   = ggml_row_size(cur->type, cur->ne[0]);
+                    const bool    row_padded = ggml_n_dims(cur) == 2 && cur->nb[1] != row_size;
+                    const int64_t n_rows     = ggml_nrows(cur);
+                    size_t num_bytes = row_padded ? row_size*n_rows : ggml_nbytes(cur);
                     if (ggml_backend_buft_is_host(buft)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
@@ -4756,7 +4771,11 @@ struct mtmd_model_loader {
                         // read into a temporary buffer first, then copy to device memory
                         read_buf.resize(num_bytes);
                         fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
-                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                        if (row_padded) {
+                            ggml_backend_tensor_set_2d(cur, read_buf.data(), 0, row_size, n_rows, cur->nb[1], row_size);
+                        } else {
+                            ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                        }
                     }
                     data_loaded += num_bytes;
                     if (progress_callback && total_data_size > 0) {
