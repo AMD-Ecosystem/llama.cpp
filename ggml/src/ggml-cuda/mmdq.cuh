@@ -16,7 +16,7 @@
 //   GGML_CUDA_MMDQ_FUSE_RES   default 1 (0 = disable fusing a following residual add into dense MMDQ)
 //   GGML_CUDA_MMDQ_FUSE_SET_ROWS default 1 (0 = disable writing the values of the attention straight to the KV cache)
 //   GGML_CUDA_MMDQ_CFG        0-3 = force one tile shape for dense MMDQ (default: picked by shape)
-//   GGML_CUDA_MMDQ_LAST_TILE  default 1 (0 = no tile of 192 tokens for the last 129 to 192 tokens of Q4_K and Q6_K matmuls)
+//   GGML_CUDA_MMDQ_LAST_TILE  default 1 (0 = no tiles of 160 or 192 tokens for the last tokens of Q4_K and Q6_K matmuls)
 //   GGML_CUDA_MMDQ_F32, GGML_CUDA_MMDQ_IQ4  default 1 (0 = keep F32 / IQ4_XS and IQ4_NL weights on the other paths)
 //   GGML_CUDA_MMDQ_SHARE_SRC1 default 1 (0 = disable reusing one f16 src1 conversion across nearby dense MMDQ matmuls)
 //   GGML_CUDA_MMDQ_DIRECT_SRC1 default 1 (0 = norms and attention always write F32, also when only dense MMDQ matmuls read it)

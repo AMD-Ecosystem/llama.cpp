@@ -1665,9 +1665,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mmdq_mat(type, 2048, 2000, n));
         }
     }
-    // 129 to 192 tokens after the tiles with 256: one tile with 192 tokens at the end, with every kind of output
+    // tiles with 160 or 192 tokens for the last tokens or for all of them, with every kind of output
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
-        for (int64_t n : {161, 641, 700, 1216}) {
+        for (int64_t n : {130, 161, 298, 641, 700, 776, 1216, 1322}) {
             test_cases.emplace_back(new test_mmdq_mat(type, 2048, 2048, n, false, false, false, true));
             test_cases.emplace_back(new test_mmdq_mat(type, 2048, 1024, n, true, false, false, true));
             test_cases.emplace_back(new test_mmdq_mat(type, 2048, 4000, n, true, true));

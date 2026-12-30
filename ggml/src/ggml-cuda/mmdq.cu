@@ -1404,24 +1404,43 @@ static int mmdq_pick_tile(const int ncols_x, const int nrows_x, const int ncols_
     return best;
 }
 
-// Number of tokens at the end that one tile with 192 tokens takes after the other tiles are done, 0 if this is not faster.
-// If the rest after the tiles with 256 tokens is 129 to 192, a second tile with 128 tokens would be mostly empty.
-static constexpr mmdq_tile_cfg mmdq_tile_last = { 192, 128, 0.96f };
+// The last tokens can run in a second kernel with tiles of 160 or 192 tokens, if the tiles above leave too much of their last token tile empty.
+// The tokens before them are a multiple of 256, or none.
+static constexpr mmdq_tile_cfg mmdq_tile_cfgs_last[2] = {
+    { 160, 128, 0.95f },
+    { 192, 128, 0.96f },
+};
 
-static int mmdq_last_tokens(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu) {
+struct mmdq_last_tiles {
+    int n   = 0; // tokens, 0: no second kernel
+    int cfg = 0;
+};
+
+static mmdq_last_tiles mmdq_pick_last_tiles(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu) {
     static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_LAST_TILE", true);
-    const int n_last = ncols_y % 256;
-    if (!enabled || n_last <= 128 || n_last > mmdq_tile_last.bt) {
-        return 0;
+    mmdq_last_tiles res;
+    const int rest = ncols_y % 256;
+    if (!enabled || rest == 0 || rest > 192) {
+        return res;
     }
-    float t_all  = 0.0f;
-    float t_main = 0.0f;
-    mmdq_pick_tile(ncols_x, nrows_x, ncols_y, glu, ncu, 0, true, &t_all);
-    if (ncols_y > n_last) {
-        mmdq_pick_tile(ncols_x, nrows_x, ncols_y - n_last, glu, ncu, 0, true, &t_main);
-        t_main += 10.0f; // the second kernel starts when the first one is done
+    const int rows = glu ? 2*nrows_x : nrows_x;
+    float     best = 0.0f;
+    mmdq_pick_tile(ncols_x, nrows_x, ncols_y, glu, ncu, 0, true, &best);
+    for (int n_main = ncols_y - rest; n_main >= 0; n_main -= 256) {
+        // the second kernel starts when the first one is done
+        const float t_main = n_main > 0 ? mmdq_tile_time(mmdq_tile_cfgs[0], n_main/256, ncols_x, rows, ncu) + 10.0f : 0.0f;
+        for (int i = 0; i < 2; ++i) {
+            const mmdq_tile_cfg & c = mmdq_tile_cfgs_last[i];
+            const int   n = ncols_y - n_main;
+            const float t = t_main + mmdq_tile_time(c, (n + c.bt - 1)/c.bt, ncols_x, rows, ncu);
+            if (t < best) {
+                best    = t;
+                res.n   = n;
+                res.cfg = i;
+            }
+        }
     }
-    return t_main + mmdq_tile_time(mmdq_tile_last, 1.0f, ncols_x, glu ? 2*nrows_x : nrows_x, ncu) < t_all ? n_last : 0;
+    return res;
 }
 
 template <ggml_type type, int glu>
@@ -1434,9 +1453,10 @@ static void mul_mat_dq_switch(
     // GGML_CUDA_MMDQ_CFG=0-3 forces one tile shape
     static const int cfg_env = mmdq_env_int("GGML_CUDA_MMDQ_CFG", -1);
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
-        const int n_last = cfg_env >= 0 ? 0 : mmdq_last_tokens(ncols_x, nrows_x, ncols_y, mmdq_is_glu(glu), mmdq_num_workers(mmdq_ctx->device));
-        if (n_last > 0) {
-            const int64_t n_main = ncols_y - n_last;
+        const mmdq_last_tiles last = cfg_env >= 0 ? mmdq_last_tiles() :
+            mmdq_pick_last_tiles(ncols_x, nrows_x, ncols_y, mmdq_is_glu(glu), mmdq_num_workers(mmdq_ctx->device));
+        if (last.n > 0) {
+            const int64_t n_main = ncols_y - last.n;
             if (n_main > 0) {
                 mul_mat_dq_switch<type, glu>(x, y, dst, ncols_x, nrows_x, n_main, stride_row_x, stride_col_dst, epi, stream, stride_col_y);
             }
@@ -1449,8 +1469,13 @@ static void mul_mat_dq_switch(
             if (epi.res) {
                 epi_last.res += n_main*epi.stride_col_res;
             }
-            mul_mat_dq_launch<type, glu, mmdq_tile_last.bt, mmdq_tile_last.bo, 4, 2>(x, y + n_main*stride_col_y, dst ? dst + n_main*stride_col_dst : nullptr,
-                ncols_x, nrows_x, n_last, stride_row_x, stride_col_dst, epi_last, stream, stride_col_y);
+            const half * y_last   = y + n_main*stride_col_y;
+            float      * dst_last = dst ? dst + n_main*stride_col_dst : nullptr;
+            if (last.cfg == 0) {
+                mul_mat_dq_launch<type, glu, 160, 128, 2, 4>(x, y_last, dst_last, ncols_x, nrows_x, last.n, stride_row_x, stride_col_dst, epi_last, stream, stride_col_y);
+            } else {
+                mul_mat_dq_launch<type, glu, 192, 128, 4, 2>(x, y_last, dst_last, ncols_x, nrows_x, last.n, stride_row_x, stride_col_dst, epi_last, stream, stride_col_y);
+            }
             return;
         }
     }
