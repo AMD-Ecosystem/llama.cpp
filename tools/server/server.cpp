@@ -782,6 +782,17 @@ static int server_run_instance(common_params & params, server_role & role, commo
     server_tools   tools;
 
     server_http_context ctx_http;
+#if defined(__GLIBC__)
+    // Every request runs on another HTTP thread. With an arena per thread and large buffers from mmap, the ~30 MB that an image takes on its way
+    // to the encoder are fresh pages each time. One arena that keeps freed memory reuses them.
+    // Only with an image model: other servers would keep the memory of large prompts and checkpoints for nothing.
+    if (!params.mmproj.path.empty() && !getenv("MALLOC_ARENA_MAX")) {
+        mallopt(M_ARENA_MAX, 1);
+        mallopt(M_MMAP_THRESHOLD, 32*1024*1024); // the largest value
+        mallopt(M_TRIM_THRESHOLD, 256*1024*1024);
+    }
+#endif
+
     if (!ctx_http.init(params)) {
         SRV_ERR("%s", "failed to initialize HTTP server\n");
         return 1;
@@ -1004,16 +1015,6 @@ int llama_server(int argc, char ** argv) {
 #ifndef _WIN32
     // Ignore SIGPIPE so the server does not crash if a child (MCP server, tools runtime) exits while we are writing to its stdin
     signal(SIGPIPE, SIG_IGN);
-#endif
-
-#if defined(__GLIBC__)
-    // Every request runs on another HTTP thread. With an arena per thread and large buffers from mmap, the ~30 MB that an image takes on its way
-    // to the encoder are fresh pages each time. One arena that keeps freed memory reuses them.
-    if (!getenv("MALLOC_ARENA_MAX")) {
-        mallopt(M_ARENA_MAX, 1);
-        mallopt(M_MMAP_THRESHOLD, 32*1024*1024); // the largest value
-        mallopt(M_TRIM_THRESHOLD, 256*1024*1024);
-    }
 #endif
 
     // own arguments required by this example
