@@ -1231,6 +1231,11 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         info.n_ctx_train = gguf_get_val_u32(gguf_ctx.get(), ctx_id);
     }
 
+    const int64_t exp_id = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
+    if (exp_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), exp_id) == GGUF_TYPE_UINT32) {
+        info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
+    }
+
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
@@ -1734,9 +1739,33 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+int32_t common_preferred_n_ubatch(const std::vector<ggml_backend_dev_t> & devices, const bool moe, const int32_t n_ubatch) {
+    auto preferred = [moe](ggml_backend_dev_t dev) {
+        auto * fn = (ggml_backend_dev_n_ubatch_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_n_ubatch");
+        return fn ? fn(dev, moe) : 0;
+    };
+    int32_t res = 0;
+    if (devices.empty()) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            res = std::max(res, preferred(ggml_backend_dev_get(i)));
+        }
+    }
+    for (ggml_backend_dev_t dev : devices) {
+        res = dev ? std::max(res, preferred(dev)) : res; // the list can end with a nullptr
+    }
+    return res > 0 ? res : n_ubatch;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     common_moe_cache_fit(params);
+
+    // not given by the user, a preset or the MoE cache
+    static const int32_t n_ubatch_default = common_params().n_ubatch;
+    if (!params.moe_cache_fit_keep.n_ubatch && params.n_ubatch == n_ubatch_default && params.n_gpu_layers != 0) {
+        const bool moe = common_get_gguf_info(params.model.path).n_expert > 0;
+        params.n_ubatch = common_preferred_n_ubatch(params.devices, moe, params.n_ubatch);
+    }
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);

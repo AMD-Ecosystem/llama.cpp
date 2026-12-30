@@ -1044,6 +1044,7 @@ common_decision_type common_get_decision_type(const struct llama_model * model);
 struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
+    uint32_t             n_expert      = 0;                            // 0 if it has none, or unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
 };
@@ -1073,6 +1074,9 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
+// ubatch size that the devices process prompts fastest with, n_ubatch if they have no preference. devices: empty = all GPUs
+int32_t common_preferred_n_ubatch(const std::vector<ggml_backend_dev_t> & devices, bool moe, int32_t n_ubatch);
+
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
 // --moe-cache-fit: pick the MoE cache params that the user did not set (experts in the CPU, cache size, load mode, threads, ubatch)

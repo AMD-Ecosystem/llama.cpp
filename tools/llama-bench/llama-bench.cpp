@@ -470,7 +470,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -pg <pp,tg>                                       (default: %s)\n", join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
     printf("  -d, --n-depth <n>                                 (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
     printf("  -b, --batch-size <n>                              (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
-    printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
+    printf("  -ub, --ubatch-size <n>                            (default: %s, or what the device prefers)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
     printf("  -ctv, --cache-type-v <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
     printf("  -t, --threads <n>                                 (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
@@ -498,6 +498,10 @@ static void print_usage(int /* argc */, char ** argv) {
         "Multiple values can be given for each parameter by separating them with ','\n"
         "or by specifying the parameter multiple times. Ranges can be given as\n"
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
+}
+
+static int preferred_n_ubatch(const std::string & model, const std::vector<ggml_backend_dev_t> & devices) {
+    return common_preferred_n_ubatch(devices, common_get_gguf_info(model).n_expert > 0, cmd_params_defaults.n_ubatch[0]);
 }
 
 static cmd_params parse_cmd_params(int argc, char ** argv) {
@@ -1112,6 +1116,13 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     }
     if (params.n_ubatch.empty()) {
         params.n_ubatch = cmd_params_defaults.n_ubatch;
+        for (const auto & m : params.model) {
+            for (const auto & devs : params.devices.empty() ? cmd_params_defaults.devices : params.devices) {
+                if (preferred_n_ubatch(m, devs) != cmd_params_defaults.n_ubatch[0]) {
+                    params.n_ubatch = { -1 }; // chosen for each model and device
+                }
+            }
+        }
     }
     if (params.type_k.empty()) {
         params.type_k = cmd_params_defaults.type_k;
@@ -1340,7 +1351,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_gen                 = */ 0,
                 /* .n_depth               = */ nd,
                 /* .n_batch               = */ nb,
-                /* .n_ubatch              = */ nub,
+                /* .n_ubatch              = */ nub < 0 ? preferred_n_ubatch(m, devs) : nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
                 /* .n_threads             = */ nt,
@@ -1378,7 +1389,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_gen                 = */ n_gen,
                 /* .n_depth               = */ nd,
                 /* .n_batch               = */ nb,
-                /* .n_ubatch              = */ nub,
+                /* .n_ubatch              = */ nub < 0 ? preferred_n_ubatch(m, devs) : nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
                 /* .n_threads             = */ nt,
@@ -1416,7 +1427,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_gen                 = */ n_pg.second,
                 /* .n_depth               = */ nd,
                 /* .n_batch               = */ nb,
-                /* .n_ubatch              = */ nub,
+                /* .n_ubatch              = */ nub < 0 ? preferred_n_ubatch(m, devs) : nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
                 /* .n_threads             = */ nt,

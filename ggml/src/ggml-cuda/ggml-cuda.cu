@@ -4628,8 +4628,17 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// RDNA3.5: the matmul and attention kernels need about 1024 tokens to fill the GPU. Every ubatch reads most of the experts again, however few tokens they get
+static int ggml_backend_cuda_dev_n_ubatch(ggml_backend_dev_t dev, bool moe) {
+    const ggml_backend_cuda_device_context * ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    return GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx->device].cc) ? (moe ? 2048 : 1024) : 0;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_n_ubatch") == 0) {
+        return (void *)ggml_backend_cuda_dev_n_ubatch;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

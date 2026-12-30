@@ -228,6 +228,9 @@ extern "C" {
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
 
+    // Number of tokens per graph (ubatch) that processes prompts fastest on the device, 0 if there is no preference ("ggml_backend_dev_n_ubatch")
+    // moe: the model has experts
+    typedef int                          (*ggml_backend_dev_n_ubatch_t)(ggml_backend_dev_t dev, bool moe);
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
     // Set the number of threads for the backend
