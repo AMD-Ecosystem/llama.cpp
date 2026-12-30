@@ -4,6 +4,9 @@
 
 void ggml_cuda_op_rope(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// vision RoPE that can also write F16 through ggml_cuda_op_rope_fused
+bool ggml_cuda_rope_vision_vec4_supported(int cc, const ggml_tensor * rope);
+
 void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // out: the SET_ROWS or CPY that takes the rope result

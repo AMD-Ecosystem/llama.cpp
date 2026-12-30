@@ -28,6 +28,24 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
 void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
     const float * bias = nullptr, const ggml_tensor * res = nullptr);
 
+// Dense matmul with F16/BF16 weights: y holds n rows of w->ne[0] values in the type of w. GGML_CUDA_MMDQ_16BIT=0 disables it (hipBLASLt instead).
+//   w_up:              dst = act(y*w + bias) * (y*w_up + bias_up) in the type of w, act SILU or GELU, both biases required
+//   act GELU:          dst = gelu(y*w + bias) in the type of w, bias required
+//   act COUNT (none):  dst = y*w + bias + res in F32, bias and res optional
+bool ggml_cuda_should_use_mmdq_16bit(const ggml_tensor * w, int64_t n, int cc);
+
+void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * w_up, const void * y, int64_t stride_y,
+    int64_t n, ggml_unary_op act, const float * bias, const float * bias_up, const float * res, void * dst, int64_t stride_dst);
+
+// converts src1 of mm and writes mm (+ bias + res) to dst
+void ggml_cuda_mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const float * bias, const float * res, float * dst);
+
+// row stride of temporary 16-bit activations with ne0 values per row: padded if packed rows alias in the cache
+int64_t ggml_cuda_mmdq_row_stride(const ggml_backend_cuda_context & ctx, int64_t ne0);
+
+// contiguous F32 tensor to 16-bit rows
+void ggml_cuda_mmdq_convert_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_type type, void * dst, int64_t stride);
+
 bool ggml_cuda_should_use_mmdq_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
 
 void ggml_cuda_mul_mat_id_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);

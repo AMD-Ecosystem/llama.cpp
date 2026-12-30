@@ -542,6 +542,59 @@ static void rope_multi_cuda(const T *            x,
     }
 }
 
+// Vision RoPE where one thread rotates 4 pairs, consecutive threads work on consecutive memory (the rows of different tokens are often a power of two
+// apart and share cache sets). Same arithmetic as rope_vision without YaRN.
+template <typename D>
+static __global__ void rope_vision_vec4(const float * x, D * dst, const int npairs, const int nheads, const int ntokens, const int nbatch,
+        const int s01, const int s02, const int s03, const int s1, const int s2, const int s3, const int32_t * __restrict__ pos,
+        const float freq_scale, const float attn_factor, const float theta_scale, const int sect0, const int sect1) {
+    const int nquads = npairs/4;
+    const int id  = blockIdx.x*blockDim.x + threadIdx.x;
+    const int row = id/nquads;
+    const int q   = id - row*nquads;
+    const int tb  = row/nheads;
+    const int h   = row - tb*nheads;
+    const int b   = tb/ntokens;
+    const int t   = tb - b*ntokens;
+    if (b >= nbatch) {
+        return;
+    }
+    const float * xh = x + 4*q + h*s01 + (int64_t) t*s02 + (int64_t) b*s03;
+    const float4 x0 = *(const float4 *) xh;
+    const float4 x1 = *(const float4 *) (xh + npairs);
+    const float a[4] = {x0.x, x0.y, x0.z, x0.w};
+    const float d[4] = {x1.x, x1.y, x1.z, x1.w};
+    struct alignas(4*sizeof(D)) vec4 { D v[4]; };
+    vec4 y0;
+    vec4 y1;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int sector = (4*q + j) % (sect0 + sect1);
+        const int p      = sector < sect0 ? sector : sector - sect0;
+        const float theta_base = pos[sector < sect0 ? t : t + ntokens] * powf(theta_scale, p);
+        const float theta      = freq_scale * theta_base;
+        const float c = cosf(theta) * attn_factor;
+        const float s = sinf(theta) * attn_factor;
+        y0.v[j] = ggml_cuda_cast<D>(a[j]*c - d[j]*s);
+        y1.v[j] = ggml_cuda_cast<D>(a[j]*s + d[j]*c);
+    }
+    D * yh = dst + 4*q + h*s1 + (int64_t) t*s2 + (int64_t) b*s3;
+    *(vec4 *) yh            = y0;
+    *(vec4 *) (yh + npairs) = y1;
+}
+
+bool ggml_cuda_rope_vision_vec4_supported(const int cc, const ggml_tensor * rope) {
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_ROPE_VISION_VEC4"); return !e || atoi(e) != 0; }();
+    const ggml_tensor * src = rope->src[0];
+    const int32_t * op = (const int32_t *) rope->op_params;
+    float ext_factor;
+    memcpy(&ext_factor, op + 7, sizeof(float));
+    return enabled && GGML_CUDA_CC_IS_RDNA3_5(cc) && op[2] == GGML_ROPE_TYPE_VISION && ext_factor == 0.0f && !rope->src[2] &&
+        src->type == GGML_TYPE_F32 && rope->type == GGML_TYPE_F32 && src->ne[0] % 8 == 0 && op[11] + op[12] > 0 &&
+        src->nb[0] == sizeof(float) && (uintptr_t) src->data % 16 == 0 && src->nb[1] % 16 == 0 && src->nb[2] % 16 == 0 && src->nb[3] % 16 == 0 &&
+        ggml_is_contiguous(rope) && (uintptr_t) rope->data % 16 == 0;
+}
+
 template <bool forward, typename T>
 static void rope_vision_cuda(const T *            x,
                              T *                  dst,
@@ -759,7 +812,20 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
             GGML_ABORT("fatal error");
         }
     } else if (is_vision) {
-        if (src0->type == GGML_TYPE_F32) {
+        if (forward && ggml_cuda_rope_vision_vec4_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+            const float   theta_scale = powf(freq_base, -2.0f/n_dims);
+            const int64_t ne03        = src0->ne[3];
+            const int64_t nthreads    = ne00/8*ne01*ne02*ne03;
+            const int     nblocks     = (nthreads + 255)/256;
+            if (dst_type == GGML_TYPE_F16) {
+                rope_vision_vec4<<<nblocks, 256, 0, stream>>>((const float *) src0_d, (half *) dst_d, (int) ne00/2, (int) ne01, (int) ne02, (int) ne03,
+                    (int) s01, (int) s02, (int) s03, (int) s1, (int) s2, (int) s3, pos, freq_scale, attn_factor, theta_scale, sections.v[0], sections.v[1]);
+            } else {
+                GGML_ASSERT(dst_type == GGML_TYPE_F32);
+                rope_vision_vec4<<<nblocks, 256, 0, stream>>>((const float *) src0_d, (float *) dst_d, (int) ne00/2, (int) ne01, (int) ne02, (int) ne03,
+                    (int) s01, (int) s02, (int) s03, (int) s1, (int) s2, (int) s3, pos, freq_scale, attn_factor, theta_scale, sections.v[0], sections.v[1]);
+            }
+        } else if (src0->type == GGML_TYPE_F32) {
             rope_vision_cuda<forward>((const float *) src0_d, (float *) dst_d, ne00, ne01, ne02, s01, s02, s03, s1,
                                       s2, s3, n_dims, nr, pos, freq_scale, freq_base, ext_factor, attn_factor,
                                       corr_dims, freq_factors, sections, stream);

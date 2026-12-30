@@ -642,6 +642,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
+    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            !ggml_get_src_scale(dst, 0) && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED && ggml_prec_get_src(dst, 1) == GGML_PREC_UNDEFINED &&
+            ggml_get_op_params_i32(dst, 1) == 0 && getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") == nullptr && ggml_cuda_should_use_mmdq_16bit(src0, ne11, cc) &&
+            ggml_cuda_can_convert_rows_padded(src1->type, src1->data, ne10, ne10, ggml_cuda_mmdq_row_stride(ctx, ne10))) {
+        ggml_cuda_mul_mat_dq_16bit(ctx, dst, nullptr, nullptr, (float *) dst->data);
+        return false;
+    }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 

@@ -594,6 +594,10 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
 }
 
 void ggml_cuda_flash_attn_ext_vision(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_flash_attn_ext_rows_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+        ggml_cuda_flash_attn_ext_rows(dst, nullptr, false, ctx.stream());
+        return;
+    }
     fattn_vision_launch(ctx, dst, false);
 }
 

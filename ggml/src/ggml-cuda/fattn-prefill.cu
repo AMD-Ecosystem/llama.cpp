@@ -166,6 +166,10 @@ flash_attn_ext_rows(const fr_args a) {
     uint64_t cinf  = 0;
     uint64_t cmix  = 0;
     auto load_classes = [&](const int base) __attribute__((always_inline)) {
+        if (a.cls == nullptr) { // no mask
+            cbase = base;
+            return;
+        }
         constexpr int NG = BR/FR_GQ + 1;
         uint8_t v[NG][2];
         const int c0 = min(base + lane,      ntk - 1);
@@ -413,7 +417,14 @@ flash_attn_ext_rows(const fr_args a) {
 #pragma unroll
             for (int st = 0; st < NST; ++st) {
                 const int k = k0 + st*16;
-                if (k < a.nkv) { // nkv is a multiple of 16
+                if (a.cls == nullptr) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (k + 2*e + hl >= a.nkv) {
+                            s[st][e] = -INFINITY;
+                        }
+                    }
+                } else if (k < a.nkv) { // with a mask nkv is a multiple of 16
                     uint32_t mw[8];
                     ((uint4 *) mw)[0] = ((const uint4 *) (mrow + k))[0];
                     ((uint4 *) mw)[1] = ((const uint4 *) (mrow + k))[1];
@@ -527,8 +538,8 @@ bool ggml_cuda_flash_attn_ext_rows_supported(const int cc, const ggml_tensor * d
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return enabled && GGML_CUDA_CC_IS_RDNA3_5(cc) && dst->src[3] != nullptr && K->nb[1] < (1u << 24) && V->nb[1] < (1u << 24) &&
-        (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512);
+    return enabled && GGML_CUDA_CC_IS_RDNA3_5(cc) && K->nb[1] < (1u << 24) && V->nb[1] < (1u << 24) &&
+        (Q->ne[0] == 64 || Q->ne[0] == 80 || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512);
 }
 
 size_t ggml_cuda_flash_attn_ext_rows_cls_size(const ggml_tensor * dst) {
@@ -569,10 +580,10 @@ void ggml_cuda_flash_attn_ext_rows(ggml_tensor * dst, uint8_t * cls, const bool 
     a.nbq1 = Q->nb[1]; a.nbq2 = Q->nb[2]; a.nbq3 = Q->nb[3];
     a.nbk1 = K->nb[1]; a.nbk2 = K->nb[2]; a.nbk3 = K->nb[3];
     a.nbv1 = V->nb[1]; a.nbv2 = V->nb[2]; a.nbv3 = V->nb[3];
-    a.mask = (const char *) M->data; a.nbm1 = M->nb[1]; a.nbm3 = M->nb[3]; a.nbm = M->ne[3];
-    a.cls  = cls;
+    a.mask = M ? (const char *) M->data : nullptr; a.nbm1 = M ? M->nb[1] : 0; a.nbm3 = M ? M->nb[3] : 0; a.nbm = M ? M->ne[3] : 1;
+    a.cls  = M ? cls : nullptr;
 
-    if (classify) {
+    if (M && classify) {
         const int64_t n = (int64_t) ((a.nq + FR_GQ - 1)/FR_GQ)*((a.nkv + bk - 1)/bk);
         const dim3 grid((n + 7)/8, M->ne[3], 1);
         if (bk == 16) {
@@ -586,6 +597,7 @@ void ggml_cuda_flash_attn_ext_rows(ggml_tensor * dst, uint8_t * cls, const bool 
     flash_attn_ext_rows<D_, NS_, NR_, BK_><<<dim3((a.nq*a.gqa + (NR_)*16 - 1)/((NR_)*16)*a.nkvh, Q->ne[3], 1), (NS_)*(NR_)*32, 0, stream>>>(a)
     switch (D) {
         case  64: FR_LAUNCH( 64, 1, 8, 64); break;
+        case  80: FR_LAUNCH( 80, 1, 8, 64); break;
         case 128: FR_LAUNCH(128, 1, 8, 64); break;
         case 256: FR_LAUNCH(256, 2, 4, 16); break;
         case 512: FR_LAUNCH(512, 4, 4, 16); break;

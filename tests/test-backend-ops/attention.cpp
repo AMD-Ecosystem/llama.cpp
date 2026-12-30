@@ -1686,6 +1686,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_rope(GGML_TYPE_BF16, {128, 12, 2, 1},  24, GGML_ROPE_TYPE_IMROPE, 512, 1.4245f, 0.7465f, 1.4245f, false, 0, true, false, 32, 0, 10000.0f, 1.0f, true, GGML_TYPE_F32));
     test_cases.emplace_back(new test_rope(GGML_TYPE_BF16, {128, 32, 2, 1}, 128, GGML_ROPE_TYPE_NEOX, 512, 1.4245f, 0.7465f, 1.4245f, false, 0, true, false, 0, 0, 10000.0f, 1.0f, true, GGML_TYPE_F16));
 
+    // F32 vision rope of the image encoders without YaRN, plain and cast to F16 (CUDA fuses the two on RDNA3.5)
+    for (int64_t d : {64, 72, 80}) {
+        for (ggml_type cast : {GGML_TYPE_COUNT, GGML_TYPE_F16}) {
+            for (int v : {0, 1}) {
+                test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {d, 16, 50, 2}, d, GGML_ROPE_TYPE_VISION, 512, 1.0f, 0.0f, 1.0f, false, v, true, false, 0, 32768, 10000.0f, 32.0f, true, cast));
+            }
+        }
+    }
+
     // rotated dims window at an offset (ggml_rope_set_offset), not supported for vision mode
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (bool fw : {true, false}) { // fw == forward
