@@ -11,6 +11,7 @@
 
 #include "server-common.h"
 
+#include <array>
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
@@ -369,64 +370,53 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 // base64 utils (TODO: use the base64::decode from base64.hpp)
 //
 
-static const std::string base64_chars =
-             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-             "abcdefghijklmnopqrstuvwxyz"
-             "0123456789+/";
+// 6 bit value of each base64 character, 0xFF for the others
+static const std::array<uint8_t, 256> base64_values = [] {
+    std::array<uint8_t, 256> res;
+    res.fill(0xFF);
+    const char * chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; i++) {
+        res[(uint8_t) chars[i]] = (uint8_t) i;
+    }
+    return res;
+}();
 
-static inline bool is_base64(uint8_t c) {
-    return (isalnum(c) || (c == '+') || (c == '/'));
-}
-
+// stops at the first character that is not base64 (e.g. the padding)
 static inline raw_buffer base64_decode(const std::string & encoded_string) {
-    int i = 0;
-    int j = 0;
-    int in_ = 0;
+    const uint8_t * src = (const uint8_t *) encoded_string.data();
+    const size_t    len = encoded_string.size();
 
-    int in_len = encoded_string.size();
+    raw_buffer ret(len/4*3 + 3);
+    uint8_t * dst = ret.data();
 
-    uint8_t char_array_4[4];
-    uint8_t char_array_3[3];
-
-    raw_buffer ret;
-
-    while (in_len-- && (encoded_string[in_] != '=') && is_base64(encoded_string[in_])) {
-        char_array_4[i++] = encoded_string[in_]; in_++;
-        if (i == 4) {
-            for (i = 0; i < 4; i++) {
-                char_array_4[i] = base64_chars.find(char_array_4[i]);
-            }
-
-            char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-            char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-            char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-            for (i = 0; (i < 3); i++) {
-                ret.push_back(char_array_3[i]);
-            }
-
-            i = 0;
+    size_t i = 0;
+    for (; i + 4 <= len; i += 4) {
+        const uint8_t a = base64_values[src[i + 0]];
+        const uint8_t b = base64_values[src[i + 1]];
+        const uint8_t c = base64_values[src[i + 2]];
+        const uint8_t d = base64_values[src[i + 3]];
+        if ((a | b | c | d) & 0x80) {
+            break;
         }
+        *dst++ = (uint8_t) (a << 2 | b >> 4);
+        *dst++ = (uint8_t) (b << 4 | c >> 2);
+        *dst++ = (uint8_t) (c << 6 | d);
     }
 
-    if (i) {
-        for (j = i; j < 4; j++) {
-            char_array_4[j] = 0;
-        }
-
-        for (j = 0; j < 4; j++) {
-            char_array_4[j] = base64_chars.find(char_array_4[j]);
-        }
-
-        char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-        char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-        char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-        for (j = 0; j < i - 1; j++) {
-            ret.push_back(char_array_3[j]);
-        }
+    // the last group can have 2 or 3 characters
+    uint8_t rest[4] = {0, 0, 0, 0};
+    int n = 0;
+    for (; i < len && n < 4 && base64_values[src[i]] != 0xFF; i++) {
+        rest[n++] = base64_values[src[i]];
+    }
+    if (n >= 2) {
+        *dst++ = (uint8_t) (rest[0] << 2 | rest[1] >> 4);
+    }
+    if (n >= 3) {
+        *dst++ = (uint8_t) (rest[1] << 4 | rest[2] >> 2);
     }
 
+    ret.resize(dst - ret.data());
     return ret;
 }
 

@@ -993,6 +993,8 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    // the previous part of the prompt may still be running: do not let two graphs compete for the device
+    llama_synchronize(slot.ctx_tgt);
     res = mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
@@ -1209,6 +1211,7 @@ private:
     // set to llama_model_n_swa(model)
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
+    bool supports_mixed_batch = false; // text tokens and image embeddings in one batch, see can_add_prompt_mixed()
 
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
     int32_t n_swa_reuse;
@@ -1574,6 +1577,11 @@ private:
         }
 
         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+        {
+            char arch[64] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            supports_mixed_batch = llama_get_memory(ctx_tgt) && llama_get_causal_attn(ctx_tgt) && llama_arch_supports_mixed_batch(llama_arch_from_string(arch));
+        }
 
         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
         n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
@@ -2114,7 +2122,8 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                // with --no-cache-prompt no request looks for a saved prompt by default, so do not delay the new task with the copy
+                if (params_base.cache_prompt && slot.prompt_save(*prompt_cache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
@@ -4774,8 +4783,11 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    // checkpoints are only restored through the prompt cache, and the breaks for them cost an extra decode per prompt
+                    do_checkpoint = do_checkpoint && params_base.cache_prompt;
+
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
-                    if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                    if (input_tokens.has_mtmd && ((use_mixed_batch() && !slot.can_split()) || (!wait_shared && alora_scale <= 0 && can_add_prompt_mixed(slot)))) {
                         if (!add_prompt_mixed(slot)) {
                             return;
                         }
@@ -4979,6 +4991,31 @@ private:
     // TODO @ngxson : maybe remove this once we use "mixed" batch everywhere
     bool use_mixed_batch() const {
         return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
+    }
+
+    // a causal prompt with images whose rest fits in the batch does not need one decode per chunk
+    bool can_add_prompt_mixed(const server_slot & slot) const {
+        static const bool enabled = [] { const char * e = getenv("LLAMA_SERVER_MTMD_MIXED"); return !e || atoi(e) != 0; }();
+        if (!enabled || !supports_mixed_batch || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.spec || slot.ctx_dft || is_enc_dec ||
+                slot.n_tokens_split >= 0 || batch.size() + slot.task->n_tokens() - slot.prompt.n_tokens() > llama_n_batch(ctx_tgt)) {
+            return false;
+        }
+        const auto & input_tokens = slot.task->tokens;
+        const size_t idx_cur = slot.prompt.n_tokens();
+        bool has_media = false;
+        for (size_t i = idx_cur; i < (size_t) slot.task->n_tokens(); ) {
+            if (input_tokens[i] != LLAMA_TOKEN_NULL) {
+                i++;
+                continue;
+            }
+            const auto & chunk = input_tokens.find_chunk(i);
+            if (mtmd_decode_use_non_causal(mctx, chunk.get())) {
+                return false;
+            }
+            has_media = true;
+            i += mtmd_input_chunk_get_n_tokens(chunk.get());
+        }
+        return has_media;
     }
 
     // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
