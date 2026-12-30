@@ -1700,9 +1700,9 @@ void common_moe_cache_fit(common_params & params) {
     }
 }
 
-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+bool common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
-        return;
+        return true;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");
@@ -1730,13 +1730,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_compute =*/ params.speculative.draft.ctx_paired,
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    return common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR) == COMMON_PARAMS_FIT_STATUS_SUCCESS;
 }
 
 int32_t common_preferred_n_ubatch(const std::vector<ggml_backend_dev_t> & devices, const bool moe, const int32_t n_ubatch) {
@@ -1778,16 +1778,25 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         const uint64_t n_ctx    = cparams.n_ctx > 0 ? cparams.n_ctx :
             (uint64_t) common_get_gguf_info(params.model.path).n_ctx_train * (cparams.kv_unified ? 1 : cparams.n_seq_max);
 
-        common_fit_apply(params, mparams, cparams);
+        // a preferred ubatch size is only used if it fits, with -fit off this is all that the fit is for
+        const bool fit_params   = params.fit_params;
+        const bool is_preferred = params.n_ubatch != n_ubatch_base;
+
+        params.fit_params = fit_params || is_preferred;
+        const bool fits = common_fit_apply(params, mparams, cparams);
+        params.fit_params = fit_params;
 
         // the compute buffers grow with the ubatch: do not pay for a preferred size with a smaller context or with layers on the CPU
-        const bool is_changed = (cparams.n_ctx != 0 && cparams.n_ctx < n_ctx) || mparams.n_gpu_layers != n_gpu_layers ||
+        // the fit fails if there is not enough memory and the user has set what it could change
+        const bool is_changed = !fits || (cparams.n_ctx != 0 && cparams.n_ctx < n_ctx) || mparams.n_gpu_layers != n_gpu_layers ||
             !std::equal(tensor_split.begin(), tensor_split.end(), params.tensor_split) ||
             !std::equal(overrides.begin(), overrides.end(), params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(),
                 [](const auto & a, const auto & b) { return a.pattern == b.pattern && a.buft == b.buft; });
-        if (is_changed && params.n_ubatch != n_ubatch_base) {
-            LOG_INF("%s: ubatch size %d needs memory for the context or the model, using %d\n", __func__, params.n_ubatch, n_ubatch_base);
-            params.n_ubatch = n_ubatch_base;
+        if (is_preferred && (is_changed || !fit_params)) {
+            if (is_changed) {
+                LOG_INF("%s: ubatch size %d needs memory for the context or the model, using %d\n", __func__, params.n_ubatch, n_ubatch_base);
+                params.n_ubatch = n_ubatch_base;
+            }
             std::copy(tensor_split.begin(), tensor_split.end(), params.tensor_split);
             std::copy(overrides.begin(), overrides.end(), params.tensor_buft_overrides.begin()); // in place, mparams points to it
             mparams = common_model_params_to_llama(params);
