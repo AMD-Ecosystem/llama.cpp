@@ -521,6 +521,31 @@ flash_attn_ext_rows(const fr_args a) {
         }
     }
 
+    // NC consecutive dims from d on, in stores of up to 16 bytes. A row of the output spans several cache lines, so one store per
+    // value costs an access per value and row
+    auto store_dims = [&](auto * o, const int d, const auto (&x)[NC]) __attribute__((always_inline)) {
+        if constexpr (DP == D && NC % 4 == 0) {
+            constexpr int N = 16/sizeof(*o) <= NC ? 16/sizeof(*o) : NC;
+            typedef __typeof__(*o) V __attribute__((ext_vector_type(N), aligned(sizeof(*o))));
+#pragma unroll
+            for (int j = 0; j < NC; j += N) {
+                V y;
+#pragma unroll
+                for (int i = 0; i < N; ++i) {
+                    y[i] = x[j + i];
+                }
+                *(V *) (o + d + j) = y;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (d + j < D) {
+                    o[d + j] = x[j];
+                }
+            }
+        }
+    };
+
     if (row0 + rwave*16 + lr < nrows) {
         const float inv = rsum == 0.0f ? 0.0f : 1.0f/rsum;
         const int64_t q = (int64_t) b*a.nq + rtok;
@@ -528,27 +553,25 @@ flash_attn_ext_rows(const fr_args a) {
             _Float16 * o = (_Float16 *) a.dst16 + q*a.stride16 + rhead*D + part*PD;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
+                _Float16 x[NC];
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
                     float v = acc[j][e]*inv;
                     asm volatile("" : "+v"(v)); // round to f32 first, as when the output is converted later
-                    const int d = NC*(2*e + hl) + j;
-                    if (DP == D || d < D) {
-                        o[d] = (_Float16) v;
-                    }
+                    x[j] = (_Float16) v;
                 }
+                store_dims(o, NC*(2*e + hl), x);
             }
         } else {
             float * o = a.dst + (q*a.nqh + rhead)*D + part*PD;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
+                float x[NC];
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
-                    const int d = NC*(2*e + hl) + j;
-                    if (DP == D || d < D) {
-                        o[d] = acc[j][e]*inv;
-                    }
+                    x[j] = acc[j][e]*inv;
                 }
+                store_dims(o, NC*(2*e + hl), x);
             }
         }
     }
