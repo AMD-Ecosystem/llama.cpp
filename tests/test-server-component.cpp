@@ -939,6 +939,37 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
     });
+
+    t.test("swa, shorter than the window", [&](testing & t) {
+        // the live state has all positions, it is better than any checkpoint
+        const auto prompt = make_prompt({{0, 49}, {0, 99}});
+
+        for (const int32_t n_swa : {110, 111, 112, 200}) {
+            const auto name = "n_swa = " + std::to_string(n_swa) + ", ";
+
+            auto res = prompt.get_reuse(110, true, n_swa, 0);
+            t.assert_true(name + "new tokens after the prompt, no checkpoint", res.ckpt == nullptr);
+            t.assert_equal(name + "new tokens after the prompt, n_past", 110, res.n_past);
+            t.assert_equal(name + "new tokens after the prompt, pos_next", 110, res.pos_next);
+
+            res = prompt.get_reuse(110, false, n_swa, 0);
+            t.assert_true(name + "same prompt, no checkpoint", res.ckpt == nullptr);
+            t.assert_equal(name + "same prompt, n_past", 110, res.n_past);
+
+            res = prompt.get_reuse(70, true, n_swa, 0);
+            t.assert_true(name + "cut at 70, no checkpoint", res.ckpt == nullptr);
+            t.assert_equal(name + "cut at 70, n_past", 70, res.n_past);
+        }
+
+        // the first positions have just left the cache: enough for new tokens, not for a cut that needs them
+        auto res = prompt.get_reuse(110, true, 100, 5);
+        t.assert_true("window exceeded, new tokens after the prompt, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("window exceeded, new tokens after the prompt, n_past", 110, res.n_past);
+
+        res = prompt.get_reuse(101, true, 100, 5);
+        t.assert_true("window exceeded, cut at 101, checkpoint", res.ckpt && res.ckpt->pos_max == 99);
+        t.assert_equal("window exceeded, cut at 101, n_past", 99, res.n_past);
+    });
 }
 
 static void test_lora_helpers(testing & t) {
