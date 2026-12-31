@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The kernels flash_attn_ext_rows and flash_attn_ext_rows_nomask are derived from csrc/rocm/rdna_prefill_attn.cu of vLLM (https://github.com/vllm-project/vllm, ROCm fork, gfx11 branch),
-// Copyright contributors to the vLLM project, licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
-// Changes: K and V are read in place from ggml's KV cache instead of from paged blocks, Q and the output are FP32, the visible keys come from the ggml mask
-// (classified per tile) instead of from sequence positions, and the head counts are run-time values.
+// Copyright contributors to the vLLM project, licensed under the Apache License, Version 2.0. A copy of the license is in licenses/LICENSE-vllm.
+// Changes: K and V are read in place from ggml's KV cache instead of from paged blocks, Q is FP32 and the output FP32 or FP16, the visible keys come from the
+// ggml mask (classified per tile) instead of from sequence positions, and the head counts are run-time values.
 
 #include "fattn-prefill.cuh"
 
