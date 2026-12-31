@@ -1922,6 +1922,40 @@ void init_set_rows_row_ids(ggml_tensor * t, int num_rows) {
     }
 }
 
+static std::vector<int64_t> set_rows_padding_ids(int64_t n_tokens, int64_t n_rows, bool stream_offset) {
+    GGML_ASSERT(n_tokens == 1 || n_tokens == 5);
+    return n_tokens == 1 ? std::vector<int64_t>{stream_offset ? n_rows - 1 : 0} :
+                          std::vector<int64_t>{0, n_rows - 1, 3, 12, 7};
+}
+
+void init_set_rows_padding_ids(ggml_tensor * t, int64_t n_rows, bool stream_offset) {
+    GGML_ASSERT(t->type == GGML_TYPE_I64 && t->ne[1] == 1 && t->ne[2] == 1);
+    const auto ids = set_rows_padding_ids(t->ne[0], n_rows, stream_offset);
+    ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int64_t));
+}
+
+bool set_rows_padding_canaries_ok(ggml_tensor * backing, int64_t n_tokens, bool stream_offset) {
+    std::vector<ggml_fp16_t> data(ggml_nelements(backing));
+    ggml_backend_tensor_get(backing, data.data(), 0, ggml_nbytes(backing));
+    const ggml_fp16_t canary = ggml_fp32_to_fp16(stream_offset ? -0.25f : 0.25f);
+    const int64_t n_cols = backing->ne[0] - 128 / sizeof(ggml_fp16_t);
+    const auto ids = set_rows_padding_ids(n_tokens, backing->ne[1], stream_offset);
+    for (int64_t stream = 0; stream < backing->ne[2]; ++stream) {
+        for (int64_t row = 0; row < backing->ne[1]; ++row) {
+            const bool written = std::find(ids.begin(), ids.end(), row) != ids.end();
+            for (int64_t col = 0; col < backing->ne[0]; ++col) {
+                if (stream == (stream_offset ? 1 : 0) && written && col < n_cols) {
+                    continue;
+                }
+                if (data[(stream * backing->ne[1] + row) * backing->ne[0] + col] != canary) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 void mask_skipped_ids(std::vector<int32_t> & ids, int64_t row) {
     for (size_t i = 0; i < ids.size(); i++) {
         if (row % 4 == 1 || (row + (int64_t) i) % 3 == 0) {
