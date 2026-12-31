@@ -593,11 +593,12 @@ static void fattn_vision_launch(ggml_backend_cuda_context & ctx, ggml_tensor * d
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_flash_attn_ext_vision(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_flash_attn_ext_vision(ggml_backend_cuda_context & ctx, ggml_tensor * dst, half * dst16, const int64_t stride16) {
     if (ggml_cuda_flash_attn_ext_rows_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
-        ggml_cuda_flash_attn_ext_rows(dst, nullptr, false, ctx.stream());
+        ggml_cuda_flash_attn_ext_rows(dst, nullptr, false, ctx.stream(), dst16, stride16);
         return;
     }
+    GGML_ASSERT(dst16 == nullptr);
     fattn_vision_launch(ctx, dst, false);
 }
 

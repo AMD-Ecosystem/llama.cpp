@@ -2576,9 +2576,10 @@ static bool ggml_cuda_match_mmdq_16bit(ggml_backend_cuda_context & ctx, const gg
     int output_idx = i + 3;
     if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_MMDQ_F16_DST, true) && ggml_can_fuse_subgraph(cgraph, i, 4, ops_f16, &output_idx, 1)) {
         const ggml_tensor * cpy = cgraph->nodes[output_idx];
+        // the kernel reads src1 from a copy, so the output may be on top of it (as for V, whose matmul is the last reader of the norm)
         if (cgraph->nodes[i + 2]->src[0] == add && cpy->src[0] == cgraph->nodes[i + 2] &&
                 cpy->type == GGML_TYPE_F16 && ggml_is_contiguous(cpy) && ggml_nelements(cpy) == ggml_nelements(mm) &&
-                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &output_idx, 1)) {
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &output_idx, 1, mm->src[1], true)) {
             match.n_skip = 3;
             match.dst16  = (half *) cpy->data;
             return true;
@@ -2601,9 +2602,15 @@ static bool ggml_cuda_match_mmdq_16bit(ggml_backend_cuda_context & ctx, const gg
 }
 
 // Like ggml_cuda_mmdq_src1_direct for readers with 16-bit weights: rows of *type for node idx if all its readers are matmuls of the mmdq kernel.
-static half * ggml_cuda_mmdq_src1_direct_16bit(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int idx, ggml_type * type, int64_t * stride) {
+// idx can be a RESHAPE of the node before it that is its only reader. only: no rows if the weights have another type
+static half * ggml_cuda_mmdq_src1_direct_16bit(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int idx, ggml_type * type, int64_t * stride,
+        const ggml_type only = GGML_TYPE_COUNT) {
     const ggml_tensor * x = cgraph->nodes[idx];
-    if (!ggml_cuda_mmdq_direct_src1_enabled() || ctx.mmdq_src1.src1 != nullptr || ctx.curr_stream_no != 0 || x->view_src != nullptr || x->type != GGML_TYPE_F32 ||
+    if (x->op == GGML_OP_RESHAPE && (x->src[0]->view_src != nullptr || idx == 0 || x->src[0] != cgraph->nodes[idx - 1] || ggml_node_get_use_count(cgraph, idx - 1) != 1 ||
+            (x->src[0]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0)) {
+        return nullptr;
+    }
+    if (!ggml_cuda_mmdq_direct_src1_enabled() || ctx.mmdq_src1.src1 != nullptr || ctx.curr_stream_no != 0 || (x->view_src != nullptr && x->op != GGML_OP_RESHAPE) || x->type != GGML_TYPE_F32 ||
             (x->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !ggml_is_contiguous(x)) {
         return nullptr;
     }
@@ -2631,7 +2638,7 @@ static half * ggml_cuda_mmdq_src1_direct_16bit(ggml_backend_cuda_context & ctx, 
         n++;
         last_idx = j;
     }
-    if (n == 0 || n != n_uses) {
+    if (n == 0 || n != n_uses || (only != GGML_TYPE_COUNT && *type != only)) {
         return nullptr;
     }
     return ggml_cuda_mmdq_src1_begin_direct(ctx, x, *type, n, last_idx, stride);
@@ -2804,6 +2811,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_cuda_flash_attn_ext_can_write_f16(cuda_ctx->device, node)) {
         int64_t stride = 0;
         if (half * rows = ggml_cuda_mmdq_src1_direct(*cuda_ctx, cgraph, i, ggml_cuda_mmdq_share_limit(*cuda_ctx, cgraph, i), &stride)) {
+            ggml_cuda_flash_attn_ext_f16(*cuda_ctx, node, rows, stride);
+            return 1;
+        }
+        ggml_type type = GGML_TYPE_COUNT;
+        if (half * rows = ggml_cuda_mmdq_src1_direct_16bit(*cuda_ctx, cgraph, i + 1, &type, &stride, GGML_TYPE_F16)) {
             ggml_cuda_flash_attn_ext_f16(*cuda_ctx, node, rows, stride);
             return 1;
         }

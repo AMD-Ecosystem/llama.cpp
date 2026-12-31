@@ -3218,6 +3218,7 @@ enum input_overlap_mode {
     INPUT_OVERLAP_NORM_ROPE_2, // RMS_NORM + MUL + ROPE + ROPE, one per half of the row
     INPUT_OVERLAP_SHARED,      // gate/up/GLU of the routed experts and of the shared expert, output of the shared one
     INPUT_OVERLAP_MOE_REDUCE,  // weighted sum of the experts
+    INPUT_OVERLAP_F16_DST,     // MUL_MAT + ADD + CPY to F16, with 16-bit weights
 };
 
 static std::string var_to_str(input_overlap_mode mode) {
@@ -3226,6 +3227,7 @@ static std::string var_to_str(input_overlap_mode mode) {
         case INPUT_OVERLAP_NORM_ROPE_2: return "norm_rope_2";
         case INPUT_OVERLAP_SHARED:      return "shared_expert";
         case INPUT_OVERLAP_MOE_REDUCE:  return "moe_reduce";
+        case INPUT_OVERLAP_F16_DST:     return "f16_dst";
     }
     return "unknown";
 }
@@ -3270,6 +3272,12 @@ struct test_fusion_input_overlap : public test_case {
             out = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, w[2], x), ggml_mul_mat(ctx, w[3], x));
             ggml_set_name(out, "out");
             return ggml_add(ctx, routed, out);
+        } else if (kind == INPUT_OVERLAP_F16_DST) {
+            ggml_tensor * x = new_input(ctx, 1152, 1024, 1);
+            out = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 1152, 1152), x), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1152));
+            out = ggml_cast(ctx, ggml_reshape_3d(ctx, out, 72, 16, 1024), GGML_TYPE_F16);
+            ggml_set_name(out, "out");
+            return ggml_scale(ctx, ggml_cast(ctx, out, GGML_TYPE_F32), 1.0f);
         } else {
             ggml_tensor * x = new_input(ctx, 2048, 8, 128);
             ggml_tensor * y = ggml_mul(ctx, x, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 8, 128));
@@ -3308,7 +3316,7 @@ struct test_fusion_input_overlap : public test_case {
         // the reference backend works on a copy of the graph where they do not overlap
         ggml_tensor * x = ggml_get_tensor(ctx, "x");
         // half a row, half of the rows or one row further on, so that some blocks write rows that others have not read yet
-        ggml_get_tensor(ctx, "out")->data = (char *) x->data + (kind == INPUT_OVERLAP_SHARED ? 64*sizeof(float) : kind == INPUT_OVERLAP_MOE_REDUCE ? x->nb[1] : 150*x->nb[2]);
+        ggml_get_tensor(ctx, "out")->data = (char *) x->data + (kind == INPUT_OVERLAP_SHARED ? 64*sizeof(float) : kind == INPUT_OVERLAP_MOE_REDUCE || kind == INPUT_OVERLAP_F16_DST ? x->nb[1] : 150*x->nb[2]);
     }
 };
 
@@ -5018,7 +5026,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
-    for (input_overlap_mode kind : { INPUT_OVERLAP_NORM_ROPE, INPUT_OVERLAP_NORM_ROPE_2, INPUT_OVERLAP_SHARED, INPUT_OVERLAP_MOE_REDUCE }) {
+    for (input_overlap_mode kind : { INPUT_OVERLAP_NORM_ROPE, INPUT_OVERLAP_NORM_ROPE_2, INPUT_OVERLAP_SHARED, INPUT_OVERLAP_MOE_REDUCE, INPUT_OVERLAP_F16_DST }) {
         test_cases.emplace_back(new test_fusion_input_overlap(kind));
     }
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));

@@ -1060,19 +1060,21 @@ struct test_mmdq_src1_direct : public test_case {
     const int n_mm;             // number of matmuls
     const bool attn;            // attention instead of norm
     const int extra_consumer;   // 1: another reader after the matmuls, 2: before them
-    test_mmdq_src1_direct(ggml_type type, int64_t k, int64_t n, int n_mm, bool attn, int extra_consumer = 0)
-        : type(type), k(k), n(n), n_mm(n_mm), attn(attn), extra_consumer(extra_consumer) {}
+    const int64_t d;            // head size
+    const bool encoder;         // no mask, as many keys as queries, matmul with bias
+    test_mmdq_src1_direct(ggml_type type, int64_t k, int64_t n, int n_mm, bool attn, int extra_consumer = 0, int64_t d = 128, bool encoder = false)
+        : type(type), k(k), n(n), n_mm(n_mm), attn(attn), extra_consumer(extra_consumer), d(d), encoder(encoder) {}
     bool run_whole_graph() override { return true; }
     std::string op_desc(ggml_tensor *) override { return "MMDQ_SRC1_DIRECT"; }
-    std::string vars() override { return VARS_TO_STR6(type, k, n, n_mm, attn, extra_consumer); }
+    std::string vars() override { return VARS_TO_STR8(type, k, n, n_mm, attn, extra_consumer, d, encoder); }
     double max_nmse_err() override { return 5e-4; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x;
         if (attn) {
-            const int64_t d = 128, nh = k/d, nkv = 256;
+            const int64_t nh = k/d, nkv = encoder ? n : 256;
             ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n, nh, 1);
             ggml_tensor * kv = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d, nkv, nh, 1);
-            ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkv, n, 1, 1);
+            ggml_tensor * mask = encoder ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkv, n, 1, 1);
             x = ggml_flash_attn_ext(ctx, q, kv, ggml_dup_tensor(ctx, kv), mask, 1.0f/sqrtf(d), 0.0f, 0.0f);
             ggml_prec_set_acc(x, GGML_PREC_F32);
             x = ggml_reshape_2d(ctx, x, k, n);
@@ -1083,6 +1085,9 @@ struct test_mmdq_src1_direct : public test_case {
         ggml_tensor * out = extra_consumer == 2 ? other_reader() : nullptr;
         for (int i = 0; i < n_mm; ++i) {
             ggml_tensor * mm = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, k, 1024), x);
+            if (encoder) {
+                mm = ggml_add(ctx, mm, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1024));
+            }
             out = out ? ggml_add(ctx, mm, out) : mm;
         }
         return extra_consumer == 1 ? ggml_add(ctx, out, other_reader()) : out;
@@ -1653,6 +1658,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
                     test_cases.emplace_back(new test_mmdq_src1_direct(type, k, 256, attn ? 1 : 3, attn, extra));
                 }
             }
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (int64_t d : {64, 72, 80}) {
+            for (int extra : {0, 1, 2}) {
+                test_cases.emplace_back(new test_mmdq_src1_direct(type, 16*d, 700, 1, true, extra, d, true));
+            }
+            test_cases.emplace_back(new test_mmdq_src1_direct(type, 16*d, 700, 2, true, 0, d, true));
         }
     }
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {

@@ -1256,13 +1256,18 @@ static bool ggml_cuda_fattn_prefill_enabled() {
 
 bool ggml_cuda_flash_attn_ext_can_write_f16(const int device, const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[device].cc;
-    return !(GGML_CUDA_OPT_ENABLED(GGML_CUDA_FATTN_VISION, true) && ggml_cuda_flash_attn_ext_vision_supported(cc, dst)) &&
-        ggml_cuda_fattn_prefill_enabled() && ggml_cuda_flash_attn_ext_prefill_supported(cc, dst) && ggml_cuda_flash_attn_ext_rows_supported(cc, dst);
+    return ggml_cuda_flash_attn_ext_rows_supported(cc, dst) &&
+        ((GGML_CUDA_OPT_ENABLED(GGML_CUDA_FATTN_VISION, true) && ggml_cuda_flash_attn_ext_vision_supported(cc, dst)) ||
+         (ggml_cuda_fattn_prefill_enabled() && ggml_cuda_flash_attn_ext_prefill_supported(cc, dst)));
 }
 
 void ggml_cuda_flash_attn_ext_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, half * dst16, const int64_t stride16) {
     ggml_cuda_set_device(ctx.device);
-    ggml_cuda_flash_attn_ext_prefill(ctx, dst, dst16, stride16);
+    if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FATTN_VISION, true) && ggml_cuda_flash_attn_ext_vision_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+        ggml_cuda_flash_attn_ext_vision(ctx, dst, dst16, stride16);
+    } else {
+        ggml_cuda_flash_attn_ext_prefill(ctx, dst, dst16, stride16);
+    }
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
