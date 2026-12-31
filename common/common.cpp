@@ -2991,21 +2991,61 @@ std::shared_ptr<common_state_staging> common_state_staging::create() {
     return nullptr;
 }
 
-uint8_t * common_state_staging::acquire(const size_t size) {
-    if (size > max_size || in_use.exchange(true)) {
-        return nullptr;
+// 0 if unknown
+static size_t common_host_memory_available() {
+#if defined(__linux__)
+    std::ifstream file("/proc/meminfo");
+    std::string line;
+    while (std::getline(file, line)) {
+        unsigned long long kib = 0;
+        if (sscanf(line.c_str(), "MemAvailable: %llu kB", &kib) == 1) {
+            return kib*1024;
+        }
     }
+#elif defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return status.ullAvailPhys;
+    }
+#endif
+    return 0;
+}
+
+bool common_state_staging::grow(const size_t size, const size_t size_new) {
     if (!buf || ggml_backend_buffer_get_size(buf.get()) < size) {
-        // some room for the next states, the prompts of a server often have similar lengths
-        const size_t size_new = std::min<size_t>(GGML_PAD(size + size/4, 16*1024*1024), max_size);
         buf.reset();
-        buf.reset(ggml_backend_buft_alloc_buffer(buft, size_new));
+        buf.reset(ggml_backend_buft_alloc_buffer(buft, std::min(size_new, max_size)));
         // the backends fall back to normal memory, which would only add a copy
         if (buf && ggml_backend_buffer_get_type(buf.get()) != buft) {
             buf.reset();
         }
     }
-    if (!buf) {
+    return buf != nullptr;
+}
+
+void common_state_staging::prepare(size_t size) {
+    size = std::min<size_t>(GGML_PAD(size, 16*1024*1024), max_size);
+    if (common_host_memory_available() < size + min_available || in_use.exchange(true)) {
+        return;
+    }
+    try {
+        preparing = std::async(std::launch::async, [this, size]() {
+            grow(size, size);
+            in_use = false;
+        });
+    } catch (const std::system_error &) {
+        in_use = false; // no thread
+    }
+}
+
+uint8_t * common_state_staging::acquire(const size_t size) {
+    wait_prepared();
+    if (size > max_size || in_use.exchange(true)) {
+        return nullptr;
+    }
+    // some room for the next states, the prompts of a server often have similar lengths
+    if (!grow(size, GGML_PAD(size + size/4, 16*1024*1024))) {
         in_use = false;
         return nullptr;
     }

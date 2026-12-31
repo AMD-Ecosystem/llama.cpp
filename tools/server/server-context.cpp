@@ -1894,6 +1894,22 @@ private:
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
             prompt_cache->staging = state_staging;
 
+            // the first save of a prompt would have to wait for its pinned memory (more than 100 ms for 500 MiB). A worker thread gets it during the
+            // rest of the initialization, enough for a full slot or as much as the buffer can have
+            if (state_staging && params_base.cache_prompt) {
+                size_t size = 0;
+                for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx_tgt)) {
+                    size += mb.context;
+                }
+                if (!params_base.kv_unified) {
+                    size /= params_base.n_parallel;
+                }
+                if (params_base.cache_ram_mib > 0) { // larger states are not saved
+                    size = std::min<size_t>(size, 1024ull*1024ull*params_base.cache_ram_mib);
+                }
+                state_staging->prepare(size);
+            }
+
             if (!params_base.cache_disk_path.empty()) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
 
@@ -2065,6 +2081,11 @@ private:
                     SRV_WRN("%s", "chat template does NOT support preserving reasoning, --reasoning-preserve has no effect\n");
                 }
             }
+        }
+
+        if (state_staging) {
+            state_staging->wait_prepared(); // it would slow down the first request
+            SRV_TRC("pinned memory for saving prompts: %.0f MiB\n", state_staging->size() / (1024.0 * 1024.0));
         }
 
         return true;

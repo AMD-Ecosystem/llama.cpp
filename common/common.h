@@ -1413,16 +1413,31 @@ public:
     // nullptr if no device has pinned host memory
     static std::shared_ptr<common_state_staging> create();
 
-    // nullptr if the memory is in use, or if it cannot get this large
+    // a worker thread gets the memory for states of up to this size, or as much as it can have. Not while it is in use, and not if the host would have
+    // too little memory left
+    void prepare(size_t size);
+    void wait_prepared() {
+        if (preparing.valid()) {
+            preparing.get();
+        }
+    }
+
+    size_t size() const { return buf ? ggml_backend_buffer_get_size(buf.get()) : 0; }
+
+    // nullptr if the memory is in use, or if it cannot get this large. Waits for prepare()
     uint8_t * acquire(size_t size);
     void      release() { in_use = false; }
 
 private:
-    static constexpr size_t max_size = 1024ull*1024*1024;
+    static constexpr size_t max_size      = 1024ull*1024*1024;
+    static constexpr size_t min_available = 4096ull*1024*1024; // what prepare() leaves to the host
+
+    bool grow(size_t size, size_t size_new); // size_new if it is too small, true if it has size bytes then
 
     ggml_backend_buffer_type_t buft = nullptr;
     ggml_backend_buffer_ptr    buf;
     std::atomic<bool>          in_use{false};
+    std::future<void>          preparing; // last, its destructor waits for the worker
 };
 
 // sequence state data
