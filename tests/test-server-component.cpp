@@ -565,6 +565,17 @@ static void test_server_prompt_cache_disk(testing & t) {
 }
 
 static void test_server_tokens(testing & t) {
+    t.test("mixed image boundaries", [](testing & t) {
+        t.assert_true("fits three tiles", server_can_mix_image(367, 105, 256, 512, true));
+        t.assert_true("extra tile", !server_can_mix_image(267, 5, 256, 512, true));
+        t.assert_true("exact boundary", server_can_mix_image(384, 122, 256, 512, true));
+        t.assert_true("one over boundary", !server_can_mix_image(385, 123, 256, 512, true));
+        t.assert_true("crosses ubatch", !server_can_mix_image(779, 517, 256, 512, true));
+        t.assert_true("causal", server_can_mix_image(414, 104, 300, 414, false));
+        t.assert_true("no prefix", !server_can_mix_image(367, 0, 256, 512, false));
+        t.assert_true("no suffix", !server_can_mix_image(367, 111, 256, 512, false));
+        t.assert_true("empty image", !server_can_mix_image(367, 111, 0, 512, false));
+    });
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
     t.test("keep_first",    test_server_tokens_keep_first);

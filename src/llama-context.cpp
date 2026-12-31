@@ -2543,6 +2543,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (batch_inp.bidir_image && (model.arch != LLM_ARCH_GEMMA3 || !cparams.causal_attn || n_tokens_all > cparams.n_ubatch)) {
+        LLAMA_LOG_ERROR("%s: bidirectional image requires a causal Gemma 3 prompt in one ubatch\n", __func__);
+        return -1;
+    }
+
     if (!cparams.causal_attn && n_tokens_all > cparams.n_ubatch) {
         LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
                 __func__, cparams.n_ubatch, n_tokens_all);

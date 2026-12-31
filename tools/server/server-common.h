@@ -163,6 +163,18 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 // server_tokens
 //
 
+// Keep a mixed prompt in one ubatch. For Gemma 3, avoid adding a partially filled 128-token MMDQ tile.
+inline bool server_can_mix_image(size_t total, size_t prefix, size_t image, size_t ubatch, bool bidir) {
+    if (total > ubatch || prefix == 0 || prefix >= total || image == 0 || image >= total - prefix) {
+        return false;
+    }
+    if (!bidir) {
+        return true;
+    }
+    const auto tiles = [](size_t n) { return 1 + (n - 1) / 128; };
+    return prefix >= 64 && tiles(total) <= tiles(prefix) + tiles(image);
+}
+
 /**
  * server_tokens is a helper to manage the input tokens and image for the server.
  * it is made this way to simplify the logic of KV cache management.

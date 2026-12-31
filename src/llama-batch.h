@@ -13,6 +13,12 @@
 #include <unordered_map>
 #include <unordered_set>
 
+// Inclusive positions of one bidirectional image in an otherwise causal sequence.
+struct llama_bidir_span {
+    llama_pos first = 0;
+    llama_pos last  = -1;
+};
+
 // keep this struct lightweight
 struct llama_ubatch {
     bool equal_seqs() const {
@@ -87,6 +93,7 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    llama_bidir_span bidir = {};
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -125,6 +132,7 @@ struct llama_batch_ext {
     // actual embd row width of this batch, set by the first set_token_embd()
     // must be either n_embd_inp or n_embd_inp_enc; encode/decode verify it against the graph input
     size_t n_embd = 0;
+    bool bidir_image = false;
 
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
@@ -242,6 +250,7 @@ private:
     const uint32_t n_pos_per_embd;
 
     const bool allow_mixed;
+    llama_bidir_span bidir;
 
     uint32_t n_embd;
     uint32_t n_embd_state;

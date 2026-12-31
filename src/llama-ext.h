@@ -199,6 +199,10 @@ LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int
 // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
 LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 
+// Gemma 3: allow bidirectional attention within one image between text tokens.
+// The complete prompt must fit in one ubatch. Cleared by llama_batch_ext_clear().
+LLAMA_API void llama_batch_ext_set_bidir_image(struct llama_batch_ext * batch);
+
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
