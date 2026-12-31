@@ -3212,6 +3212,106 @@ struct test_moe_reduce : public test_case {
     }
 };
 
+// Fusions whose output lies partly on top of an input of the graph that nothing reads afterwards, as the graph allocator may place it
+enum input_overlap_mode {
+    INPUT_OVERLAP_NORM_ROPE,   // RMS_NORM + MUL + ROPE
+    INPUT_OVERLAP_NORM_ROPE_2, // RMS_NORM + MUL + ROPE + ROPE, one per half of the row
+    INPUT_OVERLAP_SHARED,      // gate/up/GLU of the routed experts and of the shared expert, output of the shared one
+    INPUT_OVERLAP_MOE_REDUCE,  // weighted sum of the experts
+};
+
+static std::string var_to_str(input_overlap_mode mode) {
+    switch (mode) {
+        case INPUT_OVERLAP_NORM_ROPE:   return "norm_rope";
+        case INPUT_OVERLAP_NORM_ROPE_2: return "norm_rope_2";
+        case INPUT_OVERLAP_SHARED:      return "shared_expert";
+        case INPUT_OVERLAP_MOE_REDUCE:  return "moe_reduce";
+    }
+    return "unknown";
+}
+
+struct test_fusion_input_overlap : public test_case {
+    const input_overlap_mode kind;
+    test_fusion_input_overlap(input_overlap_mode kind) : kind(kind) {}
+    std::string vars() override { return VARS_TO_STR1(kind); }
+    std::string op_desc(ggml_tensor *) override { return "FUSION_INPUT_OVERLAP"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    // x, followed by memory for the part of the output that is not on top of it
+    ggml_tensor * new_input(ggml_context * ctx, int64_t ne0, int64_t ne1, int64_t ne2) {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        ggml_set_name(x, "x");
+        ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        return x;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = nullptr;
+        if (kind == INPUT_OVERLAP_NORM_ROPE || kind == INPUT_OVERLAP_NORM_ROPE_2) {
+            const bool two = kind == INPUT_OVERLAP_NORM_ROPE_2;
+            ggml_tensor * x = new_input(ctx, 128, 32, 300);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+            out = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+            out = ggml_rope(ctx, out, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 300), two ? 64 : 128, GGML_ROPE_TYPE_NEOX);
+            if (two) {
+                out = ggml_rope_set_offset(ggml_rope(ctx, out, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 300), 64, GGML_ROPE_TYPE_NEOX), 64);
+            }
+        } else if (kind == INPUT_OVERLAP_SHARED) {
+            ggml_tensor * x   = new_input(ctx, 512, 1, 1);
+            ggml_tensor * x3  = ggml_reshape_3d(ctx, x, 512, 1, 1);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 1);
+            ggml_set_name(ids, "ids");
+            ggml_tensor * w[4];
+            for (int i = 0; i < 4; ++i) {
+                w[i] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 512, 128, i < 2 ? 8 : 1);
+            }
+            ggml_tensor * routed = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, w[0], x3, ids), ggml_mul_mat_id(ctx, w[1], x3, ids));
+            out = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, w[2], x), ggml_mul_mat(ctx, w[3], x));
+            ggml_set_name(out, "out");
+            return ggml_add(ctx, routed, out);
+        } else {
+            ggml_tensor * x = new_input(ctx, 2048, 8, 128);
+            ggml_tensor * y = ggml_mul(ctx, x, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 8, 128));
+            ggml_tensor * v[8];
+            for (int i = 0; i < 8; ++i) {
+                v[i] = ggml_view_2d(ctx, y, 2048, 128, y->nb[2], i*y->nb[1]);
+                if (gf) {
+                    ggml_build_forward_expand(gf, v[i]);
+                }
+            }
+            out = v[0];
+            for (int i = 1; i < 8; ++i) {
+                out = ggml_add(ctx, out, v[i]);
+            }
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (kind == INPUT_OVERLAP_SHARED) {
+            init_mul_mat_id_tensors(ctx, 8, false);
+        } else {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->type == GGML_TYPE_I32) { // positions
+                    std::vector<int32_t> data(ggml_nelements(t));
+                    for (size_t i = 0; i < data.size(); i++) {
+                        data[i] = i;
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+        }
+        // the reference backend works on a copy of the graph where they do not overlap
+        ggml_tensor * x = ggml_get_tensor(ctx, "x");
+        // half a row, half of the rows or one row further on, so that some blocks write rows that others have not read yet
+        ggml_get_tensor(ctx, "out")->data = (char *) x->data + (kind == INPUT_OVERLAP_SHARED ? 64*sizeof(float) : kind == INPUT_OVERLAP_MOE_REDUCE ? x->nb[1] : 150*x->nb[2]);
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -4918,6 +5018,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
+    for (input_overlap_mode kind : { INPUT_OVERLAP_NORM_ROPE, INPUT_OVERLAP_NORM_ROPE_2, INPUT_OVERLAP_SHARED, INPUT_OVERLAP_MOE_REDUCE }) {
+        test_cases.emplace_back(new test_fusion_input_overlap(kind));
+    }
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale

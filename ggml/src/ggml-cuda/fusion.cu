@@ -1285,7 +1285,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             const ggml_tensor * x = rms_norm->src[0];
             const bool x_in_place = x->data == rope->data && ggml_are_same_stride(x, rope);
             int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, x_in_place ? x : nullptr);
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, x_in_place ? x : nullptr, true);
         }
         return false;
     }
@@ -2670,7 +2670,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     second->type == GGML_TYPE_F32 && ggml_are_same_shape(first, second) && ggml_is_contiguous(second) &&
                     second->src[1]->type == GGML_TYPE_I32 && ggml_is_contiguous(second->src[1]) &&
                     ggml_nelements(second->src[1]) >= node->ne[2] &&
-                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &output_idx, 1)) {
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &output_idx, 1, nullptr, true)) {
                 ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, mul, first, nullptr, second);
                 return 3;
             }
@@ -2987,7 +2987,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         const int outputs[] = { i + 2, i + 5 };
-        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
+        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2, nullptr, true)) {
             ggml_tensor * routed = cgraph->nodes[i + 2];
             ggml_tensor * shared = cgraph->nodes[i + 5];
             const ggml_tensor * up = routed->src[1];
@@ -3007,7 +3007,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1, nullptr, true)) {
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
