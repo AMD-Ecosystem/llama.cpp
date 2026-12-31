@@ -565,6 +565,24 @@ static void test_server_prompt_cache_disk(testing & t) {
 }
 
 static void test_server_tokens(testing & t) {
+    t.test("mixed image startup options", [](testing & t) {
+        common_params params;
+        params.n_parallel = 4;
+        const auto options = [&](common_context_seq_rm_type type, int32_t n_swa = 0) {
+            return server_mixed_image_options(params, type, n_swa);
+        };
+        t.assert_true("flag off", options(COMMON_CONTEXT_SEQ_RM_TYPE_FULL).empty());
+        params.mtmd_mixed = true;
+        t.assert_equal("defaults", std::string(" -np 1 --no-cache-prompt --ctx-checkpoints 0"), options(COMMON_CONTEXT_SEQ_RM_TYPE_FULL));
+        params.n_parallel = 1;
+        t.assert_equal("cache only", std::string(" --no-cache-prompt"), options(COMMON_CONTEXT_SEQ_RM_TYPE_PART));
+        params.cache_prompt = false;
+        t.assert_true("full SWA cache", options(COMMON_CONTEXT_SEQ_RM_TYPE_PART).empty());
+        t.assert_equal("sliding window", std::string(" --ctx-checkpoints 0"), options(COMMON_CONTEXT_SEQ_RM_TYPE_PART, 1024));
+        t.assert_equal("bounded rollback", std::string(" --ctx-checkpoints 0"), options(COMMON_CONTEXT_SEQ_RM_TYPE_RS));
+        params.n_ctx_checkpoints = 0;
+        t.assert_true("checkpoints off", options(COMMON_CONTEXT_SEQ_RM_TYPE_FULL, 1024).empty());
+    });
     t.test("mixed image boundaries", [](testing & t) {
         t.assert_true("fits three tiles", server_can_mix_image(367, 105, 256, 512, true));
         t.assert_true("extra tile", !server_can_mix_image(267, 5, 256, 512, true));

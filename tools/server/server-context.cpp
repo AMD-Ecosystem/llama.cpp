@@ -1863,6 +1863,11 @@ private:
 
         metrics.init();
 
+        const auto mixed_options = server_mixed_image_options(params_base, ctx_tgt_seq_rm_type, n_swa);
+        if (!mixed_options.empty()) {
+            SRV_WRN("--mtmd-mixed will be skipped with the current defaults; use:%s\n", mixed_options.c_str());
+        }
+
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
                 SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
@@ -4761,20 +4766,8 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
-
-                    // make checkpoints only for completion tasks
-                    do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
-
-                    // make a checkpoint of the parts of the memory that cannot be rolled back.
-                    // checkpoints are created only if:
-                    // - the model does not support partial sequence removal
-                    // - the model uses SWA (and we are not using `swa_full`)
-                    // - the model supports partial sequence removal but only up to a fixed bound
-                    do_checkpoint = do_checkpoint && (
-                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                            n_swa > 0);
+                    bool do_checkpoint = slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            server_prompt_checkpoints(params_base, ctx_tgt_seq_rm_type, n_swa);
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     const bool mix_image = input_tokens.has_mtmd && !do_checkpoint && can_mix_image(slot, n_batch);
