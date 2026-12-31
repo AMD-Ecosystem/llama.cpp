@@ -1593,7 +1593,7 @@ bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src
     static const bool q5_K           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_K", true);
     static const bool q5_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q5_0", true);
     static const bool q4_0           = mmdq_env_flag("GGML_CUDA_MMDQ_Q4_0", true);
-    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32", true);
+    static const bool f32            = mmdq_env_flag("GGML_CUDA_MMDQ_F32");
     static const bool iq4            = mmdq_env_flag("GGML_CUDA_MMDQ_IQ4", true);
     const bool is_iq4  = src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL;
     const bool is_q8_0 = src0->type == GGML_TYPE_Q8_0;
