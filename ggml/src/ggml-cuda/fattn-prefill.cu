@@ -106,12 +106,9 @@ struct fr_args {
 // Each wave owns 16 rows over D/NS of the head dim; BK keys at a time are staged in LDS, the next ones are loaded while the current ones are used.
 //   S^T[key][row]  = K[key][:] . Q[row][:]     A = K tile, B = Q^T
 //   O^T[d][row]   += V[key][d] . P[row][key]   A = V^T,    B = P^T
+// D 128: at least 6 waves per SIMD instead of 5, so that a WGP runs three blocks and not only two.
 template <int D, int NS, int NR, int BK>
-static __global__ void __launch_bounds__(NS*NR*32, 1)
-#ifdef FR_DEVICE
-    __attribute__((amdgpu_waves_per_eu(NS*NR >= 16 ? 8 : 6)))
-#endif
-flash_attn_ext_rows(const fr_args a) {
+static __global__ void __launch_bounds__(NS*NR*32, D == 128 ? 6 : 1) flash_attn_ext_rows(const fr_args a) {
 #ifdef FR_DEVICE
     constexpr int NW   = NS*NR;
     constexpr int NT   = NW*32;
@@ -247,22 +244,14 @@ flash_attn_ext_rows(const fr_args a) {
     };
 
     // buffer loads: 32 bit offsets from the first key of the wave, the base in SGPRs
-    int koff[NLK], voff[NLV][2];
-#pragma unroll
-    for (int i = 0; i < NLK; ++i) {
-        const int u  = i*NT + thread;
-        const int wk = (i*NT + wave*32)/NCH;
-        koff[i] = (u/NCH - wk)*(int) a.nbk1 + u % NCH*16;
-    }
-#pragma unroll
-    for (int i = 0; i < NLV; ++i) {
-        const int u  = i*NT + thread;
-        const int wk = v_key(i*NT + wave*32);
-#pragma unroll
-        for (int x = 0; x < 2; ++x) {
-            voff[i][x] = (v_key(u) - wk)*(int) a.nbv1 + v_col(u)*2;
-        }
-    }
+    auto koff = [&](const int i) __attribute__((always_inline)) {
+        const int u = i*NT + thread;
+        return (u/NCH - (i*NT + wave*32)/NCH)*(int) a.nbk1 + u % NCH*16;
+    };
+    auto voff = [&](const int i) __attribute__((always_inline)) {
+        const int u = i*NT + thread;
+        return (v_key(u) - v_key(i*NT + wave*32))*(int) a.nbv1 + v_col(u)*2;
+    };
     auto load_buffer = [&](const char * base, const int64_t stride, const int key, const int off) __attribute__((always_inline)) {
         const __amdgpu_buffer_rsrc_t rsrc = __builtin_amdgcn_make_buffer_rsrc((void *) (base + key*stride), 0, 0x7fffffff, 0x31004000u);
         return __builtin_bit_cast(fr_u4, __builtin_amdgcn_raw_buffer_load_b128(rsrc, off, 0, 0));
@@ -274,7 +263,7 @@ flash_attn_ext_rows(const fr_args a) {
 #pragma unroll
             for (int i = 0; i < NLK; ++i) {
                 if (KU % NT == 0 || i*NT + thread < KU) {
-                    ks[i] = load_buffer(Kh, a.nbk1, k0 + (i*NT + wave*32)/NCH, koff[i]);
+                    ks[i] = load_buffer(Kh, a.nbk1, k0 + (i*NT + wave*32)/NCH, koff(i));
                 }
             }
 #pragma unroll
@@ -282,7 +271,7 @@ flash_attn_ext_rows(const fr_args a) {
                 if (VU % NT == 0 || i*NT + thread < VU) {
 #pragma unroll
                     for (int x = 0; x < 2; ++x) {
-                        vs[i][x] = load_buffer(Vh, a.nbv1, k0 + v_key(i*NT + wave*32) + 2*x, voff[i][x]);
+                        vs[i][x] = load_buffer(Vh, a.nbv1, k0 + v_key(i*NT + wave*32) + 2*x, voff(i));
                     }
                 }
             }
@@ -348,7 +337,11 @@ flash_attn_ext_rows(const fr_args a) {
     for (int j = 0; j < NC; ++j) {
         acc[j] = fr_f8{};
     }
-    const _Float16 * mrow = (const _Float16 *) (a.mask + (a.nbm == 1 ? 0 : b)*a.nbm3 + rtok*a.nbm1);
+    // not kept in registers, only few key tiles need it
+    auto mask_row = [&]() __attribute__((always_inline)) {
+        const int q = min(row0 + (thread/32)/NS*16 + (thread & 15), nrows - 1)/a.gqa;
+        return (const _Float16 *) (a.mask + (a.nbm == 1 ? 0 : b)*a.nbm3 + q*a.nbm1);
+    };
 
     int  t    = next_tile(0);
     bool mix  = mix_next;
@@ -381,22 +374,45 @@ flash_attn_ext_rows(const fr_args a) {
             }
         }
 
+        // the last key tile of a causal mask: skip the second half if no row of the wave sees it
+        bool half = false;
+        if (D == 128 && __builtin_expect(mix, 0)) {
+            const _Float16 * m = mask_row();
+            bool any = false;
+#pragma unroll
+            for (int st = 2; st < NST; ++st) {
+                if (k0 + st*16 < a.nkv) {
+                    const uint4 x = *(const uint4 *) (m + k0 + st*16 + hl*8);
+                    any = any || x.x != 0xFC00FC00u || x.y != 0xFC00FC00u || x.z != 0xFC00FC00u || x.w != 0xFC00FC00u;
+                }
+            }
+            half = __builtin_amdgcn_ballot_w32(any) == 0;
+        }
+
         fr_f8 s[NST];
 #pragma unroll
         for (int st = 0; st < NST; ++st) {
             s[st] = fr_f8{};
         }
-        // consecutive WMMAs use different accumulators
+        auto qk = [&](auto nst) __attribute__((always_inline)) {
+            constexpr int N = decltype(nst)::value;
+            // consecutive WMMAs use different accumulators
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
+            for (int c = 0; c < NC; ++c) {
 #pragma unroll
-            for (int st = 0; st < NST; ++st) {
-                s[st] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const fr_h16 *) &kt[st*16 + lr][(chunk0 + c)*16], qop[c], s[st]);
-                if ((c*NST + st + 1) % 4 == 0) {
-                    __builtin_amdgcn_sched_group_barrier(0x0100, 8, 0); // LDS reads of the next four operands
-                    __builtin_amdgcn_sched_group_barrier(0x0008, 4, 0); // four WMMAs
+                for (int st = 0; st < N; ++st) {
+                    s[st] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const fr_h16 *) &kt[st*16 + lr][(chunk0 + c)*16], qop[c], s[st]);
+                    if ((c*N + st + 1) % 4 == 0) {
+                        __builtin_amdgcn_sched_group_barrier(0x0100, 8, 0); // LDS reads of the next four operands
+                        __builtin_amdgcn_sched_group_barrier(0x0008, 4, 0); // four WMMAs
+                    }
                 }
             }
+        };
+        if (D == 128 && __builtin_expect(half, 0)) {
+            qk(std::integral_constant<int, (NST + 1)/2>{});
+        } else {
+            qk(std::integral_constant<int, NST>{});
         }
         if constexpr (NS > 1) {
             // sum the parts in the same order in every wave, so that all compute the same softmax
@@ -436,6 +452,7 @@ flash_attn_ext_rows(const fr_args a) {
                         }
                     }
                 } else if (k < a.nkv) { // with a mask nkv is a multiple of 16
+                    const _Float16 * mrow = mask_row();
                     uint32_t mw[8];
                     ((uint4 *) mw)[0] = ((const uint4 *) (mrow + k))[0];
                     ((uint4 *) mw)[1] = ((const uint4 *) (mrow + k))[1];
@@ -500,7 +517,9 @@ flash_attn_ext_rows(const fr_args a) {
                 const fr_h8 own   = *(const fr_h8 *) (vr + hl*8);
                 const fr_h8 other = *(const fr_h8 *) (vr + (1 - hl)*8);
                 const fr_h16 vop  = __builtin_shufflevector(own, other, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vop, p[st], acc[j]);
+                if (st < 2 || !half) {
+                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vop, p[st], acc[j]);
+                }
             }
         }
         if constexpr (NS > 1) {
@@ -648,8 +667,19 @@ void ggml_cuda_flash_attn_ext_rows(ggml_tensor * dst, uint8_t * cls, const bool 
         }
     }
 
+    // D 128: 3 blocks fit on a WGP. Each runs slower than with 2, which pays off unless the last round of blocks leaves too much of the GPU idle. Only
+    // tiles of similar length come in rounds. A block that asks for more LDS than it uses keeps the third one out.
+    size_t smem = 0;
+    if (D == 128 && a.nkv >= 2*a.nq) {
+        const int ntiles = (a.nq*a.gqa + 127)/128*a.nkvh;
+        const int nwgp   = std::max(1, ggml_cuda_info().devices[ggml_cuda_get_device()].nsm);
+        const int n2     = (ntiles + 2*nwgp - 1)/(2*nwgp);
+        const int n3     = (ntiles + 3*nwgp - 1)/(3*nwgp);
+        smem = 1.35f*n3 > n2 ? 8*1024 : 0;
+    }
+
 #define FR_LAUNCH(D_, NS_, NR_, BK_) \
-    flash_attn_ext_rows<D_, NS_, NR_, BK_><<<dim3((a.nq*a.gqa + (NR_)*16 - 1)/((NR_)*16)*a.nkvh, Q->ne[3], 1), (NS_)*(NR_)*32, 0, stream>>>(a)
+    flash_attn_ext_rows<D_, NS_, NR_, BK_><<<dim3((a.nq*a.gqa + (NR_)*16 - 1)/((NR_)*16)*a.nkvh, Q->ne[3], 1), (NS_)*(NR_)*32, smem, stream>>>(a)
     switch (D) {
         case  64: FR_LAUNCH( 64, 1, 8, 64); break;
         case  72: FR_LAUNCH( 72, 1, 8, 64); break;
