@@ -1424,12 +1424,13 @@ public:
 
     size_t size() const { return buf ? ggml_backend_buffer_get_size(buf.get()) : 0; }
 
+    static constexpr size_t max_size = 1024ull*1024*1024;
+
     // nullptr if the memory is in use, or if it cannot get this large. Waits for prepare()
     uint8_t * acquire(size_t size);
     void      release() { in_use = false; }
 
 private:
-    static constexpr size_t max_size      = 1024ull*1024*1024;
     static constexpr size_t min_available = 4096ull*1024*1024; // what prepare() leaves to the host
 
     bool grow(size_t size, size_t size_new); // size_new if it is too small, true if it has size bytes then

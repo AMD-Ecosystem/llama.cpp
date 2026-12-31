@@ -3075,12 +3075,15 @@ size_t common_state_data::save(llama_context * ctx, llama_seq_id seq_id, llama_s
 
     const size_t size = buf.size();
     // small states are copied faster than a thread starts
-    uint8_t * tmp = staging && size >= 1024*1024 ? staging->acquire(size) : nullptr;
+    const size_t size_tmp = std::min(size, common_state_staging::max_size);
+    uint8_t * tmp = staging && size >= 1024*1024 ? staging->acquire(size_tmp) : nullptr;
     if (!tmp) {
         return llama_state_seq_get_data_ext(ctx, buf.data(), size, seq_id, flags);
     }
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, tmp, size, seq_id, flags);
+    // what does not fit into the staging memory is copied directly
+    const size_t n_all = llama_state_seq_get_data_split(ctx, tmp, size_tmp, buf.data() + size_tmp, size, seq_id, flags);
+    const size_t n     = std::min(n_all, size_tmp);
 
     auto copy = [staging = staging, tmp, dst = buf.data(), n]() mutable {
         memcpy(dst, tmp, n);
@@ -3092,7 +3095,7 @@ size_t common_state_data::save(llama_context * ctx, llama_seq_id seq_id, llama_s
     } catch (const std::system_error &) {
         copy(); // no thread
     }
-    return n;
+    return n_all;
 }
 
 size_t common_prompt_checkpoint::size() const {

@@ -1293,6 +1293,27 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// a state that is saved to two places must have the bytes of one that is saved to one, wherever it is cut
+static bool check_state_split(llama_context * lctx) {
+    std::vector<uint8_t> state(llama_state_seq_get_size_ext(lctx, 0, 0));
+    if (llama_state_seq_get_data_ext(lctx, state.data(), state.size(), 0, 0) != state.size()) {
+        return false;
+    }
+    const size_t size = state.size();
+    for (const size_t size_first : { (size_t) 0, (size_t) 3, size/3, size/2 + 1, size - 1, size }) {
+        std::vector<uint8_t> first(size_first, 0xa5);
+        std::vector<uint8_t> rest (size - size_first, 0xa5);
+        if (llama_state_seq_get_data_split(lctx, first.data(), size_first, rest.data(), size, 0, 0) != size) {
+            return false;
+        }
+        first.insert(first.end(), rest.begin(), rest.end());
+        if (first != state) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // the state of a sliding window that is saved after a prompt and restored without its last tokens, as for the context checkpoints of the server
 // the end of the prompt must then be evaluated as in a new context
 static double check_swa_state_without_last(llama_model * model, const size_t seed) {
@@ -1814,6 +1835,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                     status_mixed = "\033[1;31mFAIL\033[0m";
                                 }
                             }
+                        }
+
+                        if (!encode && llama_get_memory(lctx_dev) != nullptr && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR && !check_state_split(lctx_dev)) {
+                            if (test_ok) {
+                                status_nmse = "\033[1;31mFAIL\033[0m (state split)";
+                            }
+                            test_ok = false;
                         }
 
                         // runs after the mixed batch check, as it leaves the context with non-causal attention

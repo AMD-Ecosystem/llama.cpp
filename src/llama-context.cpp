@@ -3735,55 +3735,47 @@ private:
 
 class llama_io_write_host : public llama_io_write_i {
 public:
+    // the bytes after the first size_first ones go to rest
     llama_io_write_host(
-            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+            uint8_t * p, size_t len, size_t size_first = SIZE_MAX, uint8_t * rest = nullptr) : dst { p, rest }, size_first(size_first), buf_size(len) {}
 
     ~llama_io_write_host() {
-        if (winfos.empty()) {
-            return;
+        for (int part = 0; part < 2; ++part) {
+            if (winfos[part].empty()) {
+                continue;
+            }
+
+            std::vector<const ggml_tensor *> tensors;
+            std::vector<size_t> offsets;
+            std::vector<size_t> sizes;
+            std::vector<size_t> data_offsets;
+            tensors.reserve(winfos[part].size());
+            offsets.reserve(winfos[part].size());
+            sizes.reserve(winfos[part].size());
+            data_offsets.reserve(winfos[part].size());
+
+            for (const auto & winfo : winfos[part]) {
+                tensors.push_back(winfo.tensor);
+                offsets.push_back(winfo.offset);
+                sizes.push_back(winfo.size);
+                data_offsets.push_back(winfo.data_offset);
+            }
+
+            ggml_backend_tensor_get_n(tensors.data(), dst[part], offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
         }
-
-        std::vector<ggml_tensor *> tensors;
-        std::vector<size_t> offsets;
-        std::vector<size_t> sizes;
-        std::vector<size_t> data_offsets;
-        tensors.reserve(winfos.size());
-        offsets.reserve(winfos.size());
-        sizes.reserve(winfos.size());
-        data_offsets.reserve(winfos.size());
-
-        for (const auto & winfo : winfos) {
-            tensors.push_back(winfo.tensor);
-            offsets.push_back(winfo.offset);
-            sizes.push_back(winfo.size);
-            data_offsets.push_back(winfo.data_offset);
-        }
-
-        std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
-        ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
     }
 
     void write(const void * src, size_t size) override {
-        if (size > buf_size) {
-            throw std::runtime_error("unexpectedly reached end of buffer");
-        }
-        memcpy(ptr, src, size);
-        ptr += size;
-        size_written += size;
-        buf_size -= size;
+        each_part(size, [&](int part, size_t data_offset, size_t done, size_t n) {
+            memcpy(dst[part] + data_offset, (const uint8_t *) src + done, n);
+        });
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        if (size > buf_size) {
-            throw std::runtime_error("unexpectedly reached end of buffer");
-        }
-
         // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
-
-        ptr += size;
-        size_written += size;
-        buf_size -= size;
+        each_part(size, [&](int part, size_t data_offset, size_t done, size_t n) {
+            winfos[part].push_back({tensor, data_offset, n, offset + done});
+        });
     }
 
     size_t n_bytes() override {
@@ -3791,9 +3783,24 @@ public:
     }
 
 private:
-    uint8_t * ptr;
-    uint8_t * base_ptr;
-    size_t buf_size = 0;
+    // the next size bytes, cut where the destination changes
+    template <typename F>
+    void each_part(size_t size, F && f) {
+        if (size > buf_size - size_written) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        for (size_t done = 0; done < size; ) {
+            const bool   first = size_written < size_first;
+            const size_t n     = first ? std::min(size - done, size_first - size_written) : size - done;
+            f(first ? 0 : 1, first ? size_written : size_written - size_first, done, n);
+            done         += n;
+            size_written += n;
+        }
+    }
+
+    uint8_t * dst[2];
+    size_t size_first;
+    size_t buf_size;
     size_t size_written = 0;
 
     struct write_info {
@@ -3802,7 +3809,7 @@ private:
         size_t size;
         size_t offset;
     };
-    std::vector<write_info> winfos;
+    std::vector<write_info> winfos[2];
 };
 
 class llama_io_read_host : public llama_io_read_i {
@@ -4292,12 +4299,12 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
     }
 }
 
-size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, size_t size_first, uint8_t * rest) {
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
     } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
+        io = std::make_unique<llama_io_write_host>(dst, size, size_first, rest);
     }
 
     try {
@@ -5527,6 +5534,14 @@ size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t s
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
+
+size_t llama_state_seq_get_data_split(llama_context * ctx, uint8_t * dst, size_t size_first, uint8_t * rest, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    GGML_ASSERT((flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == 0);
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data(seq_id, dst, size, flags, size_first, rest);
+}
+
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ctx->synchronize();
 
