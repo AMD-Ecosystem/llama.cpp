@@ -1053,44 +1053,104 @@ struct test_mul_mat_bias_f16 : public test_case {
     }
 };
 
-// The result of a norm (+ weight) or of an attention is only read by quantized matmuls, which can take it as F16
-struct test_mmdq_src1_direct : public test_case {
-    const ggml_type type;
+// The result of a norm or of an attention is only read by matmuls that take FP16 (or BF16 for BF16 weights), so it can be written in that type.
+enum fp16_direct_producer {
+    FP16_DIRECT_RMS_NORM,  // RMS_NORM + weight
+    FP16_DIRECT_NORM,      // NORM + weight + bias
+    FP16_DIRECT_ATTN,      // attention with a mask over 256 keys
+    FP16_DIRECT_ATTN_ENC,  // attention of an encoder: no mask, as many keys as queries
+};
+
+enum fp16_direct_consumer {
+    FP16_DIRECT_MM,      // one matmul
+    FP16_DIRECT_MM2,     // two
+    FP16_DIRECT_MM3,     // three
+    FP16_DIRECT_QKV,     // Q in F32, K and V converted to F16
+    FP16_DIRECT_FFN,     // GELU FFN with residual
+};
+
+static std::string var_to_str(fp16_direct_producer producer) {
+    switch (producer) {
+        case FP16_DIRECT_RMS_NORM: return "rms_norm";
+        case FP16_DIRECT_NORM:     return "norm";
+        case FP16_DIRECT_ATTN:     return "attn";
+        case FP16_DIRECT_ATTN_ENC: return "attn_enc";
+    }
+    return "unknown";
+}
+
+static std::string var_to_str(fp16_direct_consumer consumer) {
+    switch (consumer) {
+        case FP16_DIRECT_MM:  return "mm";
+        case FP16_DIRECT_MM2: return "mm2";
+        case FP16_DIRECT_MM3: return "mm3";
+        case FP16_DIRECT_QKV: return "qkv";
+        case FP16_DIRECT_FFN: return "ffn";
+    }
+    return "unknown";
+}
+
+struct test_fp16_direct : public test_case {
+    const ggml_type type;           // of the weights
     const int64_t k, n;
-    const int n_mm;             // number of matmuls
-    const bool attn;            // attention instead of norm
-    const int extra_consumer;   // 1: another reader after the matmuls, 2: before them
-    const int64_t d;            // head size
-    const bool encoder;         // no mask, as many keys as queries, matmul with bias
-    test_mmdq_src1_direct(ggml_type type, int64_t k, int64_t n, int n_mm, bool attn, int extra_consumer = 0, int64_t d = 128, bool encoder = false)
-        : type(type), k(k), n(n), n_mm(n_mm), attn(attn), extra_consumer(extra_consumer), d(d), encoder(encoder) {}
+    const fp16_direct_producer producer;
+    const fp16_direct_consumer consumer;
+    const int extra_consumer;       // 1: another reader after the matmuls, 2: before them
+    const int64_t d;                // head size
+    test_fp16_direct(ggml_type type, int64_t k, int64_t n, fp16_direct_producer producer, fp16_direct_consumer consumer, int extra_consumer = 0, int64_t d = 128)
+        : type(type), k(k), n(n), producer(producer), consumer(consumer), extra_consumer(extra_consumer), d(d) {}
     bool run_whole_graph() override { return true; }
-    std::string op_desc(ggml_tensor *) override { return "MMDQ_SRC1_DIRECT"; }
-    std::string vars() override { return VARS_TO_STR8(type, k, n, n_mm, attn, extra_consumer, d, encoder); }
+    std::string op_desc(ggml_tensor *) override { return "FP16_DIRECT"; }
+    std::string vars() override { return VARS_TO_STR7(type, k, n, producer, consumer, extra_consumer, d); }
     double max_nmse_err() override { return 5e-4; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * inp = nullptr;
         ggml_tensor * x;
-        if (attn) {
-            const int64_t nh = k/d, nkv = encoder ? n : 256;
+        if (producer == FP16_DIRECT_ATTN || producer == FP16_DIRECT_ATTN_ENC) {
+            const int64_t nh = k/d, nkv = producer == FP16_DIRECT_ATTN_ENC ? n : 256;
             ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n, nh, 1);
             ggml_tensor * kv = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d, nkv, nh, 1);
-            ggml_tensor * mask = encoder ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkv, n, 1, 1);
+            ggml_tensor * mask = producer == FP16_DIRECT_ATTN_ENC ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkv, n, 1, 1);
             x = ggml_flash_attn_ext(ctx, q, kv, ggml_dup_tensor(ctx, kv), mask, 1.0f/sqrtf(d), 0.0f, 0.0f);
             ggml_prec_set_acc(x, GGML_PREC_F32);
             x = ggml_reshape_2d(ctx, x, k, n);
         } else {
-            x = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n), 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k));
-        }
-        auto other_reader = [&]() { return ggml_scale(ctx, ggml_view_2d(ctx, x, 1024, n, x->nb[1], 0), 0.5f); };
-        ggml_tensor * out = extra_consumer == 2 ? other_reader() : nullptr;
-        for (int i = 0; i < n_mm; ++i) {
-            ggml_tensor * mm = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, k, 1024), x);
-            if (encoder) {
-                mm = ggml_add(ctx, mm, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1024));
+            inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            x = producer == FP16_DIRECT_NORM ? ggml_norm(ctx, inp, 1e-6f) : ggml_rms_norm(ctx, inp, 1e-6f);
+            x = ggml_mul(ctx, x, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k));
+            if (producer == FP16_DIRECT_NORM) {
+                x = ggml_add(ctx, x, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k));
             }
-            out = out ? ggml_add(ctx, mm, out) : mm;
         }
-        return extra_consumer == 1 ? ggml_add(ctx, out, other_reader()) : out;
+        // matmuls with 16-bit weights are only taken with a bias
+        auto linear = [&](ggml_tensor * y, int64_t rows) {
+            ggml_tensor * mm = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, y->ne[0], rows), y);
+            return ggml_is_quantized(type) ? mm : ggml_add(ctx, mm, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rows));
+        };
+        auto other_reader = [&]() { return ggml_scale(ctx, ggml_view_2d(ctx, x, 768, n, x->nb[1], 0), 0.5f); };
+        ggml_tensor * other = extra_consumer == 2 ? other_reader() : nullptr;
+        if (other && gf) {
+            ggml_build_forward_expand(gf, other);
+        }
+        ggml_tensor * out = nullptr;
+        if (consumer == FP16_DIRECT_FFN) {
+            out = ggml_add(ctx, linear(ggml_gelu(ctx, linear(x, 4*k)), k), inp);
+        } else if (consumer == FP16_DIRECT_QKV) {
+            out = linear(x, 768);
+            for (int i = 0; i < 2; ++i) {
+                ggml_tensor * f16 = ggml_cast(ctx, ggml_reshape_3d(ctx, linear(x, 768), 64, 12, n), GGML_TYPE_F16);
+                out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_cast(ctx, f16, GGML_TYPE_F32), 768, n));
+            }
+        } else {
+            for (int i = 0; i <= consumer - FP16_DIRECT_MM; ++i) {
+                ggml_tensor * mm = linear(x, 1024);
+                out = out ? ggml_add(ctx, mm, out) : mm;
+            }
+        }
+        if (extra_consumer == 1) {
+            other = other_reader();
+        }
+        return other ? ggml_add(ctx, ggml_view_2d(ctx, out, 768, n, out->nb[1], 0), other) : out;
     }
 };
 
@@ -1125,43 +1185,6 @@ struct test_mmdq_set_rows : public test_case {
             idxs[i] = i < n/2 ? i + 3 : n + 31 - (i - n/2);
         }
         ggml_backend_tensor_set(ggml_get_tensor(ctx, "idxs"), idxs.data(), 0, n*sizeof(int64_t));
-    }
-};
-
-// A layer norm that is only read by 16-bit matmuls + bias (Q, K, V or a GELU feed-forward), which can take it in the type of their weights
-struct test_norm_16bit_direct : public test_case {
-    const ggml_type type;
-    const int64_t k, n;
-    const bool ffn;
-    const int extra_consumer; // 1: another reader after the matmuls, 2: before them
-    test_norm_16bit_direct(ggml_type type, int64_t k, int64_t n, bool ffn, int extra_consumer = 0)
-        : type(type), k(k), n(n), ffn(ffn), extra_consumer(extra_consumer) {}
-    bool run_whole_graph() override { return true; }
-    std::string op_desc(ggml_tensor *) override { return "NORM_16BIT_DIRECT"; }
-    std::string vars() override { return VARS_TO_STR5(type, k, n, ffn, extra_consumer); }
-    double max_nmse_err() override { return 5e-4; }
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        auto linear = [&](ggml_tensor * x, int64_t rows) {
-            return ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, x->ne[0], rows), x), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rows));
-        };
-        ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
-        ggml_tensor * x = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, inp, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k)), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k));
-        auto other_reader = [&]() { return ggml_scale(ctx, ggml_view_2d(ctx, x, 768, n, x->nb[1], 0), 0.5f); };
-        ggml_tensor * other = extra_consumer == 2 ? other_reader() : nullptr;
-        ggml_tensor * out;
-        if (ffn) {
-            out = ggml_add(ctx, linear(ggml_gelu(ctx, linear(x, 4*k)), k), inp);
-        } else {
-            out = linear(x, 768);
-            for (int i = 0; i < 2; ++i) {
-                ggml_tensor * f16 = ggml_cast(ctx, ggml_reshape_3d(ctx, linear(x, 768), 64, 12, n), GGML_TYPE_F16);
-                out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_cast(ctx, f16, GGML_TYPE_F32), 768, n));
-            }
-        }
-        if (extra_consumer == 1) {
-            other = other_reader();
-        }
-        return other ? ggml_add(ctx, ggml_view_2d(ctx, out, 768, n, out->nb[1], 0), other) : out;
     }
 };
 
@@ -1639,7 +1662,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (int64_t k : {768, 1024}) { // 1024: padded rows
             for (bool ffn : {false, true}) {
                 for (int extra : {0, 1, 2}) {
-                    test_cases.emplace_back(new test_norm_16bit_direct(type, k, 256, ffn, extra));
+                    test_cases.emplace_back(new test_fp16_direct(type, k, 256, FP16_DIRECT_NORM, ffn ? FP16_DIRECT_FFN : FP16_DIRECT_QKV, extra));
                 }
             }
         }
@@ -1655,7 +1678,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (int64_t k : {2560, 4096}) { // 4096: padded rows
             for (bool attn : {false, true}) {
                 for (int extra : {0, 1, 2}) {
-                    test_cases.emplace_back(new test_mmdq_src1_direct(type, k, 256, attn ? 1 : 3, attn, extra));
+                    test_cases.emplace_back(new test_fp16_direct(type, k, 256, attn ? FP16_DIRECT_ATTN : FP16_DIRECT_RMS_NORM, attn ? FP16_DIRECT_MM : FP16_DIRECT_MM3, extra));
                 }
             }
         }
@@ -1663,9 +1686,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         for (int64_t d : {64, 72, 80}) {
             for (int extra : {0, 1, 2}) {
-                test_cases.emplace_back(new test_mmdq_src1_direct(type, 16*d, 700, 1, true, extra, d, true));
+                test_cases.emplace_back(new test_fp16_direct(type, 16*d, 700, FP16_DIRECT_ATTN_ENC, FP16_DIRECT_MM, extra, d));
             }
-            test_cases.emplace_back(new test_mmdq_src1_direct(type, 16*d, 700, 2, true, 0, d, true));
+            test_cases.emplace_back(new test_fp16_direct(type, 16*d, 700, FP16_DIRECT_ATTN_ENC, FP16_DIRECT_MM2, 0, d));
         }
     }
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
