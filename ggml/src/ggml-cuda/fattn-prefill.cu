@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The kernel flash_attn_ext_rows is derived from csrc/rocm/rdna_prefill_attn.cu of vLLM (https://github.com/vllm-project/vllm, ROCm fork, gfx11 branch),
+// The kernels flash_attn_ext_rows and flash_attn_ext_rows_nomask are derived from csrc/rocm/rdna_prefill_attn.cu of vLLM (https://github.com/vllm-project/vllm, ROCm fork, gfx11 branch),
 // Copyright contributors to the vLLM project, licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
 // Changes: K and V are read in place from ggml's KV cache instead of from paged blocks, Q and the output are FP32, the visible keys come from the ggml mask
 // (classified per tile) instead of from sequence positions, and the head counts are run-time values.
@@ -600,6 +600,294 @@ static __global__ void __launch_bounds__(NS*NR*32, D == 128 ? 6 : 1) flash_attn_
 #endif // FR_DEVICE
 }
 
+// The same for image encoders: no mask, D 72 or 80 (padded to 80) and two groups of 16 rows per wave, so that the keys and values are loaded half as often.
+// Each block has NW*32 rows. At least 5 waves per SIMD: otherwise the compiler spills registers although it does not need them.
+template <int D, int NW>
+static __global__ void __launch_bounds__(NW*32, 5) flash_attn_ext_rows_nomask(const fr_args a) {
+#ifdef FR_DEVICE
+    constexpr int NT  = NW*32;
+    constexpr int BR  = NW*32;      // rows per block
+    constexpr int BK  = 32;         // keys per tile
+    constexpr int NST = BK/16;      // 16-key steps
+    constexpr int DP  = (D + 15)/16*16; // head dim in LDS and in the WMMAs, zero-filled from D on
+    constexpr int NC  = DP/16;      // 16-dim chunks
+    constexpr int NCH = D/8;        // 16 byte units per K/V row
+    constexpr int KP  = DP + 8;     // LDS row pitches, padded against bank conflicts
+    constexpr int VP  = BK + 16;
+    constexpr int KU  = BK*NCH;     // load units of the K tile, of V: two keys each
+    constexpr int VU  = BK/2*NCH;
+    constexpr int NLK = (KU + NT - 1)/NT;
+    constexpr int NLV = (VU + NT - 1)/NT;
+    constexpr float log2e     = 1.44269504088896340736f;
+    constexpr float max_slack = 8.0f;
+    static_assert(NC == 5 && BK <= NT);
+
+    __shared__ __align__(16) _Float16 kt[BK][KP];
+    __shared__ __align__(16) _Float16 vt[DP][VP];
+
+    const int thread = threadIdx.x;
+    const int lane   = thread & 31;
+    const int wave   = __builtin_amdgcn_readfirstlane(thread / 32);
+    const int lr     = lane & 15;
+    const int hl     = lane >> 4;
+
+    // head_group KV heads interleaved
+    const int nrows  = a.nq*a.gqa;
+    const int ntile  = (nrows + BR - 1)/BR;
+    const int groupb = a.head_group*ntile;
+    const int within = (int) blockIdx.x % groupb;
+    const int tile   = within/a.head_group;
+    const int kvh    = (int) blockIdx.x/groupb*a.head_group + within % a.head_group;
+    const int b      = blockIdx.y;
+    const int row0   = tile*BR + wave*32 + lr; // the second group is 16 rows later
+    const int ntk    = (a.nkv + BK - 1)/BK;
+
+    fr_h16 qop[2][NC];
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int row = min(row0 + g*16, nrows - 1);
+        const float * qr = (const float *) (a.Q + b*a.nbq3 + (kvh*a.gqa + row % a.gqa)*a.nbq2 + row/a.gqa*a.nbq1);
+        fr_f4 x[NC][4];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                x[c][k] = c*16 + k*4 < D ? ((const fr_f4 *) qr)[c*4 + k] : fr_f4{};
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                qop[g][c][k] = (_Float16) (x[c][k/4][k%4]*a.scale);
+            }
+        }
+    }
+
+    const char * Kh = a.K + b*a.nbk3 + kvh*a.nbk2;
+    const char * Vh = a.V + b*a.nbv3 + kvh*a.nbv2;
+
+    // the units of V and the rows of V^T are those of flash_attn_ext_rows
+    auto v_key = [](const int u) __attribute__((always_inline)) {
+        const int p = u/(8*NCH)*8 + u % 8;
+        return p/8*16 + (p % 8 >> 1)*4 + (p & 1);
+    };
+    auto v_col  = [](const int u) __attribute__((always_inline)) { return u/8 % NCH*8; };
+    auto vt_row = [](const int d) __attribute__((always_inline)) { return (d % NC)*16 + d/NC; };
+
+    fr_u4 ks[NLK], vs[NLV][2];
+    auto issue = [&](const int k0) __attribute__((always_inline)) {
+        auto load = [](const char * base, const int64_t stride, const int key, const int off) __attribute__((always_inline)) {
+            const __amdgpu_buffer_rsrc_t rsrc = __builtin_amdgcn_make_buffer_rsrc((void *) (base + key*stride), 0, 0x7fffffff, 0x31004000u);
+            return __builtin_bit_cast(fr_u4, __builtin_amdgcn_raw_buffer_load_b128(rsrc, off, 0, 0));
+        };
+        const bool full = k0 + BK <= a.nkv;
+#pragma unroll
+        for (int i = 0; i < NLK; ++i) {
+            const int u = i*NT + thread;
+            if (KU % NT == 0 || u < KU) {
+                const int kw = (i*NT + wave*32)/NCH; // first key of the wave
+                ks[i] = __builtin_expect(full, 1) ? load(Kh, a.nbk1, k0 + kw, (u/NCH - kw)*(int) a.nbk1 + u % NCH*16) :
+                    *(const fr_u4 *) (Kh + min(k0 + u/NCH, a.nkv - 1)*a.nbk1 + u % NCH*16);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NLV; ++i) {
+            const int u = i*NT + thread;
+            if (VU % NT == 0 || u < VU) {
+                const int kw = v_key(i*NT + wave*32);
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    vs[i][x] = __builtin_expect(full, 1) ? load(Vh, a.nbv1, k0 + kw + 2*x, (v_key(u) - kw)*(int) a.nbv1 + v_col(u)*2) :
+                        *(const fr_u4 *) (Vh + min(k0 + v_key(u) + 2*x, a.nkv - 1)*a.nbv1 + v_col(u)*2);
+                }
+            }
+        }
+    };
+    auto stage = [&](const int k0) __attribute__((always_inline)) {
+#pragma unroll
+        for (int i = 0; i < NLK; ++i) {
+            const int u = i*NT + thread;
+            if (KU % NT == 0 || u < KU) {
+                *(fr_u4 *) &kt[u/NCH][u % NCH*8] = k0 + u/NCH < a.nkv ? ks[i] : fr_u4{};
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NLV; ++i) {
+            const int u = i*NT + thread;
+            if (VU % NT == 0 || u < VU) {
+                const int key = v_key(u), col = v_col(u);
+                const fr_u4 x = k0 + key     < a.nkv ? vs[i][0] : fr_u4{};
+                const fr_u4 y = k0 + key + 2 < a.nkv ? vs[i][1] : fr_u4{};
+                const int slot = key/16*16 + (key & 1)*8 + (key % 16 >> 1);
+#pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    *(uint32_t *) &vt[vt_row(col + d)][slot] = __builtin_amdgcn_perm(y[d >> 1], x[d >> 1], (d & 1) ? 0x07060302u : 0x05040100u);
+                }
+            }
+        }
+    };
+
+    if constexpr (DP > D) {
+        if (thread < BK) {
+            *(fr_u4 *) &kt[thread][D] = fr_u4{};
+            *(fr_u4 *) &vt[vt_row(D + thread/(BK/8))][thread % (BK/8)*8] = fr_u4{};
+        }
+    }
+
+    float rmax[2] = { -INFINITY, -INFINITY };
+    float rsum[2] = { 0.0f, 0.0f };
+    fr_f8 acc[2][NC];
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            acc[g][j] = fr_f8{};
+        }
+    }
+
+    issue(0);
+    for (int t = 0; t < ntk; ++t) {
+        const int k0 = t*BK;
+        fr_lds_barrier();
+        stage(k0);
+        fr_lds_barrier();
+        if (t + 1 < ntk) {
+            issue(k0 + BK);
+        }
+
+        fr_f8 s[2][NST];
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+#pragma unroll
+            for (int st = 0; st < NST; ++st) {
+                s[g][st] = fr_f8{};
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+#pragma unroll
+            for (int st = 0; st < NST; ++st) {
+                const fr_h16 kop = *(const fr_h16 *) &kt[st*16 + lr][c*16];
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    s[g][st] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kop, qop[g][c], s[g][st]);
+                }
+            }
+        }
+        if (__builtin_expect(k0 + BK > a.nkv, 0)) {
+#pragma unroll
+            for (int i = 0; i < NST*8; ++i) {
+                if (k0 + i/8*16 + 2*(i % 8) + hl >= a.nkv) {
+                    s[0][i/8][i % 8] = -INFINITY;
+                    s[1][i/8][i % 8] = -INFINITY;
+                }
+            }
+        }
+
+        // see flash_attn_ext_rows
+        fr_h16 p[2][NST];
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            float tmax = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < NST*8; ++i) {
+                tmax = fmaxf(tmax, s[g][i/8][i % 8]);
+            }
+            tmax = fmaxf(tmax, fr_xhalf(tmax)) * log2e;
+            const float nmax    = tmax > rmax[g] + max_slack ? tmax : rmax[g];
+            const float safe    = nmax == -INFINITY ? 0.0f : nmax;
+            const float rescale = __builtin_amdgcn_exp2f(rmax[g] - safe);
+            rmax[g] = nmax;
+            if (__builtin_amdgcn_ballot_w32(rescale != 1.0f)) {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    acc[g][j] *= rescale;
+                }
+            }
+            float tsum = 0.0f;
+#pragma unroll
+            for (int st = 0; st < NST; ++st) {
+                fr_u8 w;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float p0 = __builtin_amdgcn_exp2f(__builtin_fmaf(s[g][st][2*i + 0], log2e, -safe));
+                    const float p1 = __builtin_amdgcn_exp2f(__builtin_fmaf(s[g][st][2*i + 1], log2e, -safe));
+                    tsum += p0;
+                    tsum += p1;
+                    w[i]     = __builtin_bit_cast(uint32_t, fr_h2{(_Float16) p0, (_Float16) p1});
+                    w[i + 4] = (uint32_t) __builtin_amdgcn_ds_bpermute((int) ((lane ^ 16) << 2), (int) w[i]);
+                }
+                p[g][st] = __builtin_bit_cast(fr_h16, w);
+            }
+            rsum[g] = rsum[g]*rescale + tsum + fr_xhalf(tsum);
+        }
+
+#pragma unroll
+        for (int st = 0; st < NST; ++st) {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const _Float16 * vr = &vt[j*16 + lr][st*16];
+                const fr_h8 own   = *(const fr_h8 *) (vr + hl*8);
+                const fr_h8 other = *(const fr_h8 *) (vr + (1 - hl)*8);
+                const fr_h16 vop  = __builtin_shufflevector(own, other, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    acc[g][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vop, p[g][st], acc[g][j]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int row = row0 + g*16;
+        if (row >= nrows) {
+            continue;
+        }
+        const float   inv   = rsum[g] == 0.0f ? 0.0f : 1.0f/rsum[g];
+        const int64_t q     = (int64_t) b*a.nq + row/a.gqa;
+        const int     rhead = kvh*a.gqa + row % a.gqa;
+        // written so that the compiler joins the stores of neighbouring dims
+        if (a.dst16) {
+            _Float16 * o = (_Float16 *) a.dst16 + q*a.stride16 + rhead*D;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                _Float16 x[NC];
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    float v = acc[g][j][e]*inv;
+                    asm volatile("" : "+v"(v)); // round to f32 first, as when the output is converted later
+                    x[j] = (_Float16) v;
+                }
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const int d = NC*(2*e + hl) + j;
+                    if (DP == D || d < D) {
+                        o[d] = x[j];
+                    }
+                }
+            }
+        } else {
+            float * o = a.dst + (q*a.nqh + rhead)*D;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const int d = NC*(2*e + hl) + j;
+                    if (DP == D || d < D) {
+                        o[d] = acc[g][j][e]*inv;
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // FR_DEVICE
+}
+
 // keys per tile
 static int fr_bk(const int64_t D) {
     return D >= 256 ? 16 : 64;
@@ -680,6 +968,31 @@ void ggml_cuda_flash_attn_ext_rows(ggml_tensor * dst, uint8_t * cls, const bool 
 
 #define FR_LAUNCH(D_, NS_, NR_, BK_) \
     flash_attn_ext_rows<D_, NS_, NR_, BK_><<<dim3((a.nq*a.gqa + (NR_)*16 - 1)/((NR_)*16)*a.nkvh, Q->ne[3], 1), (NS_)*(NR_)*32, smem, stream>>>(a)
+    // image encoders: blocks with two groups of rows per wave are 10 to 15% faster, unless their last round leaves too much of the GPU idle
+    if (!M && (D == 72 || D == 80)) {
+        const int nwgp = std::max(1, ggml_cuda_info().devices[ggml_cuda_get_device()].nsm);
+        // rounds of blocks times the time of one, relative to a block of 128 rows
+        auto time = [&](const int rows, const int blocks_per_wgp, const float t) {
+            const int nblocks = (a.nq*a.gqa + rows - 1)/rows*a.nkvh;
+            return (nblocks + blocks_per_wgp*nwgp - 1)/(blocks_per_wgp*nwgp)*t;
+        };
+        const float t128 = time(128, 3, 1.00f);
+        const float t256 = time(256, 2, 1.16f);
+        const float t512 = time(512, 1, 1.13f);
+        if (std::min(t256, t512) < t128) {
+#define FR_LAUNCH_NOMASK(D_, NW_) \
+    flash_attn_ext_rows_nomask<D_, NW_><<<dim3((a.nq*a.gqa + (NW_)*32 - 1)/((NW_)*32)*a.nkvh, Q->ne[3], 1), (NW_)*32, 0, stream>>>(a)
+            if (D == 72) {
+                if (t512 <= t256) { FR_LAUNCH_NOMASK(72, 16); } else { FR_LAUNCH_NOMASK(72, 8); }
+            } else {
+                if (t512 <= t256) { FR_LAUNCH_NOMASK(80, 16); } else { FR_LAUNCH_NOMASK(80, 8); }
+            }
+#undef FR_LAUNCH_NOMASK
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+
     switch (D) {
         case  64: FR_LAUNCH( 64, 1, 8, 64); break;
         case  72: FR_LAUNCH( 72, 1, 8, 64); break;
