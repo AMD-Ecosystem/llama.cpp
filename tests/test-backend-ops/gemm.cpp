@@ -1197,23 +1197,32 @@ struct test_mmdq_f32_range : public test_mmdq_mat {
 };
 
 // One token, with the output allocated on top of the activation as the graph allocator does when nothing reads the activation later:
-// gate + up + GLU, or MUL_MAT + ADD
+// gate + up + GLU (with or without biases), or MUL_MAT + ADD
 struct test_mmv_overlap : public test_case {
     const ggml_type type;
     const int64_t n;
     const bool glu;
-    test_mmv_overlap(ggml_type type, int64_t n, bool glu) : type(type), n(n), glu(glu) {}
-    std::string vars() override { return VARS_TO_STR3(type, n, glu); }
+    const bool leaf; // the activation is a graph input, not the result of a node
+    const bool bias; // gate and up have a bias
+    test_mmv_overlap(ggml_type type, int64_t n, bool glu, bool leaf = false, bool bias = false) : type(type), n(n), glu(glu), leaf(leaf), bias(bias) {}
+    std::string vars() override { return VARS_TO_STR5(type, n, glu, leaf, bias); }
     std::string op_desc(ggml_tensor *) override { return "MMV_OVERLAP"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        // computed, as the norm before an FFN: graph inputs are not reused by the allocator and the fusion checks skip them
-        ggml_tensor * x = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1), 0.5f);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+        if (!leaf) {
+            x = ggml_scale(ctx, x, 0.5f);
+        }
         ggml_set_name(x, "x");
-        ggml_tensor * a = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, n, n), x);
-        ggml_tensor * out = glu ? ggml_swiglu_split(ctx, a, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, n, n), x)) :
-            ggml_add(ctx, a, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1));
+        auto mul_mat = [&](bool add) {
+            ggml_tensor * a = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, n, n), x);
+            return add ? ggml_add(ctx, a, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1)) : a;
+        };
+        ggml_tensor * out = mul_mat(!glu || bias);
+        if (glu) {
+            out = ggml_swiglu_split(ctx, out, mul_mat(bias));
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -1482,6 +1491,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mmv_overlap(type, 4096, glu));
             test_cases.emplace_back(new test_mmv_overlap(type, 8192, glu));
         }
+    }
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mmv_overlap(type, 4096, false, true));
+        test_cases.emplace_back(new test_mmv_overlap(type, 4096, true, true));
+        test_cases.emplace_back(new test_mmv_overlap(type, 4096, true, false, true));
+        test_cases.emplace_back(new test_mmv_overlap(type, 4096, true, true, true));
     }
     // gfx11 fork cases
     // The input exceeds 8 MiB with grid=(9,2) under MMDQ cfg 0 so SWIZZLE=2 exercises 2D remapping and a partial final token-tile group.

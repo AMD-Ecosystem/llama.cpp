@@ -1224,7 +1224,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu, ffn_up_bias, ffn_gate_bias)) {
             int out_nodes[] = { node_idx + 4 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, nullptr, true);
         }
     }
 
@@ -1237,6 +1237,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
             // the dq variant that mmvq dispatches to reads the F32 src1 in place while it writes the output
+            // inputs are checked too: the output can reuse the memory of an input that only these nodes read
             ggml_cuda_mm_fusion_args_host args{};
             args.gate       = ffn_gate->src[0];
             args.x_scale    = ggml_get_src_scale(ffn_up, 0);
@@ -1245,7 +1246,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                 !ggml_cuda_should_use_mmv_dq(ffn_up->src[0], ffn_up->src[1], ffn_up->op == GGML_OP_MUL_MAT_ID ? ffn_up->src[2] : nullptr, glu,
                     ggml_cuda_info().devices[ggml_cuda_get_device()].cc, &args);
             int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr, true);
         }
     }
 
