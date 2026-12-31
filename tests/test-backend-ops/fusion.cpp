@@ -35,6 +35,9 @@ struct test_rope_set_rows : public test_case {
     const ggml_type type_a; // type of the rope input
     const bool reshape;
     const int metadata;
+    const bool padded;
+    const bool stream_offset;
+    ggml_tensor * dst_backing = nullptr;
     const int n_ctx{512};
 
     std::string vars() override {
@@ -44,6 +47,9 @@ struct test_rope_set_rows : public test_case {
         }
         if (reshape || metadata != 0) {
             s += "," + VARS_TO_STR2(reshape, metadata);
+        }
+        if (padded) {
+            s += "," + VARS_TO_STR2(padded, stream_offset);
         }
         return s;
     }
@@ -64,14 +70,22 @@ struct test_rope_set_rows : public test_case {
 
     bool run_whole_graph() override { return true; }
 
+    double err(const float * a, const float * b, size_t n) override {
+        if (padded && !set_rows_padding_canaries_ok(dst_backing, ne_a[2], stream_offset)) {
+            return 1.0;
+        }
+        return test_case::err(a, b, n);
+    }
+
     test_rope_set_rows(ggml_type type,
             ggml_type type_idx,
             std::array<int64_t, 4> ne_a,
             int mode,
             int n_dims = 128, bool yarn = false, bool truncate = true,
-            ggml_type type_a = GGML_TYPE_F32, bool reshape = false, int metadata = 0)
+            ggml_type type_a = GGML_TYPE_F32, bool reshape = false, int metadata = 0,
+            bool padded = false, bool stream_offset = false)
         : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a),
-          reshape(reshape), metadata(metadata) {}
+          reshape(reshape), metadata(metadata), padded(padded), stream_offset(stream_offset) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, ne_a[0], ne_a[1], ne_a[2], 1);
@@ -117,7 +131,19 @@ struct test_rope_set_rows : public test_case {
         ggml_tensor * view = reshape ? ggml_reshape_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2]) :
                                       ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0);
 
-        ggml_tensor * dst = ggml_new_tensor_4d(ctx, type, ne_a[0] * ne_a[1], ne_a[2] * ne_a[3], 1, 1);
+        ggml_tensor * dst;
+        if (padded) {
+            GGML_ASSERT(type == GGML_TYPE_F16 && type_idx == GGML_TYPE_I64 && metadata != 2);
+            const int64_t n_rows = 17;
+            const int64_t n_pad = 128 / sizeof(ggml_fp16_t);
+            ggml_tensor * backing = ggml_new_tensor_3d(ctx, type, ne_a[0] * ne_a[1] + n_pad, n_rows, 3);
+            ggml_set_name(backing, "dst_backing");
+            dst_backing = backing;
+            dst = ggml_view_2d(ctx, backing, ne_a[0] * ne_a[1], n_rows, backing->nb[1], stream_offset ? backing->nb[2] : 0);
+            GGML_ASSERT(dst->nb[1] == ggml_row_size(type, dst->ne[0]) + 128);
+        } else {
+            dst = ggml_new_tensor_4d(ctx, type, ne_a[0] * ne_a[1], ne_a[2] * ne_a[3], 1, 1);
+        }
         ggml_set_name(dst, "dst");
 
         ggml_tensor * row_idxs = ggml_new_tensor_3d(ctx, type_idx, ne_a[2], 1, 1);
@@ -132,7 +158,14 @@ struct test_rope_set_rows : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "row_idxs") == 0) {
+            if (padded && t->view_src != nullptr) {
+                continue;
+            }
+            if (padded && t == dst_backing) {
+                init_tensor_uniform(t, stream_offset ? -0.25f : 0.25f, stream_offset ? -0.25f : 0.25f);
+            } else if (strcmp(t->name, "row_idxs") == 0 && padded) {
+                init_set_rows_padding_ids(t, 17, stream_offset);
+            } else if (strcmp(t->name, "row_idxs") == 0) {
                 if (ggml_is_view_op(t->op)) {
                     continue;
                 }
@@ -179,6 +212,9 @@ struct test_rms_norm_mul_rope : public test_case {
     const bool two_axis, extra_consumer; // gfx11: second rope on the upper half / an extra consumer of the norm
     const bool reshape;
     const int metadata;
+    const bool padded;
+    const bool stream_offset;
+    ggml_tensor * dst_backing = nullptr;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -186,6 +222,13 @@ struct test_rms_norm_mul_rope : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (padded && !set_rows_padding_canaries_ok(dst_backing, ne[2], stream_offset)) {
+            return 1.0;
+        }
+        return test_case::err(a, b, n);
+    }
 
     std::string vars() override {
         std::string s = VARS_TO_STR12(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type, yarn, truncate, layout);
@@ -210,6 +253,9 @@ struct test_rms_norm_mul_rope : public test_case {
         if (reshape || metadata != 0) {
             s += "," + VARS_TO_STR2(reshape, metadata);
         }
+        if (padded) {
+            s += "," + VARS_TO_STR2(padded, stream_offset);
+        }
         return s;
     }
 
@@ -219,10 +265,10 @@ struct test_rms_norm_mul_rope : public test_case {
                            bool yarn = false, bool truncate = true, ggml_type type = GGML_TYPE_F32,
                            int n_rot = 0, const std::string & layout = "contiguous", ggml_op reused_op = GGML_OP_NONE,
                            ggml_type type_cast = GGML_TYPE_COUNT, bool ff = false, bool two_axis = false, bool extra_consumer = false,
-                           bool reshape = false, int metadata = 0)
+                           bool reshape = false, int metadata = 0, bool padded = false, bool stream_offset = false)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
           set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot), layout(layout), reused_op(reused_op),
-          type_cast(type_cast), ff(ff), two_axis(two_axis), extra_consumer(extra_consumer), reshape(reshape), metadata(metadata) {}
+          type_cast(type_cast), ff(ff), two_axis(two_axis), extra_consumer(extra_consumer), reshape(reshape), metadata(metadata), padded(padded), stream_offset(stream_offset) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -336,7 +382,19 @@ struct test_rms_norm_mul_rope : public test_case {
             ggml_tensor * view = reshape ? ggml_reshape_2d(ctx, a, ne[0] * ne[1], ne[2]) :
                                           ggml_view_2d(ctx, a, ne[0] * ne[1], ne[2], a->nb[2], 0);
 
-            ggml_tensor * dst = ggml_new_tensor_2d(ctx, set_rows_type, ne[0] * ne[1], ne[2] * 2);
+            ggml_tensor * dst;
+            if (padded) {
+                GGML_ASSERT(set_rows_type == GGML_TYPE_F16 && metadata != 2);
+                const int64_t n_rows = 17;
+                const int64_t n_pad = 128 / sizeof(ggml_fp16_t);
+                ggml_tensor * backing = ggml_new_tensor_3d(ctx, set_rows_type, ne[0] * ne[1] + n_pad, n_rows, 3);
+                ggml_set_name(backing, "dst_backing");
+                dst_backing = backing;
+                dst = ggml_view_2d(ctx, backing, ne[0] * ne[1], n_rows, backing->nb[1], stream_offset ? backing->nb[2] : 0);
+                GGML_ASSERT(dst->nb[1] == ggml_row_size(set_rows_type, dst->ne[0]) + 128);
+            } else {
+                dst = ggml_new_tensor_2d(ctx, set_rows_type, ne[0] * ne[1], ne[2] * 2);
+            }
             ggml_set_name(dst, "dst");
 
             ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ne[2]);
@@ -352,7 +410,14 @@ struct test_rms_norm_mul_rope : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_I64) {
+            if (padded && t->view_src != nullptr) {
+                continue;
+            }
+            if (padded && t == dst_backing) {
+                init_tensor_uniform(t, stream_offset ? -0.25f : 0.25f, stream_offset ? -0.25f : 0.25f);
+            } else if (t->type == GGML_TYPE_I64 && padded) {
+                init_set_rows_padding_ids(t, 17, stream_offset);
+            } else if (t->type == GGML_TYPE_I64) {
                 init_set_rows_row_ids(t, ne[2] * 2);
             } else if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
@@ -4281,6 +4346,21 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
         test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I64, {128, 2, 1, 3}, mode,
                                                       128, false, true, GGML_TYPE_F16, true, 2));
+    }
+    // F16 cache rows: 2048/4096 useful bytes and 2176/4224 physical bytes.
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+        for (int64_t n_head : {8, 16}) {
+            for (int64_t n_tokens : {1, 5}) {
+                for (bool stream_offset : {false, true}) {
+                    test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F16, GGML_TYPE_I64, {128, n_head, n_tokens, 1}, mode,
+                                                                  128, false, true, GGML_TYPE_F32, false, 0, true, stream_offset));
+                    test_cases.emplace_back(new test_rms_norm_mul_rope({128, n_head, n_tokens, 1}, 1e-6f, false, true, true, mode,
+                                                                      true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32,
+                                                                      0, "contiguous", GGML_OP_NONE, GGML_TYPE_COUNT, false,
+                                                                      false, false, false, 0, true, stream_offset));
+                }
+            }
+        }
     }
     test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I32, { 128, 32, 8, 1 }, GGML_ROPE_TYPE_IMROPE));
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {

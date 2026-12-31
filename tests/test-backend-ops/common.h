@@ -458,6 +458,8 @@ void add_perf_cases_other    (test_cases_t & test_cases);
 bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter, const char * params_filter, const char * test_file_path);
 
 void init_set_rows_row_ids(ggml_tensor * t, int num_rows);
+void init_set_rows_padding_ids(ggml_tensor * t, int64_t n_rows, bool stream_offset);
+bool set_rows_padding_canaries_ok(ggml_tensor * backing, int64_t n_tokens, bool stream_offset);
 
 // set some ids to -1, so that MUL_MAT_ID and ADD_ID skip those slots
 // every 4th row skips all of its slots, the other rows skip only some of them
