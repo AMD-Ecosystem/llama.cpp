@@ -4942,8 +4942,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
             __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
     // the audio preprocessor uses the compute buffer without alloc_graph()
-    static const bool keep_on_device = [] { const char * env = getenv("MTMD_OUTPUT_ON_DEVICE"); return !env || atoi(env) != 0; }();
-    const bool on_device = keep_on_device && !batch->ctx->ctx_a && !batch->ctx->ctx_gen_a;
+    const bool on_device = !batch->ctx->ctx_a && !batch->ctx->ctx_gen_a;
 
     batch->output_dev = {};
     int32_t res = mtmd_encode_chunk_impl(

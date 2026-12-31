@@ -1274,8 +1274,7 @@ static void mul_mat_dq_moe_launch(
 
 // HIP counts WGPs on RDNA; the LDS of one WGP holds the tiles of two workers, one per CU
 static int mmdq_num_workers(const int device) {
-    static const int per_wgp = std::max(1, mmdq_env_int("GGML_CUDA_MMDQ_WORKERS_PER_WGP", 2));
-    return std::min(per_wgp*ggml_cuda_info().devices[device].nsm, MMDQ_MAX_WORKERS);
+    return std::min(2*ggml_cuda_info().devices[device].nsm, MMDQ_MAX_WORKERS);
 }
 
 // context that runs the current dense matmul, for the partial sums and flags of the workers
@@ -1289,8 +1288,7 @@ static constexpr bool mmdq_can_use_part(const ggml_type type) {
 // Skip the empty part of the last token tiles? Only pays off if it is a large part of the matmul: measured with 64 to 1024 tokens.
 // Tiles with 256 tokens gain nothing, there the weights take most of the time.
 static bool mmdq_use_part(const int64_t ncols_x, const int64_t nrows_x, const int ncols_y, const int bt) {
-    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_PART", true);
-    if (!enabled || bt != 128 || ncols_y % bt == 0 || ncols_y/bt + (ncols_y % bt + 15)/16 >= 8) {
+    if (bt != 128 || ncols_y % bt == 0 || ncols_y/bt + (ncols_y % bt + 15)/16 >= 8) {
         return false;
     }
     // the workers divide their work with 32 bit arithmetic
@@ -1420,10 +1418,9 @@ struct mmdq_last_tiles {
 };
 
 static mmdq_last_tiles mmdq_pick_last_tiles(const int ncols_x, const int nrows_x, const int ncols_y, const bool glu, const int ncu) {
-    static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_LAST_TILE", true);
     mmdq_last_tiles res;
     const int rest = ncols_y % 256;
-    if (!enabled || rest == 0 || rest > 192) {
+    if (rest == 0 || rest > 192) {
         return res;
     }
     const int rows = glu ? 2*nrows_x : nrows_x;
@@ -1831,8 +1828,7 @@ static void mul_mat_dq_16bit(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
 bool ggml_cuda_should_use_mmdq_16bit(const ggml_tensor * w, const int64_t n, const int cc) {
     static const bool enabled = mmdq_env_flag("GGML_CUDA_MMDQ_16BIT", true);
-    static const int min_batch = mmdq_env_int("GGML_CUDA_MMDQ_16BIT_MIN_BATCH", 64);
-    return enabled && GGML_CUDA_CC_IS_RDNA3_5(cc) && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && n >= min_batch &&
+    return enabled && GGML_CUDA_CC_IS_RDNA3_5(cc) && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && n >= 64 &&
         ggml_is_contiguous_1(w) && w->ne[2] == 1 && w->ne[3] == 1;
 }
 

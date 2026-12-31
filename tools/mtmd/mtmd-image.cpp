@@ -460,11 +460,8 @@ private:
             return ksize;
         };
 
-        // split the output rows of each pass over n threads, same result (MTMD_IMAGE_THREADS=n, default: up to 8)
-        static const int n_threads = [] {
-            const char * env = getenv("MTMD_IMAGE_THREADS");
-            return env ? std::max(1, std::min(64, atoi(env))) : std::max(1, std::min(8, (int) std::thread::hardware_concurrency()/2));
-        }();
+        // split the output rows of each pass over up to 8 threads, same result
+        static const int n_threads = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()/2));
         auto parallel_rows = [](int n_rows, const auto & fn) {
             const int nt = std::min(n_threads, std::max(1, n_rows / 16));
             if (nt <= 1) {

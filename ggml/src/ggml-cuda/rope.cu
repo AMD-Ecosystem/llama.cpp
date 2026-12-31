@@ -584,12 +584,11 @@ static __global__ void rope_vision_vec4(const float * x, D * dst, const int npai
 }
 
 bool ggml_cuda_rope_vision_vec4_supported(const int cc, const ggml_tensor * rope) {
-    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_ROPE_VISION_VEC4"); return !e || atoi(e) != 0; }();
     const ggml_tensor * src = rope->src[0];
     const int32_t * op = (const int32_t *) rope->op_params;
     float ext_factor;
     memcpy(&ext_factor, op + 7, sizeof(float));
-    return enabled && GGML_CUDA_CC_IS_RDNA3_5(cc) && op[2] == GGML_ROPE_TYPE_VISION && ext_factor == 0.0f && !rope->src[2] &&
+    return GGML_CUDA_CC_IS_RDNA3_5(cc) && op[2] == GGML_ROPE_TYPE_VISION && ext_factor == 0.0f && !rope->src[2] &&
         src->type == GGML_TYPE_F32 && rope->type == GGML_TYPE_F32 && src->ne[0] % 8 == 0 && op[11] + op[12] > 0 &&
         src->nb[0] == sizeof(float) && (uintptr_t) src->data % 16 == 0 && src->nb[1] % 16 == 0 && src->nb[2] % 16 == 0 && src->nb[3] % 16 == 0 &&
         ggml_is_contiguous(rope) && (uintptr_t) rope->data % 16 == 0;

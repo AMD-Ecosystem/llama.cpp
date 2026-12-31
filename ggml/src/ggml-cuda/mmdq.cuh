@@ -10,13 +10,12 @@
 //   GGML_CUDA_MMDQ_NO_Q6K    non-zero = keep Q6_K on the old path (default 0)
 //   GGML_CUDA_MMDQ_Q5_0      default 1 (0 = disable dense Q5_0 MMDQ incl. GLU fusion; needs GGML_CUDA_MMDQ)
 //   GGML_CUDA_MMDQ_Q8_0      default 1 (0 = disable dense Q8_0 MMDQ; needs GGML_CUDA_MMDQ), GGML_CUDA_MMDQ_Q8_0_MIN_BATCH default 576, only for >= 512 rows
+//   GGML_CUDA_MMDQ_Q4_0, GGML_CUDA_MMDQ_Q5_K  default 1 (0 = keep dense Q4_0 / Q5_K on the old path)
+//   GGML_CUDA_MMDQ_16BIT      default 1 (0 = F16 and BF16 weights with hipBLASLt instead of dense MMDQ)
 //   GGML_CUDA_MMDQ_GLU        default 1 (0 = disable fused gate + up + SWIGLU + down, dense or MoE; MoE needs GGML_CUDA_MMDQ_MOE)
 //   GGML_CUDA_MMDQ_GEGLU      default 1 (0 = disable dense GEGLU fusion)
 //   GGML_CUDA_MMDQ_FUSE_BIAS  default 1 (0 = disable fusing a following bias add into dense MMDQ)
-//   GGML_CUDA_MMDQ_FUSE_RES   default 1 (0 = disable fusing a following residual add into dense MMDQ)
-//   GGML_CUDA_MMDQ_FUSE_SET_ROWS default 1 (0 = disable writing the values of the attention straight to the KV cache)
 //   GGML_CUDA_MMDQ_CFG        0-3 = force one tile shape for dense MMDQ (default: picked by shape)
-//   GGML_CUDA_MMDQ_LAST_TILE  default 1 (0 = no tiles of 160 or 192 tokens for the last tokens of Q4_K and Q6_K matmuls)
 //   GGML_CUDA_MMDQ_F32, GGML_CUDA_MMDQ_IQ4  default 1 (0 = keep F32 / IQ4_XS and IQ4_NL weights on the other paths)
 //   GGML_CUDA_MMDQ_SHARE_SRC1 default 1 (0 = disable reusing one f16 src1 conversion across nearby dense MMDQ matmuls)
 //   GGML_CUDA_MMDQ_DIRECT_SRC1 default 1 (0 = norms and attention always write F32, also when only dense MMDQ matmuls read it)
@@ -24,6 +23,9 @@
 //   GGML_CUDA_MMDQ_MOE        default 1 (0 = disable MUL_MAT_ID streaming kernel for Q4_K/Q5_K/Q6_K/Q5_1, independent of GGML_CUDA_MMDQ)
 //   GGML_CUDA_MMDQ_MOE_MIN_BATCH minimum number of tokens for it, default 16; used only with >= 16 tokens per expert on average,
 //                             >= 32 for K-quant rows shorter than 2048, GGML_CUDA_MMDQ_MOE_ALL non-zero = for every shape (tests)
+// Other paths for RDNA3.5 that can be switched off:
+//   GGML_CUDA_FATTN_ROWS      default 1 (0 = prefill and encoder attention with the kernels of fattn-vision.cu)
+//   GGML_CUDA_GDN_WMMA        default 1 (0 = chunked gated delta net without WMMA)
 
 bool ggml_cuda_should_use_mmdq(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 
@@ -34,7 +36,7 @@ bool ggml_cuda_mmdq_can_write_rows(const ggml_tensor * src0);
 void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
     const float * bias = nullptr, const ggml_tensor * res = nullptr, const int64_t * dst_rows = nullptr);
 
-// Dense matmul with F16/BF16 weights: y holds n rows of w->ne[0] values in the type of w. GGML_CUDA_MMDQ_16BIT=0 disables it (hipBLASLt instead).
+// Dense matmul with F16/BF16 weights: y holds n rows of w->ne[0] values in the type of w.
 //   w_up:              dst = act(y*w + bias) * (y*w_up + bias_up) in the type of w, act SILU or GELU, both biases required
 //   act GELU:          dst = gelu(y*w + bias) in the type of w, bias required
 //   act COUNT (none):  dst = y*w + bias + res in F32, bias and res optional

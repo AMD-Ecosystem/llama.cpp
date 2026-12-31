@@ -2197,7 +2197,7 @@ static int ggml_cuda_match_mmdq_set_rows(const ggml_backend_cuda_context & ctx, 
 
 // residual operand of add for the mmdq store: same shape as prev, dst is the same buffer or does not overlap it
 static const ggml_tensor * ggml_cuda_mmdq_add_res(const ggml_tensor * add, const ggml_tensor * prev) {
-    if (!GGML_CUDA_OPT_ENABLED(GGML_CUDA_MMDQ_FUSE_RES, true) || add->op != GGML_OP_ADD || (add->src[0] != prev && add->src[1] != prev)) {
+    if (add->op != GGML_OP_ADD || (add->src[0] != prev && add->src[1] != prev)) {
         return nullptr;
     }
     const ggml_tensor * r = add->src[0] == prev ? add->src[1] : add->src[0];
@@ -2574,7 +2574,7 @@ static bool ggml_cuda_match_mmdq_16bit(ggml_backend_cuda_context & ctx, const gg
     // keys and values of an encoder: reshaped and converted to F16 for the attention
     const ggml_op ops_f16[] = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_CPY };
     int output_idx = i + 3;
-    if (GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_MMDQ_F16_DST, true) && ggml_can_fuse_subgraph(cgraph, i, 4, ops_f16, &output_idx, 1)) {
+    if (ggml_can_fuse_subgraph(cgraph, i, 4, ops_f16, &output_idx, 1)) {
         const ggml_tensor * cpy = cgraph->nodes[output_idx];
         // the kernel reads src1 from a copy, so the output may be on top of it (as for V, whose matmul is the last reader of the norm)
         if (cgraph->nodes[i + 2]->src[0] == add && cpy->src[0] == cgraph->nodes[i + 2] &&
@@ -2891,7 +2891,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (!scaled_mm && node->op == GGML_OP_MUL_MAT && GGML_CUDA_OPT_ENABLED(GGML_CUDA_MMDQ_FUSE_SET_ROWS, true)) {
+    if (!scaled_mm && node->op == GGML_OP_MUL_MAT) {
         const ggml_tensor * bias = nullptr;
         ggml_tensor * set_rows   = nullptr;
         if (const int n = ggml_cuda_match_mmdq_set_rows(*cuda_ctx, cgraph, i, &bias, &set_rows)) {
@@ -2962,7 +2962,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     // MUL_MAT -> RESHAPE -> CONCAT (second input, dim 1): the matmul writes into the concat output, only the first input is copied
-    if (!scaled_mm && GGML_CUDA_OPT_ENABLED(GGML_CUDA_FUSE_MM_CONCAT, true) && node->op == GGML_OP_MUL_MAT &&
+    if (!scaled_mm && node->op == GGML_OP_MUL_MAT &&
             GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
         const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_CONCAT };
         const int output_idx = i + 2;

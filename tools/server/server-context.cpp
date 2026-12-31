@@ -1665,10 +1665,7 @@ private:
             supports_mixed_batch = llama_get_memory(ctx_tgt) && llama_get_causal_attn(ctx_tgt) && llama_arch_supports_mixed_batch(llama_arch_from_string(arch));
         }
 
-        {
-            const char * env = getenv("LLAMA_SERVER_KEEP_STATE"); // 0: a separate decode for the last tokens of a prompt
-            supports_keep_state = llama_supports_keep_state(ctx_tgt) && (!env || atoi(env) != 0);
-        }
+        supports_keep_state = llama_supports_keep_state(ctx_tgt);
 
         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
         n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
@@ -5191,8 +5188,7 @@ private:
     // do_checkpoint: all checkpoints of the prompt except the last one must be behind it
     // n_last: tokens at the end that are left for the next batch, to make a checkpoint before them
     bool can_add_prompt_mixed(const server_slot & slot, const bool do_checkpoint, const int32_t n_last) const {
-        static const bool enabled = [] { const char * e = getenv("LLAMA_SERVER_MTMD_MIXED"); return !e || atoi(e) != 0; }();
-        if (!enabled || !supports_mixed_batch || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.spec || slot.ctx_dft || is_enc_dec ||
+        if (!supports_mixed_batch || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.spec || slot.ctx_dft || is_enc_dec ||
                 slot.n_tokens_split >= 0) {
             return false;
         }
