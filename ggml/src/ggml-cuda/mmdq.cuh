@@ -9,7 +9,7 @@
 //   GGML_CUDA_MMDQ_MIN_BATCH minimum src1 columns (tokens) to use it, default 64 for Q4_K, 32 for Q6_K
 //   GGML_CUDA_MMDQ_NO_Q6K    non-zero = keep Q6_K on the old path (default 0)
 //   GGML_CUDA_MMDQ_Q5_0      default 1 (0 = disable dense Q5_0 MMDQ incl. GLU fusion; needs GGML_CUDA_MMDQ)
-//   GGML_CUDA_MMDQ_Q8_0      default 1 (0 = disable dense Q8_0 MMDQ; needs GGML_CUDA_MMDQ), GGML_CUDA_MMDQ_Q8_0_MIN_BATCH default 576, only for >= 512 rows
+//   GGML_CUDA_MMDQ_Q8_0      default 1 (0 = disable dense Q8_0 MMDQ; needs GGML_CUDA_MMDQ), GGML_CUDA_MMDQ_Q8_0_MIN_BATCH default 96, only for >= 512 rows
 //   GGML_CUDA_MMDQ_Q4_0, GGML_CUDA_MMDQ_Q5_K  default 1 (0 = keep dense Q4_0 / Q5_K on the old path)
 //   GGML_CUDA_MMDQ_16BIT      default 1 (0 = F16 and BF16 weights with hipBLASLt instead of dense MMDQ)
 //   GGML_CUDA_MMDQ_GLU        default 1 (0 = disable fused gate + up + SWIGLU + down, dense or MoE; MoE needs GGML_CUDA_MMDQ_MOE)

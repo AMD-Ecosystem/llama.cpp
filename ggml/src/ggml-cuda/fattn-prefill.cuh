@@ -2,8 +2,8 @@
 
 #include "common-gfx11.cuh"
 
-// Prefill attention for RDNA3.5 with any attention mask, head sizes 64/72/80/128/256/512, derived from vLLM's RDNA prefill attention kernel (see fattn-prefill.cu).
-// Env: GGML_CUDA_FATTN_ROWS default 1 (0 = use the kernels of fattn-vision.cu)
+// Prefill and encoder attention for RDNA3.5 with any attention mask or none, head sizes 64/72/80/128/256/512, derived from vLLM's RDNA prefill attention
+// kernel (see fattn-prefill.cu). GGML_CUDA_FATTN_ROWS=0 uses the kernels of fattn-vision.cu instead.
 bool ggml_cuda_flash_attn_ext_rows_supported(int cc, const ggml_tensor * dst);
 
 // bytes for the mask classes of dst
