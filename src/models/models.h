@@ -188,6 +188,30 @@ struct llama_model_llama : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// VART runner, its NPU tensors and the compiled sizes, defined in models/llama-aie.cpp
+struct aie_session;
+
+// Llama compiled to a VAIML model.rai that runs on the AI Engine through VART-ML
+// the GGUF holds only metadata, the tokenizer and llama-aie.rai_path
+struct llama_model_llama_aie : public llama_model_base {
+    llama_model_llama_aie(const struct llama_model_params & params);
+    ~llama_model_llama_aie() override;
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    std::string rai_path;
+
+    // null in the no_alloc (memory fit) pass
+    std::unique_ptr<aie_session> aie;
+};
+
 struct llama_model_llama4 : public llama_model_base {
     llama_model_llama4(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

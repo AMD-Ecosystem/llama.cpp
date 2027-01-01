@@ -376,11 +376,15 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
             const auto & t = chunk.at("timings");
             timings.prompt_per_second    = t.value("prompt_per_second",    0.0);
             timings.predicted_per_second = t.value("predicted_per_second", 0.0);
+            timings.predicted_n          = t.value("predicted_n",          0);
         }
         if (!chunk.contains("choices") || !chunk.at("choices").is_array() || chunk.at("choices").empty()) {
             return;
         }
         const auto & choice = chunk.at("choices").at(0);
+        if (choice.contains("finish_reason") && choice.at("finish_reason").is_string()) {
+            timings.finish_reason = choice.at("finish_reason").get<std::string>();
+        }
         if (!choice.contains("delta")) {
             return;
         }
@@ -650,6 +654,17 @@ int cli_context::run() {
             }
             out_content += "\n";
             write_output_file(out_content);
+        }
+
+        // a reply that ran out of tokens or of window ends mid-sentence, say so on its own line after the
+        // reply (vart_llm prints "Reached max tokens limit (N)" the same way)
+        if (timings.finish_reason == "length") {
+            const bool n_predict_hit = params.n_predict >= 0 && timings.predicted_n >= params.n_predict;
+            ui::show_info(string_format(
+                n_predict_hit ? "\nReached max tokens limit (%d)"
+                              : "\nReached max tokens limit (%d). The context window is full; ending the reply.",
+                timings.predicted_n
+            ));
         }
 
         if (params.show_timings) {

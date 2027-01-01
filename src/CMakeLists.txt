@@ -72,6 +72,16 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+if (LLAMA_VART)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(VART REQUIRED IMPORTED_TARGET vart-ml>=0.3 xrt>=2.6)
+    target_link_libraries(llama PRIVATE PkgConfig::VART)
+    target_compile_definitions(llama PRIVATE LLAMA_VART)
+
+    # keep the VART headers out of the other model sources
+    set_source_files_properties(models/llama-aie.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)

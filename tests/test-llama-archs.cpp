@@ -1428,6 +1428,9 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
         return false;
     }
+    if (arch == LLM_ARCH_LLAMA_AIE) {
+        return false; // the model runs in VART from an external model.rai, there are no ggml weights
+    }
     if (arch == LLM_ARCH_KOLIBRI1) {
         return false;
     }
