@@ -1,9 +1,11 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 #include "llama-io.h"
+#include "ggml-alloc.h"
 #include "gguf.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -449,6 +451,53 @@ int main(int argc, char ** argv) {
     }
 
     llama_backend_init();
+
+    // Text, three image rows, text. Only the image sees future rows in the same image.
+    for (uint32_t window : { 0u, 2u }) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_GEMMA3, llama_model_default_params()));
+        init_model(*model, 1);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 1, window, window ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE,
+                nullptr, nullptr, nullptr, nullptr);
+
+        llama_seq_id seq = 0;
+        llama_seq_id * ids[] = { &seq, &seq, &seq, &seq, &seq };
+        int32_t counts[] = { 1, 1, 1, 1, 1 };
+        llama_pos pos[] = { 10, 11, 12, 13, 14 };
+        int8_t type[] = { 0, 1, 1, 1, 0 };
+        llama_ubatch ub = {};
+        ub.n_tokens = ub.n_seq_tokens = 5;
+        ub.n_seqs = ub.n_seqs_unq = ub.n_pos = 1;
+        ub.pos = pos;
+        ub.type = type;
+        ub.n_seq_id = counts;
+        ub.seq_id = ids;
+        ub.seq_id_unq = &seq;
+        const auto slot = kv.find_slot(ub, false);
+        GGML_ASSERT(!slot.empty() && slot.head() == 0);
+        kv.apply_ubatch(slot, ub);
+
+        for (auto dtype : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+            ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+            llm_attn_mask mask;
+            mask.raw = ggml_new_tensor_2d(ctx.get(), dtype, 32, 5);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+            GGML_ASSERT(buf);
+            for (bool image : { true, false }) {
+                ub.bidir = image ? llama_bidir_span{11, 13} : llama_bidir_span{};
+                kv.set_input_attn_mask(mask, &ub, true);
+                for (int q = 0; q < 5; ++q) {
+                    for (int k = 0; k < 32; ++k) {
+                        const bool visible = k < 5 && (k <= q || (image && type[q] && type[k])) && (!window || q - k < (int) window);
+                        const int i = q*32 + k;
+                        const float value = dtype == GGML_TYPE_F32 ? static_cast<float *>(mask.raw->data)[i]
+                                : ggml_fp16_to_fp32(static_cast<ggml_fp16_t *>(mask.raw->data)[i]);
+                        GGML_ASSERT(value == (visible ? 0.0f : -INFINITY));
+                    }
+                }
+            }
+        }
+    }
 
     test_padding_layout(nullptr);
     test_padding_tensor_split();

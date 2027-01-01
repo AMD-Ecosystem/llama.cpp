@@ -174,6 +174,7 @@ struct server_batch {
 
     // embedding entries, they can be mixed with tokens if the context supports it
     std::vector<float> embd; // n_embd per row
+    bool bidir_image = false;
 
     float  alora_scale       = -1.0f;
     size_t alora_disabled_id = 0;
@@ -211,6 +212,7 @@ struct server_batch {
     void clear() {
         tokens.clear();
         embd.clear();
+        bidir_image = false;
         view.clear();
         slot_batched      = nullptr;
         alora_scale       = -1.0f;
@@ -1860,6 +1862,11 @@ private:
         });
 
         metrics.init();
+
+        const auto mixed_options = server_mixed_image_options(params_base, ctx_tgt_seq_rm_type, n_swa);
+        if (!mixed_options.empty()) {
+            SRV_WRN("--mtmd-mixed will be skipped with the current defaults; use:%s\n", mixed_options.c_str());
+        }
 
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
@@ -4759,25 +4766,19 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
-
-                    // make checkpoints only for completion tasks
-                    do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
-
-                    // make a checkpoint of the parts of the memory that cannot be rolled back.
-                    // checkpoints are created only if:
-                    // - the model does not support partial sequence removal
-                    // - the model uses SWA (and we are not using `swa_full`)
-                    // - the model supports partial sequence removal but only up to a fixed bound
-                    do_checkpoint = do_checkpoint && (
-                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                            n_swa > 0);
+                    bool do_checkpoint = slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            server_prompt_checkpoints(params_base, ctx_tgt_seq_rm_type, n_swa);
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
-                    if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                    const bool mix_image = input_tokens.has_mtmd && !do_checkpoint && can_mix_image(slot, n_batch);
+                    if (mix_image || (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd)) {
                         if (!add_prompt_mixed(slot)) {
                             return;
+                        }
+                        if (mix_image) {
+                            const auto * chunk = input_tokens.find_next_media_chunk(0).first;
+                            batch.bidir_image = mtmd_decode_use_non_causal(slot.mctx, chunk->get());
+                            SLT_TRC(slot, "mixed image prefill, n_tokens = %d, bidir = %d\n", batch.size(), batch.bidir_image);
                         }
                     }
 
@@ -4981,6 +4982,30 @@ private:
         return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
     }
 
+    bool can_mix_image(const server_slot & slot, int32_t n_batch) const {
+        const auto & task = *slot.task;
+        if (!params_base.mtmd_mixed || slots.size() != 1 || batch.size() != 0 || !slot.mctx || slot.spec ||
+                task.type != SERVER_TASK_TYPE_COMPLETION || task.params.cache_prompt || task.tokens.n_media() != 1 ||
+                task.n_tokens_shared || task.is_child() || slot.n_tokens_split >= 0 || slot.prompt.n_tokens() != 0 ||
+                !slot.lora.empty() || !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt) || task.n_tokens() > n_batch) {
+            return false;
+        }
+
+        // find_next_media_chunk skips index zero: a text prefix is required.
+        const auto [chunk, prefix] = task.tokens.find_next_media_chunk(0);
+        if (!chunk || !mtmd_input_chunk_get_tokens_image(chunk->get())) {
+            return false;
+        }
+        const bool bidir = mtmd_decode_use_non_causal(slot.mctx, chunk->get());
+        char arch[64] = {};
+        llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+        const auto expected = bidir ? LLM_ARCH_GEMMA3 : LLM_ARCH_QWEN35MOE;
+        if (llama_arch_from_string(arch) != expected || mtmd_decode_use_mrope(slot.mctx) == bidir) {
+            return false;
+        }
+        return server_can_mix_image(task.tokens.size(), prefix, mtmd_input_chunk_get_n_tokens(chunk->get()), llama_n_ubatch(ctx_tgt), bidir);
+    }
+
     // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
     // the caller makes sure that it fits in the batch
     // returns false on error, the slot is then released
@@ -5144,7 +5169,11 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            auto * input = batch.view.get();
+            if (batch.bidir_image) {
+                llama_batch_ext_set_bidir_image(input);
+            }
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, input);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -5166,7 +5195,10 @@ private:
             {
                 std::string err;
 
-                if (n_batch == 1 && ret == 1) {
+                // Never retry a bidirectional image in separate decoder calls.
+                if (batch.bidir_image && ret > 0) {
+                    err = "Cannot split a bidirectional image across batches.";
+                } else if (n_batch == 1 && ret == 1) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";

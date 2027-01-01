@@ -2691,6 +2691,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_BATCH_MAX_TOKENS"));
     add_opt(common_arg(
+        {"--mtmd-mixed"},
+        {"--no-mtmd-mixed"},
+        "batch text and image embeddings for eligible single-slot prompts (experimental, default: disabled)",
+        [](common_params & params, bool value) {
+            params.mtmd_mixed = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_MIXED"));
+    add_opt(common_arg(
         {"--video-fps"}, "N",
         string_format("target video frame rate (default: %.1f)", params.video_fps),
         [](common_params & params, const std::string & value) {

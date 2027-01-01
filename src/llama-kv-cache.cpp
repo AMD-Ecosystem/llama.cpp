@@ -1877,6 +1877,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                   llama_pos p0 = -1;
             const llama_pos p1 = ubatch->pos[iq];
+            // Extend the causal limit only for queries inside the image. SWA still uses p1.
+            const llama_pos causal_max = p1 >= ubatch->bidir.first && p1 <= ubatch->bidir.last ? ubatch->bidir.last : p1;
 
             // for M-RoPE
             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
@@ -1950,8 +1952,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
 
                 if (causal) {
-                    // mask future tokens
-                    if (p0 > p1) {
+                    if (p0 > causal_max) {
                         goto skip;
                     }
 

@@ -163,6 +163,41 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 // server_tokens
 //
 
+// Checkpoint memory that cannot be rolled back fully, including a sliding window without --swa-full.
+inline bool server_prompt_checkpoints(const common_params & params, common_context_seq_rm_type rm_type, int32_t n_swa) {
+    return params.n_ctx_checkpoints > 0 && (rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                           rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0);
+}
+
+inline std::string server_mixed_image_options(const common_params & params, common_context_seq_rm_type rm_type, int32_t n_swa) {
+    if (!params.mtmd_mixed) {
+        return {};
+    }
+    std::string options;
+    if (params.n_parallel != 1) {
+        options += " -np 1";
+    }
+    if (params.cache_prompt) {
+        options += " --no-cache-prompt";
+    }
+    if (server_prompt_checkpoints(params, rm_type, n_swa)) {
+        options += " --ctx-checkpoints 0";
+    }
+    return options;
+}
+
+// Keep a mixed prompt in one ubatch. For Gemma 3, avoid adding a partially filled 128-token MMDQ tile.
+inline bool server_can_mix_image(size_t total, size_t prefix, size_t image, size_t ubatch, bool bidir) {
+    if (total > ubatch || prefix == 0 || prefix >= total || image == 0 || image >= total - prefix) {
+        return false;
+    }
+    if (!bidir) {
+        return true;
+    }
+    const auto tiles = [](size_t n) { return 1 + (n - 1) / 128; };
+    return prefix >= 64 && tiles(total) <= tiles(prefix) + tiles(image);
+}
+
 /**
  * server_tokens is a helper to manage the input tokens and image for the server.
  * it is made this way to simplify the logic of KV cache management.

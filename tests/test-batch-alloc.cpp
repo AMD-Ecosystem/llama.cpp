@@ -443,6 +443,35 @@ static void test_content_types(testing & t) {
 static void test_mixed(testing & t) {
     llama_vocab vocab;
 
+    t.test("bidirectional_image", [&](testing & t) {
+        batch_builder bb(2, nullptr, 8, 1, /*n_vocab*/ 10);
+        bb.add_tok(3, 10, 0, false);
+        bb.add(11, {0}, false);
+        bb.add(12, {0}, false);
+        bb.add_tok(5, 13, 0, true);
+        llama_batch_allocr ba(1, true);
+        bb.b.bidir_image = true;
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const auto ub = ba.split_simple(8);
+        t.assert_equal(11, ub.bidir.first);
+        t.assert_equal(12, ub.bidir.last);
+
+        bb.b.tokens[2].pos[0] = 13;
+        t.assert_true("position gap", !ba.init(bb.b, vocab, false));
+        bb.b.tokens[2].pos[0] = 12;
+        bb.add(14, {0}, false);
+        bb.add_tok(6, 15, 0, true);
+        t.assert_true("two images", !ba.init(bb.b, vocab, false));
+        bb.b.clear();
+        t.assert_true(!bb.b.bidir_image);
+        bb.add_tok(3, 10, 0, false);
+        bb.add(11, {0}, false);
+        bb.add_tok(5, 12, 0, true);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const auto plain = ba.split_simple(8);
+        t.assert_true("no stale image span", plain.bidir.first > plain.bidir.last);
+    });
+
     t.test("rejected_unless_allowed", [&](testing & t) {
         batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
         bb.add_tok(3, 0, 0, false);

@@ -216,6 +216,25 @@ bool llama_batch_allocr::init(
         }
     }
 
+    // Only a single image bracketed by text can relax the causal mask.
+    if (batch_inp.bidir_image) {
+        const auto & ids = batch_inp.tokens.front().seq_ids;
+        if (!mixed || n_pos_per_embd != 1 || ids.size() != 1 || is_embd_vec.front() || is_embd_vec.back() || pos[0] < 0) {
+            return false;
+        }
+        const auto first = std::find(is_embd_vec.begin(), is_embd_vec.end(), 1);
+        const auto end   = std::find(first, is_embd_vec.end(), 0);
+        if (end - first != n_embd_only) {
+            return false;
+        }
+        for (int32_t i = 0; i < n_tok; ++i) {
+            if (batch_inp.tokens[i].seq_ids != ids || pos[i] != int64_t(pos[0]) + i) {
+                return false;
+            }
+        }
+        bidir = { pos[first - is_embd_vec.begin()], pos[end - is_embd_vec.begin() - 1] };
+    }
+
     //
     // build n_seq_id / seq_id arrays
     //
@@ -942,6 +961,7 @@ void llama_batch_allocr::clear() {
     token_vec   .clear();
     embd_vec    .clear();
     is_embd_vec .clear();
+    bidir = {};
     state_vec   .clear();
     embd_row_vec.clear();
     state_row_vec.clear();
@@ -1107,6 +1127,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
         /*.data         =*/ std::move(udata),
+        /*.bidir        =*/ bidir,
     };
 
     if (debug > 0) {
@@ -1326,6 +1347,7 @@ void llama_batch_ext::clear() {
     embd  .clear();
     state .clear();
     span_types.clear();
+    bidir_image = false;
     n_embd = 0;
 }
 
@@ -1612,6 +1634,10 @@ bool llama_batch_ext_set_pool_span(llama_batch_ext * batch, int32_t idx, int32_t
 
 bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, llama_pool_span_type type) {
     return batch->set_span_type(span, type);
+}
+
+void llama_batch_ext_set_bidir_image(llama_batch_ext * batch) {
+    batch->bidir_image = true;
 }
 
 bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
