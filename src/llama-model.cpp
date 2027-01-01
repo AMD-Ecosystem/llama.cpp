@@ -1513,6 +1513,9 @@ struct llama_model::impl {
 
     bool has_tensor_overrides;
 
+    std::vector<ggml_context_ptr>        wkv_concat_ctxs;
+    std::vector<ggml_backend_buffer_ptr> wkv_concat_bufs;
+
     std::vector<float> tensor_split_owned;
 };
 
@@ -2222,6 +2225,71 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    {
+        bool fuse_kv = false;
+        // Check first layer only — single-GPU assumption for Strix Halo iGPU.
+        for (auto & layer : layers) {
+            if (!layer.wk || !layer.wk->buffer) continue;
+            auto buft = ggml_backend_buffer_get_type(layer.wk->buffer);
+            auto * dev = ggml_backend_buft_get_device(buft);
+            if (!dev) break;
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            if (!reg) break;
+            auto * fn = (int (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_device_cc");
+            if (fn) {
+                const int cc = fn(dev);
+                constexpr int cc_gfx1151 = 0x1000000 + 0x1151;
+                fuse_kv = (cc == cc_gfx1151);
+            }
+            break;
+        }
+
+        if (fuse_kv) {
+            LLAMA_LOG_INFO("%s: fusing attn_k + attn_v weights for gfx1151 MMVQ occupancy\n", __func__);
+            for (size_t il = 0; il < layers.size(); ++il) {
+                auto & layer = layers[il];
+                if (!layer.wk || !layer.wv || layer.wqkv)  continue;
+                if (layer.wk->type != layer.wv->type)       continue;
+                if (layer.wk->ne[0] != layer.wv->ne[0])     continue;
+                if (!layer.wv->buffer || layer.wv->buffer != layer.wk->buffer) continue;
+                // scales, Hadamard rotations and precision overrides are keyed by the separate weights
+                const auto has_override = [this](const ggml_tensor * w) {
+                    return w_scales.get(w) || w_scales.get_input(w) || hdmd.rot.count(w) ||
+                        prec_policy.prec_acc.count(w) || prec_policy.prec_src1.count(w);
+                };
+                if (has_override(layer.wk) || has_override(layer.wv)) continue;
+
+                ggml_init_params ctx_params = { ggml_tensor_overhead(), nullptr, true };
+                auto ctx = ggml_context_ptr(ggml_init(ctx_params));
+
+                auto * t = ggml_new_tensor_2d(ctx.get(), layer.wk->type,
+                                               layer.wk->ne[0],
+                                               layer.wk->ne[1] + layer.wv->ne[1]);
+                ggml_format_name(t, "blk.%d.attn_kv_concat.weight", (int)il);
+                t->flags |= layer.wk->flags & GGML_TENSOR_FLAG_PAD_ROWS;
+
+                auto buft = ggml_backend_buffer_get_type(layer.wk->buffer);
+                auto * buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+                if (!buf) continue;
+                ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+                // the backend may pad the rows, so copy with the row stride of each tensor
+                const size_t row_size = ggml_row_size(t->type, t->ne[0]);
+                std::vector<uint8_t> staging(row_size*std::max(layer.wk->ne[1], layer.wv->ne[1]));
+                size_t offset = 0;
+                for (const ggml_tensor * w : { layer.wk, layer.wv }) {
+                    ggml_backend_tensor_get_2d(w, staging.data(), 0,      row_size, w->ne[1], w->nb[1], row_size);
+                    ggml_backend_tensor_set_2d(t, staging.data(), offset, row_size, w->ne[1], t->nb[1], row_size);
+                    offset += w->ne[1]*t->nb[1];
+                }
+
+                layer.wkv_concat = t;
+                pimpl->wkv_concat_ctxs.push_back(std::move(ctx));
+                pimpl->wkv_concat_bufs.emplace_back(buf);
+            }
+        }
+    }
 
     return true;
 }
