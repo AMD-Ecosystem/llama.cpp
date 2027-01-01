@@ -153,6 +153,29 @@ endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
 
+# The fixture uses backend-private symbols that Windows shared libraries do not export.
+if (LLAMA_BUILD_TESTS AND GGML_HIP_GRAPHS AND NOT GGML_BACKEND_DL AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    set(FUSION_BOUNDARY_TEST ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-cuda-fusion-boundaries.cpp)
+    add_executable(test-cuda-fusion-boundaries ${FUSION_BOUNDARY_TEST})
+    target_compile_features(test-cuda-fusion-boundaries PRIVATE cxx_std_17)
+    target_include_directories(test-cuda-fusion-boundaries PRIVATE .. ../ggml-cuda)
+    target_link_libraries(test-cuda-fusion-boundaries PRIVATE ggml ggml-hip ggml-base hip::host roc::hipblas)
+    if (GGML_HIP_RCCL)
+        target_link_libraries(test-cuda-fusion-boundaries PRIVATE roc::rccl)
+    endif()
+    if (CXX_IS_HIPCC)
+        set_source_files_properties(${FUSION_BOUNDARY_TEST} PROPERTIES LANGUAGE CXX)
+        target_link_libraries(test-cuda-fusion-boundaries PRIVATE hip::device)
+    else()
+        set_source_files_properties(${FUSION_BOUNDARY_TEST} PROPERTIES LANGUAGE HIP)
+        # This host-only fixture needs HIP parsing but C++ runtime linkage.
+        set_target_properties(test-cuda-fusion-boundaries PROPERTIES
+            LINKER_LANGUAGE CXX
+            POSITION_INDEPENDENT_CODE ON
+        )
+    endif()
+endif()
+
 # Per-op roofline profiling via rocprofiler-sdk. The library is loaded at runtime with
 # dlopen and its symbols resolved with dlsym, so only its headers and libdl are needed
 # to build; it is not linked (its constructors abort when linked into an early-loaded
